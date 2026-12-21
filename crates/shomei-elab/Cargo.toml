@@ -1,0 +1,21 @@
+[package]
+name = "shomei-elab"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shomei's parser and elaborator; large parts are ported from leap-elab (see NOTICE)"
+
+[dependencies]
+shomei-store = { path = "../shomei-store" }
+rustc-hash.workspace = true
+hashbrown.workspace = true
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = { version = "1", features = ["preserve_order", "unbounded_depth", "raw_value"] }
+im = { version = "15", features = ["serde"] }
+bytemuck = { version = "1", features = ["derive", "extern_crate_alloc"] }
+memmap2 = "0.9"
+bincode = "1.3"
+blake3 = "1"
+smallvec = "1"
+num-bigint = { version = "0.4", features = ["serde"] }
+num-traits = "0.2"

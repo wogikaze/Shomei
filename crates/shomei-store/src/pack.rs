@@ -32,7 +32,7 @@ use std::{
 
 const MAGIC: [u8; 8] = *b"SHOMEIPK";
 /// The version of the layout below.
-pub const FORMAT_VERSION: u32 = 4;
+pub const FORMAT_VERSION: u32 = 5;
 const PAGE: u64 = 4096;
 const HEADER_BYTES: u64 = PAGE;
 
@@ -95,6 +95,7 @@ mod section {
     pub const TRIE_ROOTS: u32 = 43;
     pub const SYNTAX: u32 = 50;
     pub const PARSER: u32 = 51;
+    pub const MACROS: u32 = 52;
     pub const MANIFEST: u32 = 60;
 }
 
@@ -315,6 +316,9 @@ pub struct Extras<'a> {
     pub syntax: &'a [u8],
     /// The parser state the host wrote for the dependencies.
     pub parser: &'a [u8],
+    /// The macros of the dependencies that expand without running code,
+    /// as read from their sources.
+    pub macros: &'a [u8],
 }
 
 /// Write the environment as a pack.
@@ -385,6 +389,7 @@ pub fn write(env: &Env, info: &PackInfo, extras: Extras<'_>, path: &Path) -> io:
 
     w.slice(section::SYNTAX, extras.syntax)?;
     w.slice(section::PARSER, extras.parser)?;
+    w.slice(section::MACROS, extras.macros)?;
     w.slice(section::MANIFEST, info.manifest.as_bytes())?;
 
     let header = FileHeader {
@@ -417,6 +422,8 @@ pub struct Pack {
     pub syntax: Frozen<u8>,
     /// The parser state the host wrote for the dependencies.
     pub parser: Frozen<u8>,
+    /// The macros of the dependencies, as read from their sources.
+    pub macros: Frozen<u8>,
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -524,7 +531,7 @@ pub fn open(path: &Path) -> io::Result<Pack> {
         checked: header.flags & PACK_CHECKED != 0,
         manifest: String::from_utf8_lossy(manifest.as_slice()).into_owned(),
     };
-    Ok(Pack { env, info, tries, syntax: m.get(SYNTAX)?, parser: m.get(PARSER)? })
+    Ok(Pack { env, info, tries, syntax: m.get(SYNTAX)?, parser: m.get(PARSER)?, macros: m.get(MACROS)? })
 }
 
 /// The keys of a path, encoded for a lookup in [`Tries`].

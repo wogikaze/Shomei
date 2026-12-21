@@ -74,7 +74,7 @@ fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
-const MAX_FIELDS: usize = 16;
+const MAX_FIELDS: usize = 32;
 
 /// The fields of a JSON object: keys and the raw text of their values.
 #[derive(Clone, Copy)]

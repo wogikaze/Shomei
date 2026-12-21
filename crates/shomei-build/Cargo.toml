@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 shomei-aitp = { path = "../shomei-aitp" }
+shomei-elab = { path = "../shomei-elab" }
 shomei-host = { path = "../shomei-host" }
 shomei-store = { path = "../shomei-store" }
 shomei-syntax = { path = "../shomei-syntax" }

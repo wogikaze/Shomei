@@ -94,6 +94,7 @@ struct Args {
     timeout: Option<Duration>,
     no_reuse: bool,
     no_check: bool,
+    jobs: Option<usize>,
     verify: bool,
     json: bool,
 }
@@ -133,11 +134,12 @@ fn parse(raw: &[String]) -> Result<Args, Failure> {
             "--axioms" => args.axioms.extend(value(&mut i, arg)?.split(',').filter(|a| !a.is_empty()).map(String::from)),
             "--jobs" | "-j" => {
                 let jobs = value(&mut i, arg)?;
-                if jobs.parse::<usize>().map_or(true, |n| n == 0) {
-                    return usage(format!("--jobs: `{jobs}` is not a positive number"));
+                match jobs.parse::<usize>() {
+                    // The readers of sources work side by side; the module
+                    // stage checks in one thread.
+                    Ok(n) if n > 0 => args.jobs = Some(n),
+                    _ => return usage(format!("--jobs: `{jobs}` is not a positive number")),
                 }
-                // The module stage is all there is before M1, and it checks
-                // in one thread; the number is accepted for scripts.
             }
             "--report" => {
                 let format = value(&mut i, arg)?;
@@ -309,6 +311,7 @@ fn env_command(args: &Args, sub: &[String]) -> Result<u8, Failure> {
                 exports: Some(location.exports.clone()),
                 reuse_exports: !args.no_reuse,
                 timeout,
+                threads: args.jobs.unwrap_or_else(shomei_build::read::default_threads),
             };
             let report = build_pack(host, workspace, &roots, &pack_file, &options)?;
             println!("{}", pack_file.display());

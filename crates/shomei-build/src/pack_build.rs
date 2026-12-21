@@ -5,7 +5,8 @@
 //! 2. The bundled kernel checks them.
 //! 3. The host writes the declarations again without the proofs of
 //!    theorems, and the auxiliary information in both views.
-//! 4. The sources of the modules are scanned for the syntax table.
+//! 4. The sources of the modules are scanned for the syntax table, and
+//!    read for the macros that expand without running code.
 //! 5. Everything is put into the tables of an environment and written as a
 //!    pack.
 //!
@@ -15,6 +16,7 @@
 use crate::measure::{Meter, Stage};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sha2::{Digest, Sha256};
+use shomei_elab::front::{DependencyStats, DependencySyntax};
 use shomei_host::{
     ExportRequest, Host, HostError, Level, Workspace,
     read::{read_aux, read_axioms, read_decls, read_modules},
@@ -51,11 +53,19 @@ pub struct PackOptions {
     pub reuse_exports: bool,
     /// The limit for each run of the host.
     pub timeout: Duration,
+    /// How many readers read the sources of the modules side by side.
+    pub threads: usize,
 }
 
 impl Default for PackOptions {
     fn default() -> Self {
-        Self { check: true, exports: None, reuse_exports: true, timeout: Duration::from_secs(4 * 3600) }
+        Self {
+            check: true,
+            exports: None,
+            reuse_exports: true,
+            timeout: Duration::from_secs(4 * 3600),
+            threads: crate::read::default_threads(),
+        }
     }
 }
 
@@ -76,6 +86,9 @@ pub struct PackReport {
     pub syntax_entries: usize,
     /// Modules whose source file was not found: they contribute no syntax.
     pub modules_without_source: usize,
+    /// What reading the sources of the modules gave: their commands, and
+    /// the macros that expand without running code.
+    pub sources: DependencyStats,
     pub bytes: u64,
     /// The stages and how long each took.
     pub timings: Vec<Stage>,
@@ -102,7 +115,9 @@ pub(crate) fn file_hash(path: &Path) -> Result<[u8; 32]> {
 
 /// Where the sources of modules may be: the project's libraries, the
 /// dependencies' directories, and the toolchain's `src`.
-fn source_roots(workspace: &Workspace, host: &Host) -> Vec<PathBuf> {
+/// Where the sources of the modules of a workspace and of its dependencies
+/// are looked for.
+pub fn source_roots(workspace: &Workspace, host: &Host) -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = workspace.libs.iter().map(|l| l.src_dir.clone()).collect();
     roots.push(workspace.root.clone());
     roots.extend(workspace.packages.iter().map(|p| p.dir.clone()));
@@ -110,6 +125,26 @@ fn source_roots(workspace: &Workspace, host: &Host) -> Vec<PathBuf> {
     roots.push(host.lean.root.join("src/lean/lake"));
     roots.dedup();
     roots
+}
+
+/// Read the sources of the modules of a pack for what they give importers
+/// beyond the host's record: the macros that expand without running code
+/// (`shomei_elab::front`).  The pack at `draft` is the one being made,
+/// written without them.  Readers work side by side, each on the draft
+/// alone, and what they find is spelled out: the result is the same bytes
+/// however the work was divided.
+fn read_sources(draft: &Path, roots: &[PathBuf], threads: usize) -> Result<(Vec<u8>, DependencyStats)> {
+    let (reading, beyond) = crate::read::read_pack_sources(draft, roots, threads)?;
+    let mut stats = DependencyStats {
+        modules: reading.files.len() + reading.without_source,
+        without_source: reading.without_source,
+        commands: reading.commands(),
+        parse_errors: reading.parse_errors(),
+        as_recorded: reading.files.iter().filter(|f| f.recorded.is_some_and(|r| r.agrees)).count(),
+        ..DependencyStats::default()
+    };
+    (stats.templates, stats.opaque_macros) = reading.macros;
+    Ok((DependencySyntax::of_modules(beyond).to_bytes(), stats))
 }
 
 /// The syntax entries of the modules, serialized one JSON object per line.
@@ -317,6 +352,7 @@ pub fn is_current(info: &PackInfo) -> bool {
     manifest_field(info, "shomei").as_deref() == Some(env!("CARGO_PKG_VERSION"))
         && manifest_field(info, "hostTool").as_deref() == Some(tool::version_id().as_str())
         && manifest_field(info, "packFormat").as_deref() == Some(pack::FORMAT_VERSION.to_string().as_str())
+        && manifest_field(info, "syntaxVersion").as_deref() == Some(shomei_elab::front::SYNTAX_VERSION.to_string().as_str())
 }
 
 /// Make the pack of the import closure of `roots` (modules of `workspace`
@@ -575,6 +611,21 @@ pub fn build_pack(
         syntax_table(store, &module_names, &source_roots(workspace, host));
     meter.lap("scan: syntax of the sources");
 
+    // The sources of the modules, read for their macros.  The readers take
+    // the pack as it is so far from a draft of it.
+    let parser_state = std::fs::read(&parser).map_err(|e| HostError(format!("{}: {e}", parser.display())))?;
+    if let Some(parent) = out.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| HostError(format!("{}: {e}", parent.display())))?;
+    }
+    let draft = out.with_extension(format!("draft{}", std::process::id()));
+    let unfinished = PackInfo { identity: [0; 32], checked: false, manifest: "{}".to_string() };
+    pack::write(&env, &unfinished, pack::Extras { syntax: &syntax, parser: &parser_state, macros: &[] }, &draft)
+        .map_err(|e| HostError(format!("{}: {e}", draft.display())))?;
+    let read = read_sources(&draft, &source_roots(workspace, host), options.threads);
+    let _ = std::fs::remove_file(&draft);
+    let (macros, sources) = read?;
+    meter.lap("read: sources of the dependencies");
+
     // What the pack was made from.
     let mut identity = Sha256::new();
     let mut manifest = String::from("{");
@@ -593,6 +644,7 @@ pub fn build_pack(
     field("lean", LEAN_VERSION, &mut manifest);
     field("shomei", env!("CARGO_PKG_VERSION"), &mut manifest);
     field("packFormat", &pack::FORMAT_VERSION.to_string(), &mut manifest);
+    field("syntaxVersion", &shomei_elab::front::SYNTAX_VERSION.to_string(), &mut manifest);
     field("hostTool", &tool::version_id(), &mut manifest);
     field("host", host.kind.name(), &mut manifest);
     field("roots", &roots.join(" "), &mut manifest);
@@ -604,6 +656,7 @@ pub fn build_pack(
     field("auxPrivate", &hex(&file_hash(&aux_private)?), &mut manifest);
     field("auxExported", &hex(&file_hash(&aux_exported)?), &mut manifest);
     field("parser", &hex(&file_hash(&parser)?), &mut manifest);
+    field("macros", &hex(&Sha256::digest(&macros)), &mut manifest);
     field("checked", if options.check { "true" } else { "false" }, &mut manifest);
     let checked_decls = if options.check { std::fs::read_to_string(exports.join("decls.sha256")).ok() } else { None };
     field("decls", checked_decls.as_deref().unwrap_or("unchecked"), &mut manifest);
@@ -611,11 +664,7 @@ pub fn build_pack(
     manifest.push('}');
     let info = PackInfo { identity: identity.finalize().into(), checked: options.check, manifest };
 
-    if let Some(parent) = out.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| HostError(format!("{}: {e}", parent.display())))?;
-    }
-    let parser_state = std::fs::read(&parser).map_err(|e| HostError(format!("{}: {e}", parser.display())))?;
-    pack::write(&env, &info, pack::Extras { syntax: &syntax, parser: &parser_state }, out)
+    pack::write(&env, &info, pack::Extras { syntax: &syntax, parser: &parser_state, macros: &macros }, out)
         .map_err(|e| HostError(format!("{}: {e}", out.display())))?;
     meter.lap("write: pack");
 
@@ -630,6 +679,7 @@ pub fn build_pack(
         simp_entries: env.simp_count(),
         syntax_entries,
         modules_without_source,
+        sources,
         bytes: std::fs::metadata(out).map(|m| m.len()).unwrap_or(0),
         timings: meter.stages,
     })

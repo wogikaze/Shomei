@@ -7,6 +7,7 @@ members = [
     "crates/shomei-host",
     "crates/shomei-build",
     "crates/shomei-cli",
+    "crates/shomei-elab",
 ]
 
 [workspace.package]
@@ -51,6 +52,10 @@ opt-level = 2
 opt-level = 2
 
 [profile.dev.package.shomei-syntax]
+opt-level = 2
+
+# Making a pack reads the sources of its modules with the parser.
+[profile.dev.package.shomei-elab]
 opt-level = 2
 
 # Hashing, searching and compression come from dependencies.

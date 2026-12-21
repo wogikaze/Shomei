@@ -8,6 +8,7 @@ pub mod kernel;
 pub mod measure;
 pub mod pack_build;
 pub mod project;
+pub mod read;
 
 pub use pack_build::{PackOptions, PackReport, build_pack};
 pub use project::{ProjectOptions, ProjectReport, check_project};

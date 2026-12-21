@@ -334,7 +334,7 @@ fn a_pack_holds_the_same_environment() {
     build(&env);
     let info = PackInfo { identity: [7; 32], checked: true, manifest: "{\"lean\":\"4.36.0\"}".to_string() };
     let path = temp("roundtrip");
-    pack::write(&env, &info, pack::Extras { syntax: b"syntax table bytes", parser: b"parser state bytes" }, &path).unwrap();
+    pack::write(&env, &info, pack::Extras { syntax: b"syntax table bytes", parser: b"parser state bytes", macros: b"macro bytes" }, &path).unwrap();
 
     let opened = pack::open(&path).unwrap();
     assert_eq!(opened.info, info);

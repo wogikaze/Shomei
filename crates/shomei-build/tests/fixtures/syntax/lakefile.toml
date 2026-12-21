@@ -1,0 +1,5 @@
+name = "syn"
+defaultTargets = ["Syn"]
+
+[[lean_lib]]
+name = "Syn"

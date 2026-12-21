@@ -67,8 +67,18 @@ $independent}" cargo test --release -p shomei-build --test project_gate -- --noc
     SHOMEI_EXTERNAL_KERNELS="${SHOMEI_EXTERNAL_KERNELS:-$independent}" \
         cargo test --release -p shomei-build --test project_gate -- --ignored --nocapture --test-threads 1
     ;;
+M1.1)
+    cargo test --workspace
+    # The parser and the commands that extend syntax, on a small project
+    # (what Shomei follows from the text against what the host recorded),
+    # the cost of macro expansion, and every source of the corpora and of
+    # their packs.
+    scripts/corpus.sh
+    cargo test --release -p shomei-elab
+    cargo test --release -p shomei-build --test parse_gate -- --include-ignored --nocapture --test-threads 1
+    ;;
 *)
-    echo "usage: scripts/gate.sh <sub-goal>, one of: M0.1 M0.2 M0.3 M0.4" >&2
+    echo "usage: scripts/gate.sh <sub-goal>, one of: M0.1 M0.2 M0.3 M0.4 M1.1" >&2
     exit 64
     ;;
 esac
