@@ -588,6 +588,7 @@ dependencies = [
  "im",
  "memmap2",
  "num-bigint",
+ "num-integer",
  "num-traits",
  "rustc-hash",
  "serde",

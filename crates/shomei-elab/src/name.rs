@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 /// A name: an index into the store's table; 0 is the anonymous name.
 #[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug, Default, serde::Serialize, serde::Deserialize, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Name(pub u32);
 
 impl Name {
@@ -62,6 +62,11 @@ pub struct Names {
 }
 
 impl Names {
+    /// The names of an environment of its own that holds nothing (for tests).
+    pub fn fresh() -> Self {
+        Self::new(Arc::new(Env::new()))
+    }
+
     pub fn new(env: Arc<Env>) -> Self {
         Self { env }
     }

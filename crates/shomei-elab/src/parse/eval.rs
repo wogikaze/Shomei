@@ -1566,7 +1566,7 @@ mod tests {
         let first = st.nat_lit(1);
         let second = st.nat_lit(2);
         let constant = |value| Const { name: n, lparams: Vec::new(), ty, kind: Kind::Def { value, hints: Hints::Abbrev, all: crate::env::Block::Alone, partial: false }, unsafe_: false };
-        let mut env = Env::new(vec![constant(first)]);
+        let mut env = Env::from_consts(vec![constant(first)]);
         let mut g = Graph::default();
         let mut memo = Memo::default();
         let read = |st: &mut Store, env: &Env, g: &mut Graph, memo: &mut Memo| {

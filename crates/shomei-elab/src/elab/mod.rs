@@ -1,5 +1,6 @@
 //! The elaborator.  For now only what the parser needs of it.
 pub mod hygiene;
+pub mod lean_meta;
 pub mod resolve;
 pub mod syntax_cmds;
 

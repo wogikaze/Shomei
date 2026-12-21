@@ -30,6 +30,13 @@ pub enum Block {
     Mutual(Vec<Name>),
 }
 
+impl Block {
+    /// The block `all` of the constant `name`.
+    pub fn of(name: Name, all: Vec<Name>) -> Block {
+        if all.len() == 1 && all[0] == name { Block::Alone } else { Block::Mutual(all) }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RecRule {
     pub ctor: Name,
@@ -202,99 +209,583 @@ fn block(own: NameId, all: &[NameId]) -> Block {
     if all.len() <= 1 && all.first().is_none_or(|&n| n == own) { Block::Alone } else { Block::Mutual(names(all)) }
 }
 
-/// The constants one file sees.
+/// The environment in which an inductive declaration installs the kernel's generated nested recursors.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum NestedRecursors {
+    Elaborator,
+    Kernel,
+}
+
+/// A function defined by well-founded recursion as Lean's `WF.EqnInfo` records it, for its equation lemmas: the
+/// definition after `cleanPreDef` (`ty`, `value`, with recursive calls to the clique's functions), the clique, the
+/// non-recursive definition, and the fixed parameters (their number, each function's map from its parameters to
+/// them, the dependencies among them); with the module that defined it.
+#[derive(Clone, Debug)]
+pub struct WfEqnInfo {
+    pub lparams: Vec<Name>,
+    pub ty: Expr,
+    pub value: Expr,
+    pub decl_names: Vec<Name>,
+    pub non_rec: Name,
+    pub num_fixed: u32,
+    pub perms: Vec<Vec<Option<u32>>>,
+    pub rev_deps: Vec<Vec<Vec<u32>>>,
+    pub module: u32,
+}
+
+/// The pre-definition registered by `Structural.eqnInfoExt`, before smart unfolding removes unused lets.
+#[derive(Clone, Debug)]
+pub struct StructuralEqnInfo {
+    pub lparams: Vec<Name>,
+    pub ty: Expr,
+    pub value: Expr,
+    pub decl_names: Vec<Name>,
+    pub rec_arg_pos: u32,
+    pub num_fixed: u32,
+    pub perms: Vec<Vec<Option<u32>>>,
+    pub rev_deps: Vec<Vec<Vec<u32>>>,
+    pub module: u32,
+}
+
+/// One change of which constant a name stands for: revisions form a tree, a branch of it is selected.
+#[derive(Clone, Copy)]
+struct ConstantRevision {
+    parent: u32,
+    depth: u32,
+    name: Name,
+    old: u32,
+    value: u32,
+}
+
+/// The steps between two revisions.
+#[derive(Clone)]
+pub(crate) struct Walk {
+    from: usize,
+    to: usize,
+    steps: std::rc::Rc<[(Name, u32, u32)]>,
+}
+
+fn constant_depth(revisions: &[ConstantRevision], revision: usize) -> usize {
+    if revision == 0 { 0 } else { revisions[revision - 1].depth as usize }
+}
+
+fn constant_walk(revisions: &[ConstantRevision], from: usize, to: usize) -> Walk {
+    let (mut at, mut target) = (from, to);
+    let (mut back, mut forward) = (Vec::new(), Vec::new());
+    while at != target {
+        if constant_depth(revisions, at) >= constant_depth(revisions, target) {
+            let ConstantRevision { parent, name, old, value, .. } = revisions[at - 1];
+            back.push((name, old, value));
+            at = parent as usize;
+        } else {
+            let ConstantRevision { parent, name, old, value, .. } = revisions[target - 1];
+            forward.push((name, value, old));
+            target = parent as usize;
+        }
+    }
+    back.extend(forward.into_iter().rev());
+    Walk { from, to, steps: back.into() }
+}
+
+/// The constants of an elaboration: the environment's, then the ones the elaboration adds.
 ///
-/// A constant is made into a [`Const`] the first time it is asked for and
-/// kept, so that references to it stay valid as long as the view.
+/// A constant has an index.  The imported ones are the rows of the environment's constant table that were there
+/// when this was made (a name some modules hold copies of has a row for each); the added ones follow.  A constant is
+/// made into a [`Const`] the first time it is asked for and kept, so that references to it stay valid as long as
+/// `self`.
+///
+/// With a view ([`Env::new`]), the lookups by name ([`Env::get_eager`], [`Env::get`], [`Env::contains`]) give what a
+/// file with that view sees: nothing of a module outside it, and an axiom for a definition whose body it does not
+/// see.  Without one ([`Env::of_store`]), they give the constant as its module has it, and who may see it is for
+/// the caller to decide (`meta::visible`).
 pub struct Env {
     env: Arc<StoreEnv>,
-    view: View,
-    /// Boxes are never moved or dropped while the view lives, so a
-    /// reference into one stays valid as long as `self`.
-    made: RefCell<Vec<Box<Const>>>,
-    index: RefCell<FxHashMap<Name, Option<u32>>>,
-    added: RefCell<Vec<Name>>,
+    view: Option<View>,
+    /// The view that decides which row an imported name stands for when no view filters the lookups.
+    pointing: Option<View>,
+    imported: usize,
+    /// Boxes are never moved or dropped while `self` lives, so a reference into one stays valid as long as `self`.
+    arena: RefCell<Vec<Box<Const>>>,
+    /// The slot of each imported row that was made.
+    rows: RefCell<FxHashMap<u32, u32>>,
+    /// With a view: the slot of what the view sees of a name.
+    seen: RefCell<FxHashMap<Name, Option<u32>>>,
+    /// The slot of each added constant.
+    local: RefCell<Vec<u32>>,
+    /// The index of each name the added constants changed (`u32::MAX`: none).
+    index: RefCell<FxHashMap<Name, u32>>,
+    revisions: Vec<ConstantRevision>,
+    revision: usize,
+    last_walk: Option<Walk>,
+    repeated: FxHashMap<Name, Vec<u32>>,
+    kernel_only: rustc_hash::FxHashSet<usize>,
+    commit_abandoned: rustc_hash::FxHashSet<usize>,
+    /// The functions defined by well-founded recursion.
+    pub wf: crate::shared::Shared<FxHashMap<Name, WfEqnInfo>>,
+    pub structural: crate::shared::Shared<FxHashMap<Name, StructuralEqnInfo>>,
 }
 
 impl Env {
-    pub fn new(env: Arc<StoreEnv>, view: View) -> Self {
+    fn make_env(env: Arc<StoreEnv>, view: Option<View>) -> Self {
+        let imported = env.const_count();
         Self {
             env,
             view,
-            made: RefCell::new(Vec::new()),
+            pointing: None,
+            imported,
+            arena: RefCell::new(Vec::new()),
+            rows: RefCell::new(FxHashMap::default()),
+            seen: RefCell::new(FxHashMap::default()),
+            local: RefCell::new(Vec::new()),
             index: RefCell::new(FxHashMap::default()),
-            added: RefCell::new(Vec::new()),
+            revisions: Vec::new(),
+            revision: 0,
+            last_walk: None,
+            repeated: FxHashMap::default(),
+            kernel_only: Default::default(),
+            commit_abandoned: Default::default(),
+            wf: Default::default(),
+            structural: Default::default(),
         }
+    }
+
+    /// The constants as a file with `view` sees them.
+    pub fn new(env: Arc<StoreEnv>, view: View) -> Self {
+        Self::make_env(env, Some(view))
+    }
+
+    /// The constants of `env`, each as its module has it.
+    pub fn of_store(env: Arc<StoreEnv>) -> Self {
+        Self::make_env(env, None)
+    }
+
+    /// No constants, over an environment of its own that holds nothing.
+    pub fn empty() -> Self {
+        Self::of_store(Arc::new(StoreEnv::new()))
+    }
+
+    /// The constants `consts` alone, as added ones (leap-elab's `Env::new`, for tests).
+    pub fn from_consts(consts: Vec<Const>) -> Self {
+        let mut env = Self::empty();
+        for c in consts {
+            env.push(c);
+        }
+        env
     }
 
     pub fn store_env(&self) -> &Arc<StoreEnv> {
         &self.env
     }
 
+    /// The view the lookups by name go through.
     pub fn view(&self) -> &View {
-        &self.view
+        self.view.as_ref().expect("an environment of one file")
     }
 
-    /// The constant `n`, as the view sees it.
-    pub fn get_eager(&self, n: Name) -> Option<&Const> {
-        let known = self.index.borrow().get(&n).copied();
+    /// Let `view` decide which row an imported name stands for.
+    pub fn point_at(&mut self, view: Option<View>) {
+        self.pointing = view;
+    }
+
+    fn slot(&self, slot: u32) -> &Const {
+        let all = self.arena.borrow();
+        let constant: *const Const = &*all[slot as usize];
+        // SAFETY: the box is owned by `self.arena`, which only grows.
+        unsafe { &*constant }
+    }
+
+    fn keep(&self, c: Const) -> u32 {
+        let mut all = self.arena.borrow_mut();
+        all.push(Box::new(c));
+        all.len() as u32 - 1
+    }
+
+    /// The row an imported name stands for: the one the view sees; without a view, or when it sees none, the newest.
+    fn row_of(&self, n: Name) -> Option<u32> {
+        let view = self.view.as_ref().or(self.pointing.as_ref());
+        if let Some(view) = view
+            && let Some(info) = self.env.find_const(view, n.id())
+            && (info.index as usize) < self.imported
+        {
+            return Some(info.index);
+        }
+        let mut index = self.env.find_anywhere(n.id())?.index;
+        while index as usize >= self.imported {
+            index = self.env.const_row(index).next;
+            if index == shomei_store::env::NONE {
+                return None;
+            }
+        }
+        Some(index)
+    }
+
+    /// The index of the constant `n` stands for.
+    #[inline]
+    pub fn index_of(&self, n: Name) -> Option<usize> {
+        if let Some(&i) = self.index.borrow().get(&n) {
+            return (i != u32::MAX).then_some(i as usize);
+        }
+        self.row_of(n).map(|i| i as usize)
+    }
+
+    pub fn len(&self) -> usize {
+        self.imported + self.local.borrow().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn imported_len(&self) -> usize {
+        self.imported
+    }
+
+    /// The `i`-th constant, as its module has it.
+    pub fn at_eager(&self, i: usize) -> &Const {
+        if i >= self.imported {
+            return self.slot(self.local.borrow()[i - self.imported]);
+        }
+        let known = self.rows.borrow().get(&(i as u32)).copied();
         let slot = match known {
             Some(slot) => slot,
             None => {
-                let made = self.make(n).map(|c| {
-                    let mut all = self.made.borrow_mut();
-                    all.push(Box::new(c));
-                    all.len() as u32 - 1
-                });
-                self.index.borrow_mut().insert(n, made);
-                made
+                let row = self.env.const_row(i as u32);
+                let slot = self.keep(self.decode(&row, false).expect("a row of the constant table is a constant of its unit"));
+                self.rows.borrow_mut().insert(i as u32, slot);
+                slot
             }
         };
-        slot.map(|i| {
-            let all = self.made.borrow();
-            let constant: *const Const = &*all[i as usize];
-            // SAFETY: the box is owned by `self.made`, which only grows.
-            unsafe { &*constant }
-        })
+        self.slot(slot)
     }
 
-    /// Add a constant that is not in the view's modules: one the file being
-    /// processed makes.  It hides a constant of the same name.
-    pub fn add(&self, c: Const) {
-        let name = c.name;
-        let mut all = self.made.borrow_mut();
-        all.push(Box::new(c));
-        self.index.borrow_mut().insert(name, Some(all.len() as u32 - 1));
-        self.added.borrow_mut().push(name);
+    #[inline]
+    pub fn at(&self, _st: &Store, i: usize) -> &Const {
+        self.at_eager(i)
     }
 
-    /// The constant `n` when it is one of the added ones ([`Env::add`]).
-    pub fn get_added(&self, n: Name) -> Option<&Const> {
-        if !self.added.borrow().contains(&n) {
-            return None;
+    pub fn name_at(&self, i: usize) -> Name {
+        if i >= self.imported { self.at_eager(i).name } else { self.env.const_row(i as u32).name.into() }
+    }
+
+    /// The module of the imported constant `i`, and how its module shows it to importers: whether at all, and
+    /// whether with its body.
+    pub fn row_module(&self, i: usize) -> (u32, bool, bool) {
+        let row = self.env.const_row(i as u32);
+        (
+            row.module,
+            row.flags & shomei_store::env::CONST_EXPORTED != 0,
+            row.flags & shomei_store::env::CONST_BODY_EXPORTED != 0,
+        )
+    }
+
+    /// [`Kind::tag`] of the `i`-th constant.
+    pub fn kind_tag(&self, _st: &Store, i: usize) -> u8 {
+        if i >= self.imported { self.at_eager(i).kind.tag() } else { self.env.const_row(i as u32).kind }
+    }
+
+    /// What the view sees of `n`.
+    fn seen_slot(&self, view: &View, n: Name) -> Option<u32> {
+        if let Some(&slot) = self.seen.borrow().get(&n) {
+            return slot;
         }
-        self.get_eager(n)
+        let slot = self.env.find_const(view, n.id()).filter(|info| (info.index as usize) < self.imported).and_then(|info| {
+            let hidden = info.body_hidden
+                && matches!(info.row.kind, Kind::DEFINITION | Kind::THEOREM | Kind::OPAQUE);
+            if hidden {
+                self.decode(&info.row, true).map(|c| self.keep(c))
+            } else {
+                // The constant as its module has it: the same one `at` gives.
+                let _ = self.at_eager(info.index as usize);
+                self.rows.borrow().get(&info.index).copied()
+            }
+        });
+        self.seen.borrow_mut().insert(n, slot);
+        slot
     }
 
-    /// The constants added so far ([`Env::add`]), in order.
-    pub fn added(&self) -> Vec<Name> {
-        self.added.borrow().clone()
+    /// The constant `n`: with a view, as the view sees it.
+    pub fn get_eager(&self, n: Name) -> Option<&Const> {
+        if let Some(&i) = self.index.borrow().get(&n) {
+            return (i != u32::MAX).then(|| self.at_eager(i as usize));
+        }
+        match &self.view {
+            Some(view) => self.seen_slot(view, n).map(|slot| self.slot(slot)),
+            None => self.row_of(n).map(|i| self.at_eager(i as usize)),
+        }
     }
 
-    /// The constant `n` (leap-elab's signature: the store is where lazily
-    /// decoded constants go; here they are made by the view itself).
+    #[inline]
+    pub(crate) fn get_indexed_eager(&self, n: Name) -> Option<(usize, &Const)> {
+        let i = self.index_of(n)?;
+        Some((i, self.at_eager(i)))
+    }
+
+    /// The constant `n` (leap-elab's signature: the store is where lazily decoded constants go; here they are made
+    /// by the environment itself).
+    #[inline]
     pub fn get(&self, _st: &Store, n: Name) -> Option<&Const> {
         self.get_eager(n)
     }
 
-    pub fn contains(&self, n: Name) -> bool {
-        matches!(self.index.borrow().get(&n), Some(Some(_))) || self.env.find_const(&self.view, n.id()).is_some()
+    #[inline]
+    pub fn get_indexed(&self, _st: &Store, n: Name) -> Option<(usize, &Const)> {
+        self.get_indexed_eager(n)
     }
 
-    fn make(&self, n: Name) -> Option<Const> {
-        let info = self.env.find_const(&self.view, n.id())?;
-        let hidden = info.body_hidden;
-        let decl = self.env.decl(info.row.unit);
+    pub fn contains(&self, n: Name) -> bool {
+        if let Some(&i) = self.index.borrow().get(&n) {
+            return i != u32::MAX;
+        }
+        match &self.view {
+            Some(view) => self.env.find_const(view, n.id()).is_some_and(|info| (info.index as usize) < self.imported),
+            None => self.row_of(n).is_some(),
+        }
+    }
+
+    /// The number of universe parameters of `n`.
+    pub fn lparam_count(&self, n: Name) -> Option<usize> {
+        self.get_eager(n).map(|c| c.lparams.len())
+    }
+
+    /// A theorem's proof.  The environment holds the proofs it has: one it does not have cannot be asked for.
+    #[inline]
+    pub fn thm_value(&self, _st: &Store, value: &LazyExpr) -> Expr {
+        value.get_ready().expect("the environment does not hold this theorem's proof")
+    }
+
+    /// The value of `c`.
+    #[inline]
+    pub fn value(&self, st: &Store, c: &Const) -> Option<Expr> {
+        match &c.kind {
+            Kind::Def { value, .. } | Kind::Opaque { value, .. } => Some(*value),
+            Kind::Thm { value, .. } => value.get_ready().map(|_| self.thm_value(st, value)),
+            _ => None,
+        }
+    }
+
+    pub fn wf_get(&self, _st: &Store, n: Name) -> Option<&WfEqnInfo> {
+        self.wf.get(&n)
+    }
+
+    pub fn structural_get(&self, _st: &Store, n: Name) -> Option<&StructuralEqnInfo> {
+        self.structural.get(&n)
+    }
+
+    // The added constants.
+
+    fn install(&self, c: Const) -> usize {
+        let slot = self.keep(c);
+        let mut local = self.local.borrow_mut();
+        local.push(slot);
+        self.imported + local.len() - 1
+    }
+
+    /// Add a constant the file being processed makes, outside the record of revisions: it hides a constant of the
+    /// same name.
+    pub fn add(&self, c: Const) {
+        let name = c.name;
+        let i = self.install(c);
+        self.index.borrow_mut().insert(name, i as u32);
+    }
+
+    /// The constant `n` when it is one of the added ones.
+    pub fn get_added(&self, n: Name) -> Option<&Const> {
+        let i = *self.index.borrow().get(&n)?;
+        (i != u32::MAX && i as usize >= self.imported).then(|| self.at_eager(i as usize))
+    }
+
+    /// The names of the added constants, in order.
+    pub fn added(&self) -> Vec<Name> {
+        (self.imported..self.len()).map(|i| self.name_at(i)).collect()
+    }
+
+    /// Add a constant of a name that stands for none; its index.
+    pub fn push(&mut self, c: Const) -> usize {
+        assert!(self.index_of(c.name).is_none(), "a second constant of one name");
+        let name = c.name;
+        let i = self.install(c);
+        self.revise(name, i as u32);
+        i
+    }
+
+    /// Add another constant of a name that stands for one: the name stands for the new one from here on.
+    pub fn push_repeated(&mut self, c: Const) -> usize {
+        let name = c.name;
+        let old = self.index_of(name).expect("a constant of the name") as u32;
+        let i = self.install(c);
+        self.repeated.entry(name).or_insert_with(|| vec![old]).push(i as u32);
+        self.revise(name, i as u32);
+        i
+    }
+
+    pub fn is_repeated(&self, n: Name) -> bool {
+        self.repeated.contains_key(&n)
+    }
+
+    pub fn copies(&self, n: Name) -> Option<&[u32]> {
+        self.repeated.get(&n).map(Vec::as_slice)
+    }
+
+    pub fn repeated(&self) -> impl Iterator<Item = (Name, &[u32])> {
+        self.repeated.iter().map(|(&n, is)| (n, is.as_slice()))
+    }
+
+    pub fn unlist(&mut self, n: Name, keep: impl Fn(usize) -> bool) {
+        if let Some(is) = self.repeated.get_mut(&n) {
+            is.retain(|&i| keep(i as usize));
+            if is.len() < 2 {
+                self.repeated.remove(&n);
+            }
+        }
+    }
+
+    /// Let the name of the `i`-th constant stand for it.
+    pub fn point(&mut self, i: usize) {
+        let n = self.name_at(i);
+        if self.index_of(n) != Some(i) {
+            self.revise(n, i as u32);
+        }
+    }
+
+    pub fn since<'a>(&'a self, st: &'a Store, i: usize) -> impl ExactSizeIterator<Item = &'a Const> {
+        assert!(i <= self.len());
+        (i..self.len()).map(move |j| self.at(st, j))
+    }
+
+    pub fn names_since(&self, i: usize) -> impl ExactSizeIterator<Item = Name> + '_ {
+        assert!(i <= self.len());
+        (i..self.len()).map(move |j| self.name_at(j))
+    }
+
+    /// Let `n` stand for no constant.
+    pub fn forget(&mut self, n: Name) {
+        self.revise(n, u32::MAX);
+    }
+
+    /// What `n` stands for where the added constants have not changed it, as an entry of the index.
+    fn base_index(&self, n: Name) -> u32 {
+        self.row_of(n).unwrap_or(u32::MAX)
+    }
+
+    fn current_index(&self, n: Name) -> u32 {
+        match self.index.borrow().get(&n) {
+            Some(&i) => i,
+            None => self.base_index(n),
+        }
+    }
+
+    fn set_index(&self, n: Name, value: u32) {
+        self.index.borrow_mut().insert(n, value);
+    }
+
+    fn revise(&mut self, n: Name, value: u32) {
+        let old = self.current_index(n);
+        let parent = u32::try_from(self.revision).expect("constant revision count fits in u32");
+        let depth = u32::try_from(constant_depth(&self.revisions, self.revision) + 1).expect("constant revision depth fits in u32");
+        self.revisions.push(ConstantRevision { parent, depth, name: n, old, value });
+        self.revision = self.revisions.len();
+        self.set_index(n, value);
+    }
+
+    pub(crate) fn revision(&self) -> usize {
+        self.revision
+    }
+
+    /// The names whose constant differs between revision `previous` and the current one.
+    pub(crate) fn unselected_since(&self, mut previous: usize) -> Vec<Name> {
+        let mut current = self.revision;
+        let revisions = &self.revisions;
+        let mut names = Vec::new();
+        while previous != current {
+            if constant_depth(revisions, previous) >= constant_depth(revisions, current) {
+                let ConstantRevision { parent, name, value, .. } = revisions[previous - 1];
+                if value != u32::MAX {
+                    names.push(name);
+                }
+                previous = parent as usize;
+            } else {
+                let ConstantRevision { parent, name, old, .. } = revisions[current - 1];
+                if old != u32::MAX {
+                    names.push(name);
+                }
+                current = parent as usize;
+            }
+        }
+        names
+    }
+
+    /// Go to revision `target`.
+    pub(crate) fn select(&mut self, mut target: usize) {
+        let mut forward = Vec::new();
+        while self.revision != target {
+            if constant_depth(&self.revisions, self.revision) >= constant_depth(&self.revisions, target) {
+                let ConstantRevision { parent, name, old, .. } = self.revisions[self.revision - 1];
+                self.set_index(name, old);
+                self.revision = parent as usize;
+            } else {
+                forward.push(target);
+                target = self.revisions[target - 1].parent as usize;
+            }
+        }
+        for v in forward.into_iter().rev() {
+            let ConstantRevision { name, value, .. } = self.revisions[v - 1];
+            self.set_index(name, value);
+            self.revision = v;
+        }
+    }
+
+    pub(crate) fn enter(&mut self, target: usize) -> Walk {
+        let walk = match &self.last_walk {
+            Some(w) if w.from == self.revision && w.to == target => w.clone(),
+            _ => {
+                let w = constant_walk(&self.revisions, self.revision, target);
+                self.last_walk = Some(w.clone());
+                w
+            }
+        };
+        for &(n, value, _) in walk.steps.iter() {
+            self.set_index(n, value);
+        }
+        self.revision = target;
+        walk
+    }
+
+    pub(crate) fn leave(&mut self, walk: &Walk) {
+        self.select(walk.to);
+        for &(n, _, old) in walk.steps.iter().rev() {
+            self.set_index(n, old);
+        }
+        self.revision = walk.from;
+    }
+
+    pub(crate) fn mark_kernel_only(&mut self, i: usize) {
+        self.kernel_only.insert(i);
+    }
+
+    pub(crate) fn is_kernel_only(&self, i: usize) -> bool {
+        self.kernel_only.contains(&i)
+    }
+
+    pub(crate) fn has_kernel_only(&self) -> bool {
+        !self.kernel_only.is_empty()
+    }
+
+    pub(crate) fn kernel_only_len(&self) -> usize {
+        self.kernel_only.len()
+    }
+
+    pub(crate) fn mark_commit_abandoned(&mut self, i: usize) {
+        self.commit_abandoned.insert(i);
+    }
+
+    pub(crate) fn is_commit_abandoned(&self, i: usize) -> bool {
+        self.commit_abandoned.contains(&i)
+    }
+
+    /// The constant of a row; with `hidden`, as a view sees it that does not see its body.
+    fn decode(&self, row: &shomei_store::env::ConstRow, hidden: bool) -> Option<Const> {
+        let n: Name = row.name.into();
+        let decl = self.env.decl(row.unit);
         let axiom = |val: &shomei_store::decl::ConstVal, unsafe_: bool| Const {
             name: val.name.into(),
             lparams: names(&val.lparams),
@@ -678,4 +1169,10 @@ pub(crate) fn replace_with<T>(
     drop(file);
     std::fs::rename(&tmp, path)?;
     Ok(out)
+}
+
+/// Write `bytes` to `path` as a new file renamed over the old one: files that are read while they are replaced are
+/// never modified in place.
+pub(crate) fn replace(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    replace_with(path, |out| std::io::Write::write_all(out, bytes))
 }

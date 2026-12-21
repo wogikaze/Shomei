@@ -103,3 +103,8 @@ pub fn add_macro_scope(names: &mut Names, ctx: Name, n: Name, k: u64) -> Name {
     }
     review(names, v.name, imported, ctx, &[k])
 }
+
+/// Lean's `Name.hash`.
+pub fn name_hash(names: &crate::name::Names, n: Name) -> u64 {
+    names.lean_hash(n)
+}

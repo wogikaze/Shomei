@@ -1579,7 +1579,7 @@ mod tests {
         let ns = names.of("X");
         let mut parsers = Parsers::empty(&mut names);
         let exprs = Exprs::new(Base::default(), vec![], vec![], vec![]);
-        let env = Env::new(vec![]);
+        let env = Env::from_consts(vec![]);
         let mut tables = Plain { names: &mut names, ex: &exprs, env: &env, ns: &TopScope };
         let mut src = Src::new(&mut tables, None);
         let mut export = Export::default();
@@ -1611,7 +1611,7 @@ mod tests {
         let ns = names.of("X");
         let mut parsers = Parsers::empty(&mut names);
         let exprs = Exprs::new(Base::default(), vec![], vec![], vec![]);
-        let env = Env::new(vec![]);
+        let env = Env::from_consts(vec![]);
         let mut tables = Plain { names: &mut names, ex: &exprs, env: &env, ns: &TopScope };
         let mut src = Src::new(&mut tables, None);
         let mut export = Export::default();

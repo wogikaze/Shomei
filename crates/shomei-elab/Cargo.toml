@@ -19,3 +19,4 @@ blake3 = "1"
 smallvec = "1"
 num-bigint = { version = "0.4", features = ["serde"] }
 num-traits = "0.2"
+num-integer = "0.1"

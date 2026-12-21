@@ -10,18 +10,31 @@
 #![allow(dead_code)]
 
 pub mod artifact;
+pub mod branch_terms;
+pub mod build;
+pub mod core;
 pub mod elab;
 pub mod env;
 pub mod expr;
 pub mod front;
 pub mod info;
+pub mod instr;
+pub mod json;
+pub mod kernel;
+pub mod known;
+pub mod lean_rt;
 pub mod level;
+pub mod lsp;
 pub mod meta;
 pub mod modules;
 pub mod name;
 pub mod parse;
+pub mod pp;
 pub mod pretty;
+pub mod record;
+pub mod record_bin;
 pub mod shared;
+pub mod stack;
 pub mod syntax;
 pub mod term;
 pub mod units;

@@ -12,6 +12,8 @@
 //! - a [`Node`] is leap-elab's encoding of a term in five words.  The
 //!   store has its own; nodes are converted on the way in and out.
 
+pub(crate) mod syntax_value;
+
 use crate::{
     level::{Level, LevelStore, Levels},
     name::Name,
@@ -26,20 +28,34 @@ use shomei_store::{
 };
 use std::sync::Arc;
 
-/// A term: the store's identifier.
+/// A term: the store's identifier, with the mark of the scratch tier moved (see the conversions).
 #[repr(transparent)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Expr(pub u32);
 
+/// The bit of the store's identifiers of the scratch tier.
+const STORE_SCRATCH: u32 = 1 << 31;
+
+// The store marks the scratch tier with the top bit.  Here the mark is the bit below it: the ported code packs a
+// flag into the top bit of an identifier, and keeps the identifiers from `0xF000_0000` for other uses.  The lasting
+// tiers therefore hold at most 2^30 terms, as leap-elab's do.
 impl From<ExprId> for Expr {
+    #[inline]
     fn from(e: ExprId) -> Self {
-        Expr(e.0)
+        if e.0 & STORE_SCRATCH != 0 {
+            debug_assert!(e.0 & SCRATCH == 0, "the scratch tier is full");
+            Expr((e.0 & !STORE_SCRATCH) | SCRATCH)
+        } else {
+            debug_assert!(e.0 & SCRATCH == 0, "the lasting tiers are full");
+            Expr(e.0)
+        }
     }
 }
 
 impl From<Expr> for ExprId {
+    #[inline]
     fn from(e: Expr) -> Self {
-        ExprId(e.0)
+        if e.0 & SCRATCH != 0 { ExprId((e.0 & !SCRATCH) | STORE_SCRATCH) } else { ExprId(e.0) }
     }
 }
 
@@ -110,8 +126,7 @@ impl ProjIndex {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct KV(pub u32);
 
-/// Lean's `DataValue` (without syntax values, which no term of a checked
-/// declaration carries).
+/// Lean's `DataValue`.
 #[derive(Clone, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
 pub enum KVal {
     Str(Box<str>),
@@ -119,6 +134,8 @@ pub enum KVal {
     Name(Name),
     Nat(BigUint),
     Int(num_bigint::BigInt),
+    /// Syntax: only terms the elaborator makes for itself carry it (a pattern's reference), never a declaration's.
+    Syntax(std::rc::Rc<syntax_value::SyntaxValue>),
 }
 
 /// The view of a term.
@@ -388,7 +405,7 @@ impl std::ops::Index<usize> for KvPool {
 }
 
 /// The bit of an identifier of the scratch tier.
-const SCRATCH: u32 = 1 << 31;
+const SCRATCH: u32 = 1 << 30;
 
 /// The terms of an environment and of the declaration being elaborated.
 pub struct Exprs {
@@ -575,6 +592,12 @@ impl Exprs {
         e.0 & SCRATCH == 0 || ((e.0 & !SCRATCH) as usize) < self.checkpoint_len()
     }
 
+    /// The first term id made after the checkpoint (leap-elab's signature also counts big numbers and strings at
+    /// it, which the store does not forget).
+    pub fn checkpoint_lens(&self) -> (u32, u32, u32) {
+        (SCRATCH | self.checkpoint_len() as u32, 0, 0)
+    }
+
     fn checkpoint_len(&self) -> usize {
         self.checkpoint.len()
     }
@@ -676,3 +699,56 @@ impl Exprs {
         self.proj_index_cmp(left, right) == std::cmp::Ordering::Equal
     }
 }
+
+const CHUNK_SLOTS: usize = 26;
+
+/// Append-only fixed-address arena allowing `&self` appends without invalidating `&T` references to earlier elements.
+pub(crate) struct ChunkedArena<T, const BASE: usize = 64> {
+    chunks: [std::cell::OnceCell<Box<[std::cell::OnceCell<T>]>>; CHUNK_SLOTS],
+    len: std::cell::Cell<usize>,
+}
+
+impl<T, const BASE: usize> Default for ChunkedArena<T, BASE> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T, const BASE: usize> ChunkedArena<T, BASE> {
+    pub(crate) fn new() -> Self {
+        const { assert!(BASE.is_power_of_two()) };
+        Self {
+            chunks: [const { std::cell::OnceCell::new() }; CHUNK_SLOTS],
+            len: std::cell::Cell::new(0),
+        }
+    }
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.len.get()
+    }
+    #[inline]
+    fn chunk_pos(idx: usize) -> (usize, usize) {
+        let shifted = idx + BASE;
+        let c = (usize::BITS - 1 - shifted.leading_zeros()) as usize - BASE.trailing_zeros() as usize;
+        let off = shifted - (BASE << c);
+        (c, off)
+    }
+    pub(crate) fn push_shared(&self, val: T) -> usize {
+        let idx = self.len.get();
+        let (c, off) = Self::chunk_pos(idx);
+        let chunk = self.chunks[c].get_or_init(|| {
+            let cap = BASE << c;
+            (0..cap).map(|_| std::cell::OnceCell::new()).collect()
+        });
+        assert!(chunk[off].set(val).is_ok(), "arena slot already initialized");
+        self.len.set(idx + 1);
+        idx
+    }
+    #[inline]
+    pub(crate) fn get(&self, idx: usize) -> &T {
+        assert!(idx < self.len.get(), "persisted pool index out of bounds");
+        let (c, off) = Self::chunk_pos(idx);
+        self.chunks[c].get().expect("arena chunk")[off].get().expect("arena slot")
+    }
+}
+
