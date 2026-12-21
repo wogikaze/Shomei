@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/shomei-aitp",
     "crates/shomei-store",
+    "crates/shomei-host",
 ]
 
 [workspace.package]
@@ -27,6 +28,7 @@ libc = "0.2"
 bytemuck = { version = "1", features = ["derive"] }
 hashbrown = "0.15"
 parking_lot = "0.12"
+toml = "0.8"
 
 [profile.release]
 lto = "thin"

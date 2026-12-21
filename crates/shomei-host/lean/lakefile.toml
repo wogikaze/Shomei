@@ -1,0 +1,13 @@
+name = "shomei-host"
+version = "0.1.0"
+defaultTargets = ["shomei-host"]
+
+[[lean_lib]]
+name = "ShomeiHost"
+
+[[lean_exe]]
+name = "shomei-host"
+root = "Main"
+# The tool loads the environment extensions of the modules it reads, which
+# runs their initializers through the interpreter.
+supportInterpreter = true

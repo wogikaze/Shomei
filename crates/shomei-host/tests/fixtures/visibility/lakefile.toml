@@ -1,0 +1,12 @@
+name = "visibility"
+defaultTargets = ["Vis", "Classic"]
+
+[leanOptions]
+autoImplicit = false
+
+[[lean_lib]]
+name = "Vis"
+leanOptions = { maxSynthPendingDepth = 3 }
+
+[[lean_lib]]
+name = "Classic"

@@ -8,9 +8,12 @@
 //! - [`store`]: the persistent tier, the scratch tier and proof-state regions.
 //! - [`ops`]: substitution and abstraction.
 //! - [`decl`], [`ndjson`]: kernel declarations and the lean4export format.
+//! - [`aux`]: the entries of Lean's environment extensions.
+//! - [`s2`]: comparing two elaborations of a declaration.
 //! - [`shared`], [`intern`]: the append-only storage and hash-consing tables
 //!   underneath.
 
+pub mod aux;
 pub mod decl;
 pub mod expr;
 pub mod hash;
@@ -20,6 +23,7 @@ pub mod level;
 pub mod name;
 pub mod ndjson;
 pub mod ops;
+pub mod s2;
 pub mod shared;
 pub mod store;
 

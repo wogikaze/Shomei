@@ -1,0 +1,237 @@
+//! The host adapter: the thin layer that asks a host to build a project and
+//! to write its environment (`architecture/environment-import.md`).
+//!
+//! Two hosts are supported (D26): the official Lean toolchain with Lake,
+//! and Leap.  On the official toolchain the host tool runs as a compiled
+//! program.  Leap has its own format for compiled modules, which the
+//! compiled tool cannot read, so there the tool's sources are elaborated by
+//! Leap itself as part of a driver file that imports the modules to export.
+
+use crate::{
+    tool::{DeclFiles, HostTool, Level},
+    toolchain::{HostError, Leap, LeanToolchain, Output, Result, err, io_err, run},
+    workspace::Workspace,
+};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+/// Which host does the work.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HostKind {
+    /// The official Lean toolchain and Lake.
+    Lean,
+    Leap,
+}
+
+impl HostKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            HostKind::Lean => "lean",
+            HostKind::Leap => "leap",
+        }
+    }
+}
+
+/// What to export.
+#[derive(Clone, Debug, Default)]
+pub struct ExportRequest {
+    /// The modules whose import closure is the environment to read.
+    pub roots: Vec<String>,
+    /// Write only what these modules declare.
+    pub only: Option<Vec<String>>,
+    /// Write only these constants and what they depend on.  Each is a JSON
+    /// array of name components (`["Nat","add"]`).
+    pub targets: Option<Vec<String>>,
+}
+
+/// A host.
+#[derive(Clone, Debug)]
+pub struct Host {
+    pub kind: HostKind,
+    pub lean: LeanToolchain,
+    pub leap: Option<Leap>,
+}
+
+const LEAP_SOURCES: &[&str] = &[
+    include_str!("../lean/ShomeiHost/Out.lean"),
+    include_str!("../lean/ShomeiHost/Decls.lean"),
+    include_str!("../lean/ShomeiHost/Extra.lean"),
+];
+
+/// A Lean string literal.
+fn lean_string(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// A Lean term for a module name.
+fn lean_name(module: &str) -> String {
+    module.split('.').fold("Lean.Name.anonymous".to_string(), |n, part| format!("(Lean.Name.mkStr {n} {})", lean_string(part)))
+}
+
+fn lean_name_set(modules: Option<&[String]>) -> String {
+    match modules {
+        None => "none".to_string(),
+        Some(modules) => format!(
+            "(some (([{}] : List Lean.Name).foldl (·.insert ·) {{}}))",
+            modules.iter().map(|m| lean_name(m)).collect::<Vec<_>>().join(", ")
+        ),
+    }
+}
+
+impl Host {
+    /// The host to use: the one asked for, or Leap when it is installed and
+    /// the official toolchain otherwise (D10, D26).
+    pub fn discover(preferred: Option<HostKind>) -> Result<Self> {
+        let lean = LeanToolchain::find()?;
+        let leap = Leap::find();
+        let kind = match preferred {
+            Some(HostKind::Leap) if leap.is_none() => return err("Leap is not installed (set SHOMEI_LEAP)"),
+            Some(kind) => kind,
+            None if leap.is_some() => HostKind::Leap,
+            None => HostKind::Lean,
+        };
+        Ok(Self { kind, lean, leap })
+    }
+
+    /// The same host working as `kind`.
+    pub fn with_kind(&self, kind: HostKind) -> Result<Self> {
+        if kind == HostKind::Leap && self.leap.is_none() {
+            return err("Leap is not installed (set SHOMEI_LEAP)");
+        }
+        Ok(Self { kind, ..self.clone() })
+    }
+
+    fn leap(&self) -> &Leap {
+        self.leap.as_ref().expect("checked when the host was chosen")
+    }
+
+    /// Build targets of a project (its default targets when none are given).
+    pub fn build(&self, workspace: &Workspace, targets: &[String], timeout: Duration) -> Result<Output> {
+        let mut command = match self.kind {
+            HostKind::Lean => self.lean.command(&self.lean.lake()),
+            HostKind::Leap => self.leap().command(),
+        };
+        command.arg("build").args(targets).current_dir(&workspace.root);
+        run(&mut command, timeout)
+    }
+
+    /// Write the declarations asked for into `out_dir`.
+    pub fn export_decls(
+        &self,
+        workspace: &Workspace,
+        request: &ExportRequest,
+        out_dir: &Path,
+        timeout: Duration,
+    ) -> Result<DeclFiles> {
+        match self.kind {
+            HostKind::Lean => HostTool::get(&self.lean)?.decls(
+                &workspace.lean_path(&self.lean),
+                &request.roots,
+                request.only.as_deref(),
+                request.targets.as_deref(),
+                out_dir,
+                timeout,
+            ),
+            HostKind::Leap => {
+                std::fs::create_dir_all(out_dir).map_err(|e| io_err(out_dir.display(), e))?;
+                let files = DeclFiles { decls: out_dir.join("decls.ndjson"), modules: out_dir.join("modules.ndjson") };
+                let targets = match &request.targets {
+                    None => "pure none".to_string(),
+                    Some(targets) => {
+                        let names = out_dir.join("targets.json");
+                        std::fs::write(&names, targets.join("\n")).map_err(|e| io_err(names.display(), e))?;
+                        format!("some <$> ShomeiHost.readNames {}", lean_string(&names.to_string_lossy()))
+                    }
+                };
+                let body = format!(
+                    "  let env ← Lean.getEnv\n  let targets ← ({targets} : IO (Option (Array Lean.Name)))\n  ShomeiHost.exportDecls env {} {} {} targets\n",
+                    lean_string(&files.decls.to_string_lossy()),
+                    lean_string(&files.modules.to_string_lossy()),
+                    lean_name_set(request.only.as_deref()),
+                );
+                self.run_leap_driver(workspace, &request.roots, &body, timeout)?;
+                Ok(files)
+            }
+        }
+    }
+
+    /// Write the auxiliary information asked for to `out`.
+    ///
+    /// Leap reads modules in full, so with it only [`Level::Private`] is
+    /// available.
+    pub fn export_aux(
+        &self,
+        workspace: &Workspace,
+        request: &ExportRequest,
+        level: Level,
+        out: &Path,
+        timeout: Duration,
+    ) -> Result<()> {
+        match self.kind {
+            HostKind::Lean => HostTool::get(&self.lean)?.aux(
+                &workspace.lean_path(&self.lean),
+                &request.roots,
+                request.only.as_deref(),
+                level,
+                out,
+                timeout,
+            ),
+            HostKind::Leap => {
+                if level != Level::Private {
+                    return err("Leap exports the auxiliary information of the private view only");
+                }
+                if let Some(parent) = out.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| io_err(parent.display(), e))?;
+                }
+                let body = format!(
+                    "  let env ← Lean.getEnv\n  Lean.Elab.Command.liftCoreM <| ShomeiHost.exportAux env {} {}\n",
+                    lean_string(&out.to_string_lossy()),
+                    lean_name_set(request.only.as_deref()),
+                );
+                self.run_leap_driver(workspace, &request.roots, &body, timeout)
+            }
+        }
+    }
+
+    /// Elaborate, with Leap and inside the project, a file that imports
+    /// `roots`, defines the host tool, and runs `body` as a command.
+    fn run_leap_driver(&self, workspace: &Workspace, roots: &[String], body: &str, timeout: Duration) -> Result<()> {
+        let mut driver = String::from("import Lean\n");
+        for root in roots {
+            driver.push_str(&format!("import {root}\n"));
+        }
+        for source in LEAP_SOURCES {
+            // The tool's files import each other and `Lean`; here they are one file.
+            for line in source.lines() {
+                if !line.starts_with("import ") {
+                    driver.push_str(line);
+                    driver.push('\n');
+                }
+            }
+        }
+        driver.push_str("\nrun_cmd do\n");
+        driver.push_str(body);
+        let path: PathBuf = workspace.root.join(format!("ShomeiHostDriver{}.lean", std::process::id()));
+        std::fs::write(&path, driver).map_err(|e| io_err(path.display(), e))?;
+        let out = run(self.leap().command().arg("lean").arg(&path).current_dir(&workspace.root), timeout);
+        let _ = std::fs::remove_file(&path);
+        let out = out?;
+        if out.success {
+            Ok(())
+        } else {
+            Err(HostError(format!("Leap failed to run the host tool:\n{}", out.diagnostics())))
+        }
+    }
+}
