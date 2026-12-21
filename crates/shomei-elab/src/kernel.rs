@@ -47,6 +47,13 @@ pub mod report {
     pub struct Report {
         pub text: String,
     }
+
+    impl Report {
+        /// Whether the kernel ran out of its budget.
+        pub(crate) fn exhausted(&self) -> bool {
+            false
+        }
+    }
 }
 
 pub mod worker {
@@ -91,6 +98,11 @@ pub mod worker {
             Vec::new()
         }
     }
+
+    /// Give freed memory back to the system.  The allocator is the system's.
+    pub fn collect_pages() {}
+
+    pub fn allocator_after_fork() {}
 
     pub const LOST_IDLE: &str = "kernel lost while idle";
     pub const LOST_IN_REQUEST: &str = "kernel lost during a request";

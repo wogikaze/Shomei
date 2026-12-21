@@ -407,6 +407,9 @@ impl std::ops::Index<usize> for KvPool {
 /// The bit of an identifier of the scratch tier.
 const SCRATCH: u32 = 1 << 30;
 
+/// The identifiers from here on are no terms: the ported code keeps them for marks.
+const RESERVED: u32 = 0xF000_0000;
+
 /// The terms of an environment and of the declaration being elaborated.
 pub struct Exprs {
     // Declared before `env`: the terms borrow the environment's store.
@@ -491,9 +494,16 @@ impl Exprs {
         (e, n)
     }
 
+    /// The store's node of a term; none for the identifiers the ported code keeps for marks that are no terms
+    /// (`meta::LAZY_TY_BASE` and above), which it reads as terms without free variables or metavariables.
+    #[inline]
+    fn store_node(&self, e: Expr) -> Option<&shomei_store::expr::Node> {
+        (e.0 < RESERVED).then(|| self.terms.node(e.into()))
+    }
+
     #[inline]
     pub fn properties(&self, e: Expr) -> Properties {
-        let node = self.terms.node(e.into());
+        let Some(node) = self.store_node(e) else { return Properties(0) };
         let mut flags = F_LET | F_PROJ | F_MDATA;
         if node.has_fvar() {
             flags |= F_FVAR;
@@ -512,7 +522,7 @@ impl Exprs {
 
     #[inline]
     pub fn lbr(&self, e: Expr) -> u32 {
-        self.terms.node(e.into()).lbr.min(LBR_SATURATED)
+        self.store_node(e).map_or(0, |node| node.lbr.min(LBR_SATURATED))
     }
 
     /// The flags of a term.  The store does not record whether a term
@@ -529,23 +539,23 @@ impl Exprs {
     }
 
     pub fn has_fvar(&self, e: Expr) -> bool {
-        self.terms.node(e.into()).has_fvar()
+        self.store_node(e).is_some_and(|node| node.has_fvar())
     }
 
     pub fn has_mvar(&self, e: Expr) -> bool {
-        self.terms.node(e.into()).has_expr_mvar()
+        self.store_node(e).is_some_and(|node| node.has_expr_mvar())
     }
 
     pub fn has_lmvar(&self, e: Expr) -> bool {
-        self.terms.node(e.into()).has_level_mvar()
+        self.store_node(e).is_some_and(|node| node.has_level_mvar())
     }
 
     pub fn has_any_mvar(&self, e: Expr) -> bool {
-        self.terms.node(e.into()).has_mvar()
+        self.store_node(e).is_some_and(|node| node.has_mvar())
     }
 
     pub fn has_lparam(&self, e: Expr) -> bool {
-        self.terms.node(e.into()).has_level_param()
+        self.store_node(e).is_some_and(|node| node.has_level_param())
     }
 
     /// No loose bound variable.
@@ -591,6 +601,9 @@ impl Exprs {
     pub fn is_before_checkpoint(&self, e: Expr) -> bool {
         e.0 & SCRATCH == 0 || ((e.0 & !SCRATCH) as usize) < self.checkpoint_len()
     }
+
+    /// Give the pages of forgotten terms back to the system.  The store keeps its scratch tier.
+    pub fn release_unused_pages(&mut self) {}
 
     /// The first term id made after the checkpoint (leap-elab's signature also counts big numbers and strings at
     /// it, which the store does not forget).

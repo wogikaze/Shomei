@@ -1,0 +1,440 @@
+//! The operations of leap-elab's boundary to Lean code that have a native meaning: messages, macro expansion by
+//! template macros, the options of equations.  Ported from the paths leap-elab takes without a Lean runtime.
+use super::*;
+use crate::elab::log::{Message, MessageLog, Severity};
+use crate::front::macros::MacroDef;
+use crate::meta::{Postponed, PostponedOrigin, R};
+use crate::syntax::Syntax as Stx;
+use std::rc::Rc;
+
+/// What the file's reader knows of the syntax in force at the command being elaborated: the reader follows the
+/// commands that extend syntax before elaboration (`front`), for the file and for its imports.
+pub trait SyntaxView {
+    /// The macros of `kind` in force, newest first.
+    fn macros(&self, kind: Name) -> Vec<Rc<MacroDef>>;
+    /// Whether a macro of `kind` in force is declared outside Lean's own libraries (`Init`, `Std`, `Lean`).
+    fn outside_toolchain(&self, kind: Name) -> bool;
+    /// Whether an elaborator of `kind` is declared whose definition is code.
+    fn has_elab(&self, kind: Name) -> bool;
+}
+
+thread_local! {
+    static SYNTAX_VIEW: std::cell::RefCell<Option<Rc<dyn SyntaxView>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Set the view of syntax for the commands this thread elaborates next.
+pub fn set_syntax_view(view: Option<Rc<dyn SyntaxView>>) {
+    SYNTAX_VIEW.with(|v| *v.borrow_mut() = view);
+}
+
+pub(in crate::elab) fn syntax_view() -> Option<Rc<dyn SyntaxView>> {
+    SYNTAX_VIEW.with(|v| v.borrow().clone())
+}
+
+impl<C: Core> Elab<C> {
+    // Messages.
+
+    /// The current message count in the enclosing command log.
+    pub(in crate::elab) fn current_msg_len(&mut self) -> usize {
+        self.messages.len()
+    }
+
+    /// Start the empty log of a speculative computation.
+    pub(in crate::elab) fn isolate_messages(&mut self) -> R<()> {
+        self.messages = MessageLog::default();
+        Ok(())
+    }
+
+    /// Isolate the log of a snapshot task; whether the task's log is reported apart (never: there are no tasks).
+    pub(in crate::elab) fn isolate_task_messages(&mut self) -> R<bool> {
+        let mut log = MessageLog::default();
+        log.reported_errors = has_errors(self)?;
+        self.messages = log;
+        Ok(false)
+    }
+
+    fn append_log(&mut self, branch: MessageLog) -> R<()> {
+        for m in branch.iter() {
+            self.messages.push_shared(m.clone());
+        }
+        Ok(())
+    }
+
+    /// Append the messages of an isolated log to the restored caller's log.
+    pub(in crate::elab) fn append_messages(&mut self, branch: MessageLog) -> R<()> {
+        self.append_log(branch)
+    }
+
+    /// Append the messages a snapshot task logged to the caller's log.
+    pub(in crate::elab) fn append_task_messages(&mut self, task: MessageLog) -> R<()> {
+        self.append_log(task)
+    }
+
+    /// Append the unreported warnings from an isolated log to the restored caller's log.
+    pub(in crate::elab) fn append_warning_messages(&mut self, branch: MessageLog) -> R<()> {
+        for m in branch.iter().filter(|m| m.severity == Severity::Warning) {
+            self.messages.push_shared(m.clone());
+        }
+        Ok(())
+    }
+
+    /// Return a completed native task to its caller: its refusals; its messages are the caller's already.
+    pub(in crate::elab) fn append_native_snapshot_task(&mut self, mut task: MessageLog, _marker_id: Option<u64>) -> R<()> {
+        self.messages.suppressed_kernel_refusals.append(std::mem::take(&mut task.suppressed_kernel_refusals));
+        Ok(())
+    }
+
+    pub(in crate::elab) fn replace_snapshot_tasks(&mut self, _ids: &[u64], _replacements: Vec<LeanMessageLog>, _reasons: Vec<String>) -> R<()> {
+        Ok(())
+    }
+
+    /// Splice logged message fragments into `self.messages` at their recorded indices (sorted non-decreasing).
+    pub(in crate::elab) fn splice_message_logs(&mut self, splices: Vec<(usize, MessageLog)>) -> R<()> {
+        if splices.iter().all(|(_, l)| l.len() == 0) {
+            return Ok(());
+        }
+        let orig = std::mem::take(&mut self.messages);
+        let orig_items: Vec<_> = orig.iter().cloned().collect();
+        let rep_count = orig_items.iter().take_while(|m| m.reported).count();
+        self.messages.snapshot_tasks = orig.snapshot_tasks;
+        self.messages.reported_errors = orig.reported_errors;
+        self.messages.suppressed_kernel_refusals = orig.suppressed_kernel_refusals;
+        let mut cursor = 0usize;
+        for (pos, log) in splices {
+            let target = pos.clamp(rep_count, orig_items.len());
+            while cursor < target {
+                self.messages.push_shared(orig_items[cursor].clone());
+                cursor += 1;
+            }
+            for m in log.iter() {
+                self.messages.push_shared(m.clone());
+            }
+        }
+        while cursor < orig_items.len() {
+            self.messages.push_shared(orig_items[cursor].clone());
+            cursor += 1;
+        }
+        Ok(())
+    }
+
+    /// A message at `start`, ending at `stop` when it has an end position, about `reference`.
+    pub(in crate::elab) fn emit_range(
+        &mut self,
+        _reference: &crate::syntax::Syntax,
+        start: u32,
+        _stop: Option<u32>,
+        severity: Severity,
+        msg: crate::meta::ErrMsg,
+        _linter: Option<Name>,
+    ) -> R<()> {
+        self.log_refused_exponents()?;
+        // `CoreM`'s `logMessage` under `suppressElabErrors`: only a message with a tag it keeps.
+        if self.suppress_elab_errors && !msg.kept_on_partial_syntax() {
+            return Ok(());
+        }
+        let src = self.parser_view.as_ref().map_or("", |v| &v.src);
+        let pos = start as usize;
+        let prefix = &src[..src.floor_char_boundary(pos.min(src.len()))];
+        let line = 1 + prefix.bytes().filter(|&b| b == b'\n').count();
+        let column = if pos > src.len() { pos - src.len() } else { prefix.rsplit('\n').next().unwrap_or("").chars().count() };
+        let severity = if severity == Severity::Warning && self.scope_option("warningAsError").as_deref() == Some("true") {
+            Severity::Error
+        } else {
+            severity
+        };
+        let text = msg.formatted().expect("every message is native").to_owned();
+        self.messages.push(Message { line, column, end: None, name: None, severity, silent: false, flags: Default::default(), text: text.into(), lean: None, reported: false });
+        Ok(())
+    }
+
+    /// A silent, tagged message (`goalsAccomplished` in server mode).  Nothing reads them.
+    pub(in crate::elab) fn emit_silent_tagged_message(&mut self, _reference: &crate::syntax::Syntax, _severity: Severity, _tag_name: &str, _text: &str) -> R<()> {
+        Ok(())
+    }
+
+    /// The error of a metavariable left unassigned.
+    pub(in crate::elab) fn log_unassigned_mvar(
+        &mut self,
+        reference: &Stx,
+        lead: &str,
+        goal: u32,
+        _ctx: crate::meta::Ctx,
+        _app: Option<Expr>,
+        _extra: Option<&crate::meta::msg_data::MsgData>,
+    ) -> R<()> {
+        let ty = self.m.mdecl(goal).ty;
+        let ty = crate::pp::pp(&self.m, ty, 32);
+        let msg: crate::meta::ErrMsg = format!("{lead}\n  ⊢ {ty}").into();
+        self.emit_message(reference, Severity::Error, msg, None)
+    }
+
+    pub(in crate::elab) fn log_unassigned_levels_lean(&mut self, reference: &Stx, _ctx: crate::meta::Ctx, _data: Option<&crate::meta::msg_data::MsgData>, expr: Expr) -> R<()> {
+        let e = crate::pp::pp(&self.m, expr, 32);
+        let msg: crate::meta::ErrMsg = format!("don't know how to synthesize universe level metavariables in\n  {e}").into();
+        self.emit_message(reference, Severity::Error, msg, None)
+    }
+
+    pub(in crate::elab) fn universe_constraint_reference(&mut self, entry: &Postponed) -> R<crate::syntax::Syntax> {
+        match entry.origin.as_ref() {
+            PostponedOrigin::Native { reference, .. } => Ok(reference.clone()),
+            PostponedOrigin::Lean { .. } => unreachable!("no Lean code makes a universe constraint"),
+        }
+    }
+
+    // Syntax.
+
+    /// `stx` as the elaborator's tree.  A quotation or a `match` on syntax in it is code about syntax, which the
+    /// elaborator that meets it reports as unsupported.
+    pub fn command_syntax(&mut self, stx: &crate::parse::stx::Stx) -> R<crate::syntax::Syntax> {
+        Ok(stx.to_syntax())
+    }
+
+    /// Expand term macros while preserving the original syntax for elaborators that inspect it.
+    pub(crate) fn expand_term_macros(&mut self, stx: &Stx) -> R<Stx> {
+        let names = &mut self.m.st().names;
+        let unexpanded = ["Lean.Parser.Term.byTactic", "Lean.Parser.Term.byTactic'", "Lean.Parser.Term.do", "Lean.Parser.Term.precheckedQuot", "Lean.Parser.Tactic.quotSeq"].map(|s| names.of(s));
+        expand_go(self, &unexpanded, stx)
+    }
+
+    /// Lean's `expandMacro?` on `stx`: the expansion by the latest macro of its kind that does not reject it as
+    /// unsupported, `None` when no macro applies, the error a macro throws otherwise.
+    pub(crate) fn lean_meta_expand_macro(&mut self, stx: &Stx) -> Option<R<Stx>> {
+        self.lean_meta_expand_imported_macro(stx)
+    }
+
+    /// Run a term's macro dispatch when the file or a dependency provides a macro.  The outer `None` leaves dispatch
+    /// to the native elaborator.
+    pub(crate) fn lean_meta_expand_dependency_macro(&mut self, stx: &Stx) -> Option<R<Option<Stx>>> {
+        if !self.has_dependency_macro_of(stx) {
+            return None;
+        }
+        Some(self.expand_by_templates(stx).transpose())
+    }
+
+    /// Whether a macro declared outside Lean's own libraries is in force for `stx`'s kind.
+    fn has_dependency_macro_of(&mut self, stx: &Stx) -> bool {
+        let crate::syntax::Node::Node(kind, _) = &*stx.0 else { return false };
+        syntax_view().is_some_and(|view| view.outside_toolchain(*kind))
+    }
+
+    /// The expansion by the macros in force: Lean's own macros of a kind ported natively expand natively when no
+    /// other library declares one for it.
+    pub(crate) fn lean_meta_expand_imported_macro(&mut self, stx: &Stx) -> Option<R<Stx>> {
+        if let Some(r) = self.lean_meta_expand_core_macro(stx) {
+            return r;
+        }
+        self.expand_by_templates(stx)
+    }
+
+    /// The native expansion by Lean's own macro of `stx`'s kind, when it is ported and no other library declares a
+    /// macro for the kind.
+    fn lean_meta_expand_core_macro(&mut self, stx: &Stx) -> Option<Option<R<Stx>>> {
+        if !matches!(&*stx.0, crate::syntax::Node::Node(..)) || self.has_dependency_macro_of(stx) {
+            return None;
+        }
+        Some(match self.core_macro(stx)? {
+            Ok(Some(x)) => Some(Ok(x.with_quotation_info(stx.synth_info(), stx))),
+            Ok(None) => None,
+            Err(e) if e.is_error() || e.is_runtime() => Some(Err(e)),
+            Err(_) => Some(crate::meta::err("core macro")),
+        })
+    }
+
+    /// The expansion by the template macros in force, as Lean's `expandMacroImpl?` tries them: the newest first, each
+    /// with a fresh macro scope, the first that takes the syntax deciding.  A macro whose definition is code cannot
+    /// be tried: the term is then unsupported.
+    fn expand_by_templates(&mut self, stx: &Stx) -> Option<R<Stx>> {
+        let crate::syntax::Node::Node(kind, _) = &*stx.0 else { return None };
+        let defs = syntax_view()?.macros(*kind);
+        let null = self.m.st().names.of("null");
+        for def in &defs {
+            let Some(native) = &def.native else {
+                let kind = self.m.st_ref().names.display(*kind);
+                return Some(Err(unsupported(format!("a macro for `{kind}` whose definition is code"))));
+            };
+            let scope = self.fresh_macro_scope();
+            for (pat, template) in &native.alts {
+                let mut binds = Vec::new();
+                if !crate::elab::syntax_cmds::native_macro::matches(&mut self.m.st().names, pat, stx, &mut binds) {
+                    continue;
+                }
+                let mut scoped = |n: Name| self.add_scope(n, scope);
+                return Some(match crate::elab::syntax_cmds::native_macro::instantiate(template, &binds, stx.synth_info(), null, &mut scoped) {
+                    Some(expansion) => Ok(expansion),
+                    None => {
+                        let kind = self.m.st_ref().names.display(*kind);
+                        Err(unsupported(format!("a macro for `{kind}` whose template does not fit its pattern")))
+                    }
+                });
+            }
+        }
+        None
+    }
+
+    /// The macros of this file for `k` that the elaborator itself registered.  The reader registers them
+    /// ([`SyntaxView`]): the elaborator holds none.
+    pub(in crate::elab) fn module_macros_for(&self, _k: Name) -> Vec<Rc<crate::elab::syntax_cmds::native_macro::NativeMacro>> {
+        Vec::new()
+    }
+
+    pub(in crate::elab) fn expand_module_macro_at(&mut self, m: &crate::elab::syntax_cmds::native_macro::NativeMacro, stx: &crate::syntax::Syntax, scope: u64) -> Option<crate::syntax::Syntax> {
+        let null = self.m.st().names.of("null");
+        for (p, t) in &m.alts {
+            let mut binds = Vec::new();
+            if crate::elab::syntax_cmds::native_macro::matches(&mut self.m.st().names, p, stx, &mut binds) {
+                return crate::elab::syntax_cmds::native_macro::instantiate(t, &binds, stx.synth_info(), null, &mut |n| self.add_scope(n, scope));
+            }
+        }
+        None
+    }
+
+    // Options of equations.
+
+    /// Lean's `withEqnOptions decl`: `f` under the current options with `eqnAffectingOptions` reset to their defaults.
+    pub(in crate::elab) fn with_eqn_options<T>(&mut self, _decl: Name, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        let opts = *self.m.opts();
+        let outer_scope = self.scope.options.clone();
+        self.set_eqn_options(Vec::new());
+        let result = f(self);
+        self.scope.options = outer_scope;
+        *self.m.opts_mut() = opts;
+        result
+    }
+
+    /// `f` in the realization context of an equation of `decl`: the options `decl` was declared with.
+    pub(in crate::elab) fn with_equation_options<T>(&mut self, decl: Name, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        let opts = *self.m.opts();
+        let outer_scope = self.scope.options.clone();
+        if let Some((declared, scope)) = self.declaration_options.get(&decl).cloned() {
+            *self.m.opts_mut() = declared;
+            self.scope.options = scope;
+        } else if self.is_imported_const(decl) {
+            *self.m.opts_mut() = self.m.project_opts();
+            self.scope.options = Default::default();
+        }
+        self.set_eqn_options(Vec::new());
+        let result = f(self);
+        self.scope.options = outer_scope;
+        *self.m.opts_mut() = opts;
+        result
+    }
+
+    fn set_eqn_options(&mut self, saved: Vec<(String, String)>) {
+        const DEFAULTS: [(&str, &str); 3] =
+            [("backward.eqns.nonrecursive", "true"), ("backward.eqns.deepRecursiveSplit", "true"), ("backward.defeqAttrib.useBackward", "false")];
+        let defaults = DEFAULTS.iter().map(|&(k, v)| (k.to_owned(), v.to_owned()));
+        for (key, value) in defaults.chain(saved) {
+            self.m.opts_mut().set(&key, &value);
+            self.scope.options.push((key, value));
+        }
+    }
+
+    /// `Term.withoutModifyingElabMetaStateWithInfo`: discard temporary metavariables and term state on either exit.
+    pub(in crate::elab) fn without_modifying_elab_meta_state_with_info<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        let meta = self.m.save();
+        let (pending, synth, synth_refs) = (self.pending.clone(), self.synth.clone(), self.synth_refs.clone());
+        let (level_errors, mvar_errors) = (self.level_errors.clone(), self.mvar_errors.clone());
+        let levels = self.level_names.len();
+        let next = self.next_param_idx;
+        let recs = self.let_recs_to_lift.len();
+        let result = f(self);
+        (self.pending, self.synth, self.synth_refs) = (pending, synth, synth_refs);
+        (self.level_errors, self.mvar_errors) = (level_errors, mvar_errors);
+        self.level_names.truncate(levels);
+        self.next_param_idx = next;
+        self.let_recs_to_lift.truncate(recs);
+        self.m.restore(meta);
+        result
+    }
+
+    // Constants Lean code would add.
+
+    fn sorry_axiom(&mut self, name: Name) -> crate::env::Const {
+        let st = self.m.st();
+        let sorry = st.names.of("sorryAx");
+        let one = st.lv.succ(crate::level::LevelStore::ZERO);
+        let f = st.cnst(sorry, &[one]);
+        let prop = st.prop();
+        let tt = st.names.of("Bool.true");
+        let tt = st.cnst(tt, &[]);
+        let ty = st.apps(f, &[prop, tt]);
+        crate::env::Const { name, lparams: Vec::new(), ty, kind: crate::env::Kind::Axiom, unsafe_: false }
+    }
+
+    /// What stands for a declaration that cannot be one: an axiom of its type when the type is closed, else `sorry`.
+    pub(in crate::elab) fn provisional_malformed_const(&mut self, d: &crate::env::Const) -> (crate::env::Const, crate::kernel::worker::Fallback, Option<crate::env::Const>) {
+        use crate::env::Kind;
+        use crate::kernel::worker::Fallback;
+        let ty = d.ty;
+        let clean_type = {
+            let st = self.m.st_ref();
+            !st.ex.has_any_mvar(ty) && !st.has_fvar(ty)
+        };
+        if !clean_type {
+            let c = self.sorry_axiom(d.name);
+            return (c.clone(), Fallback::Sorry, Some(c));
+        }
+        let c = crate::env::Const { name: d.name, lparams: d.lparams.clone(), ty, kind: Kind::Axiom, unsafe_: false };
+        if matches!(d.kind, Kind::Def { .. } | Kind::Thm { .. }) {
+            (c, Fallback::AtType, None)
+        } else {
+            let sorry = self.sorry_axiom(d.name);
+            (c, Fallback::Sorry, Some(sorry))
+        }
+    }
+
+    pub(in crate::elab) fn preliminary_decl_info(&mut self, _c: &crate::env::Const) -> R<PreliminaryConstant> {
+        Ok(PreliminaryConstant)
+    }
+
+    pub(in crate::elab) fn publish_lean_const(&mut self, c: crate::env::Const, export: crate::modules::Exported, limit: crate::kernel::worker::CheckLimit) -> R<()> {
+        self.publish_lean_const_inner(c, export, limit, None)
+    }
+
+    pub(in crate::elab) fn publish_lean_const_held(
+        &mut self,
+        c: crate::env::Const,
+        export: crate::modules::Exported,
+        limit: crate::kernel::worker::CheckLimit,
+        replacement: crate::env::Const,
+    ) -> R<()> {
+        self.publish_lean_const_inner(c, export, limit, Some(replacement))
+    }
+
+    fn publish_lean_const_inner(
+        &mut self,
+        c: crate::env::Const,
+        export: crate::modules::Exported,
+        limit: crate::kernel::worker::CheckLimit,
+        replacement: Option<crate::env::Const>,
+    ) -> R<()> {
+        let name = c.name;
+        // The kernel's `alreadyDeclared`: a constant of the name this module sees.
+        if self.m.sees_name_in_view(name) {
+            return crate::meta::err(format!("(kernel) constant has already been declared '{}'", self.m.st_ref().names.display(name)));
+        }
+        match replacement {
+            Some(axiom) => self.install_const_held_with_limit(c, export, limit, axiom)?,
+            None => self.install_const_with_limit(c, export, limit)?,
+        }
+        self.register_name_prefixes(name)?;
+        // The environment's copy, whose terms outlive this command's.
+        let added = self.m.env_get(name).cloned().expect("a constant add_const added");
+        self.effects.consts.push(added);
+        Ok(())
+    }
+}
+
+fn expand_go<C: Core>(e: &mut Elab<C>, unexpanded: &[Name], s: &Stx) -> R<Stx> {
+    use crate::syntax::{Node, Syntax};
+    let Node::Node(k, args) = &*s.0 else { return Ok(s.clone()) };
+    // A quotation elaborates its own antiquotations. Its quoted syntax retains command and term macros as data.
+    if unexpanded.contains(k) || crate::elab::syntax_cmds::quot::is_quotation_kind(&e.m.st_ref().names, *k) {
+        return Ok(s.clone());
+    }
+    if let Some(expanded) = e.with_ref(s, |me| me.lean_meta_expand_macro(s).transpose())? {
+        return expand_go(e, unexpanded, &expanded);
+    }
+    let args = args.iter().map(|a| expand_go(e, unexpanded, a)).collect::<Result<Vec<_>, _>>()?;
+    Ok(Syntax::with_info(Node::Node(*k, args), s.1))
+}

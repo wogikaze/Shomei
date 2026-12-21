@@ -6,6 +6,7 @@
 pub mod catalog;
 pub mod cmd;
 pub mod descr;
+pub mod elab_host;
 pub mod native_macro;
 pub mod notation;
 pub mod quot;

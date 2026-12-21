@@ -1176,3 +1176,8 @@ pub(crate) fn replace_with<T>(
 pub(crate) fn replace(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     replace_with(path, |out| std::io::Write::write_all(out, bytes))
 }
+
+/// Retain the metadata carried by module exports throughout the expression.
+pub fn strip_unexported_mdata(st: &mut Store, e: Expr) -> Expr {
+    st.strip_mdata_if(e, &|st, kv| !st.is_exported_mdata(kv))
+}
