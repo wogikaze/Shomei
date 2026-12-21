@@ -62,6 +62,9 @@ pub struct Lib {
 pub struct Package {
     pub name: String,
     pub dir: PathBuf,
+    /// The revision the manifest pins, for a dependency fetched from a
+    /// repository.
+    pub rev: Option<String>,
 }
 
 /// A resolved Lake project.
@@ -73,120 +76,6 @@ pub struct Workspace {
     pub default_targets: Vec<String>,
     /// The dependencies, in the order of the manifest.
     pub packages: Vec<Package>,
-}
-
-/// An import in a file's header.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HeaderImport {
-    pub module: String,
-    pub public: bool,
-    pub meta: bool,
-    pub all: bool,
-}
-
-/// The header of a Lean file.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Header {
-    /// The file starts with `module`.
-    pub is_module: bool,
-    /// The file starts with `prelude`: `Init` is not imported implicitly.
-    pub is_prelude: bool,
-    pub imports: Vec<HeaderImport>,
-}
-
-/// Skip whitespace and comments.
-fn skip_trivia(src: &str, mut at: usize) -> usize {
-    let bytes = src.as_bytes();
-    loop {
-        while at < bytes.len() && bytes[at].is_ascii_whitespace() {
-            at += 1;
-        }
-        if bytes[at..].starts_with(b"--") {
-            while at < bytes.len() && bytes[at] != b'\n' {
-                at += 1;
-            }
-        } else if bytes[at..].starts_with(b"/-") {
-            let mut depth = 1;
-            at += 2;
-            while at < bytes.len() && depth > 0 {
-                if bytes[at..].starts_with(b"/-") {
-                    depth += 1;
-                    at += 2;
-                } else if bytes[at..].starts_with(b"-/") {
-                    depth -= 1;
-                    at += 2;
-                } else {
-                    at += 1;
-                }
-            }
-        } else {
-            return at;
-        }
-    }
-}
-
-/// The token at `at`: a run of characters up to whitespace.
-fn word(src: &str, at: usize) -> &str {
-    let rest = &src[at..];
-    &rest[..rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len())]
-}
-
-/// The module name at the start of `text` and the bytes it takes.  A
-/// component may be written between `«` and `»`.
-fn module_name(text: &str) -> (String, usize) {
-    let mut name = String::new();
-    let mut quoted = false;
-    for (at, c) in text.char_indices() {
-        match c {
-            '«' => quoted = true,
-            '»' => quoted = false,
-            c if c.is_whitespace() && !quoted => return (name, at),
-            c => name.push(c),
-        }
-    }
-    (name, text.len())
-}
-
-/// Read the header of a Lean file: `module`, `prelude` and the imports.
-pub fn read_header(src: &str) -> Header {
-    let mut header = Header::default();
-    let mut at = skip_trivia(src, 0);
-    if word(src, at) == "module" {
-        header.is_module = true;
-        at = skip_trivia(src, at + "module".len());
-    }
-    if word(src, at) == "prelude" {
-        header.is_prelude = true;
-        at = skip_trivia(src, at + "prelude".len());
-    }
-    loop {
-        let mut import = HeaderImport { module: String::new(), public: false, meta: false, all: false };
-        let mut next = at;
-        if word(src, next) == "public" {
-            import.public = true;
-            next = skip_trivia(src, next + "public".len());
-        }
-        if word(src, next) == "meta" {
-            import.meta = true;
-            next = skip_trivia(src, next + "meta".len());
-        }
-        if word(src, next) != "import" {
-            break;
-        }
-        next = skip_trivia(src, next + "import".len());
-        if word(src, next) == "all" {
-            import.all = true;
-            next = skip_trivia(src, next + "all".len());
-        }
-        let (name, len) = module_name(&src[next..]);
-        if name.is_empty() {
-            break;
-        }
-        import.module = name;
-        header.imports.push(import);
-        at = skip_trivia(src, next + len);
-    }
-    header
 }
 
 fn toml_options(table: Option<&toml::Value>, into: &mut BTreeMap<String, OptionValue>) {
@@ -344,7 +233,7 @@ impl Workspace {
                 continue;
             }
             let source = std::fs::read_to_string(&path).map_err(|e| io_err(path.display(), e))?;
-            for import in read_header(&source).imports {
+            for import in shomei_syntax::scan::read_header(&source).imports {
                 if self.libs.iter().any(|l| l.src_dir.join(import.module.replace('.', "/")).with_extension("lean").is_file())
                 {
                     pending.push(import.module);
@@ -418,7 +307,11 @@ fn read_manifest(root: &Path) -> Result<Vec<Package>> {
             Some(raw) if package.get("type") == Some("\"path\"") => root.join(json::string(raw).map_err(bad)?.as_ref()),
             _ => root.join(&packages_dir).join(&name),
         };
-        packages.push(Package { name, dir });
+        let rev = match package.get("rev") {
+            Some(raw) if raw != "null" => Some(json::string(raw).map_err(bad)?.into_owned()),
+            _ => None,
+        };
+        packages.push(Package { name, dir, rev });
     }
     Ok(packages)
 }
@@ -426,30 +319,6 @@ fn read_manifest(root: &Path) -> Result<Vec<Package>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn headers() {
-        let h = read_header("/- copyright -/\nimport A.B\nimport C -- trailing\n\ntheorem import : True := trivial");
-        assert!(!h.is_module && !h.is_prelude);
-        assert_eq!(h.imports.iter().map(|i| i.module.as_str()).collect::<Vec<_>>(), ["A.B", "C"]);
-
-        let h = read_header(
-            "module\n\npublic import Mathlib.Init\nimport all Foo.Bar\npublic meta import Lean.Elab\nmeta import «Odd Name».X\n\n/-! doc -/\n@[expose] public section",
-        );
-        assert!(h.is_module);
-        let flags: Vec<_> = h.imports.iter().map(|i| (i.module.as_str(), i.public, i.meta, i.all)).collect();
-        assert_eq!(
-            flags,
-            [
-                ("Mathlib.Init", true, false, false),
-                ("Foo.Bar", false, false, true),
-                ("Lean.Elab", true, true, false),
-                ("Odd Name.X", false, true, false),
-            ]
-        );
-        assert!(read_header("prelude\nimport Init.Core").is_prelude);
-        assert!(read_header("/- /- nested -/ still a comment -/ def x := 1").imports.is_empty());
-    }
 
     #[test]
     fn globs() {

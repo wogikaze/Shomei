@@ -1,0 +1,16 @@
+[package]
+name = "shomei-build"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+shomei-aitp = { path = "../shomei-aitp" }
+shomei-host = { path = "../shomei-host" }
+shomei-store = { path = "../shomei-store" }
+shomei-syntax = { path = "../shomei-syntax" }
+libc.workspace = true
+memchr.workspace = true
+rustc-hash.workspace = true
+susz.workspace = true
+sha2.workspace = true

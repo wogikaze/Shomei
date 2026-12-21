@@ -44,6 +44,10 @@ pub struct ExportRequest {
     /// Write only these constants and what they depend on.  Each is a JSON
     /// array of name components (`["Nat","add"]`).
     pub targets: Option<Vec<String>>,
+    /// Write theorems without their proofs.
+    pub statements: bool,
+    /// Also write the axioms each constant depends on.
+    pub axioms: bool,
 }
 
 /// A host.
@@ -141,12 +145,23 @@ impl Host {
                 &request.roots,
                 request.only.as_deref(),
                 request.targets.as_deref(),
+                request.statements,
+                request.axioms,
                 out_dir,
                 timeout,
             ),
             HostKind::Leap => {
                 std::fs::create_dir_all(out_dir).map_err(|e| io_err(out_dir.display(), e))?;
-                let files = DeclFiles { decls: out_dir.join("decls.ndjson"), modules: out_dir.join("modules.ndjson") };
+                let stem = if request.statements { "statements" } else { "decls" };
+                let files = DeclFiles {
+                    decls: out_dir.join(format!("{stem}.ndjson")),
+                    modules: out_dir.join(format!("{stem}.modules.ndjson")),
+                    axioms: request.axioms.then(|| out_dir.join(format!("{stem}.axioms.ndjson"))),
+                };
+                let axioms = match &files.axioms {
+                    Some(path) => format!("(some {})", lean_string(&path.to_string_lossy())),
+                    None => "none".to_string(),
+                };
                 let targets = match &request.targets {
                     None => "pure none".to_string(),
                     Some(targets) => {
@@ -156,10 +171,11 @@ impl Host {
                     }
                 };
                 let body = format!(
-                    "  let env ← Lean.getEnv\n  let targets ← ({targets} : IO (Option (Array Lean.Name)))\n  ShomeiHost.exportDecls env {} {} {} targets\n",
+                    "  let env ← Lean.getEnv\n  let targets ← ({targets} : IO (Option (Array Lean.Name)))\n  ShomeiHost.exportDecls env {} {} {} targets {} {axioms}\n",
                     lean_string(&files.decls.to_string_lossy()),
                     lean_string(&files.modules.to_string_lossy()),
                     lean_name_set(request.only.as_deref()),
+                    request.statements,
                 );
                 self.run_leap_driver(workspace, &request.roots, &body, timeout)?;
                 Ok(files)

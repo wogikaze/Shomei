@@ -10,6 +10,7 @@
 #   SHOMEI_ARENA      Lean Kernel Arena checkout with `_build/tests` built
 #   SHOMEI_LEAN_HOME  official Lean 4.36.0 toolchain (default: elan's)
 #   SHOMEI_LEAP       Leap binary
+#   SHOMEI_MATHLIB    built checkout of Mathlib at the reference revision
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export SHOMEI_REQUIRE_GATES=1
@@ -34,8 +35,16 @@ M0.2)
     # and Leap against the official toolchain.
     cargo test -p shomei-host -- --nocapture
     ;;
+M0.3)
+    cargo test --workspace
+    # The syntax scanner, the environment tables and the pack format.
+    cargo test -p shomei-syntax -p shomei-store
+    # Packs from the host: isolation by import closure, and the Mathlib
+    # pack checked by the kernel and opened in under 100 ms.
+    cargo test --release -p shomei-build --test pack_gate -- --include-ignored --nocapture
+    ;;
 *)
-    echo "usage: scripts/gate.sh <sub-goal>, one of: M0.1 M0.2" >&2
+    echo "usage: scripts/gate.sh <sub-goal>, one of: M0.1 M0.2 M0.3" >&2
     exit 64
     ;;
 esac

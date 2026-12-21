@@ -1,8 +1,9 @@
 /-
 Declarations as lean4export 3.1 records, module by module.
 
-The stream holds every constant of the import closure of the given modules,
-in an order a kernel can check: modules in import order, and inside a module
+The stream holds every safe constant of the import closure of the given
+modules (unsafe and partial ones are left out, as lean4export does), in an
+order a kernel can check: modules in import order, and inside a module
 each constant after the constants it mentions.  A second file lists the
 modules with the number of declaration records each contributes, so that a
 reader can tell which module a record belongs to.
@@ -17,6 +18,15 @@ structure DeclState where
   visited : NameHashSet := {}
   /-- Declaration records written so far. -/
   records : Nat := 0
+  /-- Write theorems without their proofs (`"value":null`): what an
+  elaborator needs of an environment, a fraction of its size.  The result
+  is not a lean4export stream a kernel can check. -/
+  statements : Bool := false
+  /-- For each constant written, the index of its set of axioms in `sets`:
+  the axioms it depends on through everything it mentions, proofs included. -/
+  axiomsOf : Std.HashMap Name Nat := {}
+  sets : Array (Array Name) := #[#[]]
+  setIds : Std.HashMap (Array Name) Nat := (Std.HashMap.emptyWithCapacity 64).insert #[] 0
 
 abbrev DeclM := ReaderT Environment (StateRefT DeclState TablesM)
 
@@ -58,6 +68,31 @@ private def blockRecursors (env : Environment) (iv : InductiveVal) : List Name :
       recs := recs ++ [aux]
   return recs
 
+/-- The index of a set of axioms (sorted, without repetition). -/
+private def internSet (set : Array Name) : DeclM Nat := do
+  if let some i := (← get).setIds[set]? then
+    return i
+  let i := (← get).sets.size
+  modify fun s => { s with sets := s.sets.push set, setIds := s.setIds.insert set i }
+  return i
+
+/-- Record the axioms of the constants `names`, declared together: the
+axioms of everything `terms` mention, and `names` themselves when they are
+axioms. -/
+private def recordAxioms (names : List Name) (own : List Name) (terms : List Expr) : DeclM Unit := do
+  let st ← get
+  let mut ids : Array Nat := #[]
+  for e in terms do
+    for c in e.getUsedConstants do
+      if let some i := st.axiomsOf[c]? then
+        unless i == 0 || ids.contains i do ids := ids.push i
+  let mut set : Array Name := own.toArray
+  for i in ids do
+    for a in st.sets[i]! do
+      unless set.contains a do set := set.push a
+  let id ← if own.isEmpty && ids.size == 1 then pure ids[0]! else internSet (set.qsort Name.lt)
+  modify fun s => { s with axiomsOf := names.foldl (·.insert · id) s.axiomsOf }
+
 mutual
 
 partial def dumpDeps (e : Expr) : DeclM Unit := do
@@ -83,6 +118,8 @@ partial def dumpInductive (iv : InductiveVal) : DeclM Unit := do
   for r in recs do
     dumpDeps r.type
     for rule in r.rules do dumpDeps rule.rhs
+  recordAxioms own [] (types.map (·.type) ++ ctors.map (·.type) ++ recs.map (·.type) ++
+    recs.flatMap fun r => r.rules.map (·.rhs))
   let ctorRecords ← ctors.toArray.mapM fun c => do
     let (lparams, name, type) ← constVal c.toConstantVal
     return s!"\{\"cidx\":{c.cidx},\"induct\":{← dumpName c.induct},\"isUnsafe\":{boolJson c.isUnsafe},\"levelParams\":{lparams},\"name\":{name},\"numFields\":{c.numFields},\"numParams\":{c.numParams},\"type\":{type}}"
@@ -105,6 +142,11 @@ partial def dumpConstant (c : Name) : DeclM Unit := do
     return
   let some info := (← read).find? c
     | throw <| IO.userError s!"unknown constant {c}"
+  -- Like lean4export, leave out what the kernel does not vouch for: unsafe
+  -- and partial constants.  No safe constant mentions one.
+  if info.isUnsafe || info.isPartial then
+    modify fun s => { s with visited := s.visited.insert c }
+    return
   match info with
   | .inductInfo v => dumpInductive v
   | .ctorInfo v =>
@@ -118,12 +160,14 @@ partial def dumpConstant (c : Name) : DeclM Unit := do
   | .axiomInfo v =>
     modify fun s => { s with visited := s.visited.insert c }
     dumpDeps v.type
+    recordAxioms [c] [c] [v.type]
     let (lparams, name, type) ← constVal v.toConstantVal
     record s!"\{\"axiom\":\{\"isUnsafe\":{boolJson v.isUnsafe},\"levelParams\":{lparams},\"name\":{name},\"type\":{type}}}"
   | .defnInfo v =>
     modify fun s => { s with visited := s.visited.insert c }
     dumpDeps v.type
     dumpDeps v.value
+    recordAxioms [c] [] [v.type, v.value]
     let (lparams, name, type) ← constVal v.toConstantVal
     let value ← dumpExpr v.value
     let all ← dumpNames v.all
@@ -131,24 +175,36 @@ partial def dumpConstant (c : Name) : DeclM Unit := do
   | .thmInfo v =>
     modify fun s => { s with visited := s.visited.insert c }
     dumpDeps v.type
-    dumpDeps v.value
+    let statements := (← get).statements
+    unless statements do dumpDeps v.value
+    recordAxioms [c] [] (if statements then [v.type] else [v.type, v.value])
     let (lparams, name, type) ← constVal v.toConstantVal
-    let value ← dumpExpr v.value
+    let value ← if statements then pure "null" else toString <$> dumpExpr v.value
     let all ← dumpNames v.all
     record s!"\{\"thm\":\{\"all\":{all},\"levelParams\":{lparams},\"name\":{name},\"type\":{type},\"value\":{value}}}"
   | .opaqueInfo v =>
     modify fun s => { s with visited := s.visited.insert c }
     dumpDeps v.type
     dumpDeps v.value
+    recordAxioms [c] [] [v.type, v.value]
     let (lparams, name, type) ← constVal v.toConstantVal
     let value ← dumpExpr v.value
     let all ← dumpNames v.all
     record s!"\{\"opaque\":\{\"all\":{all},\"isUnsafe\":{boolJson v.isUnsafe},\"levelParams\":{lparams},\"name\":{name},\"type\":{type},\"value\":{value}}}"
-  | .quotInfo v =>
-    modify fun s => { s with visited := s.visited.insert c }
-    dumpDeps v.type
-    let (lparams, name, type) ← constVal v.toConstantVal
-    record s!"\{\"quot\":\{\"kind\":{quotKindJson v.kind},\"levelParams\":{lparams},\"name\":{name},\"type\":{type}}}"
+  | .quotInfo _ =>
+    -- The four constants of the quotient are one declaration to the
+    -- kernel: they are written together, in the order it adds them.
+    let parts := [``Quot, ``Quot.mk, ``Quot.lift, ``Quot.ind]
+    let env ← read
+    let infos ← parts.mapM fun n => match env.find? n with
+      | some (.quotInfo v) => pure v
+      | _ => throw <| IO.userError s!"{n} is not a quotient constant"
+    modify fun s => { s with visited := parts.foldl (·.insert ·) s.visited }
+    for v in infos do dumpDeps v.type
+    recordAxioms parts [] (infos.map (·.type))
+    for v in infos do
+      let (lparams, name, type) ← constVal v.toConstantVal
+      record s!"\{\"quot\":\{\"kind\":{quotKindJson v.kind},\"levelParams\":{lparams},\"name\":{name},\"type\":{type}}}"
 
 end
 
@@ -169,11 +225,20 @@ number of records it contributes.
 
 With `targets`, only those constants and the constants they depend on are
 written (still leaving out the modules outside of `only`).
+
+With `statements`, theorems are written without their proofs.
+
+With `axiomsPath`, the axioms each constant depends on are written there,
+one line per module and set of axioms.  The sets are complete only when
+every module is written and proofs are followed (no `only`, no
+`statements`).
 -/
 def exportDecls (env : Environment) (declsPath modulesPath : System.FilePath)
-    (only : Option NameSet) (targets : Option (Array Name)) : IO Unit := do
+    (only : Option NameSet) (targets : Option (Array Name)) (statements : Bool := false)
+    (axiomsPath : Option System.FilePath := none) : IO Unit := do
   let decls ← Sink.create declsPath
   let modules ← Sink.create modulesPath
+  let axiomsSink ← axiomsPath.mapM Sink.create
   decls.put (header ++ "\n")
   let names := env.header.moduleNames
   let wanted (i : Nat) : Bool := only.all (·.contains names[i]!)
@@ -199,9 +264,20 @@ def exportDecls (env : Environment) (declsPath modulesPath : System.FilePath)
         dumpConstant c
     for h : i in [0:names.size] do
       let data := env.header.moduleData[i]!
+      if let some axioms := axiomsSink then
+        -- The constants of the module that depend on axioms, by set.
+        let st ← get
+        let mut bySet : Std.HashMap Nat (Array String) := {}
+        for c in data.constNames.qsort Name.lt do
+          if let some id := st.axiomsOf[c]? then
+            if id != 0 then
+              bySet := bySet.insert id ((bySet.getD id #[]).push (nameJson c))
+        for (id, names) in bySet.toArray.qsort (fun a b => a.1 < b.1) do
+          axioms.put s!"\{\"axioms\":{arr (st.sets[id]!.map nameJson)},\"index\":{i},\"names\":{arr names}}\n"
       modules.put s!"\{\"constants\":{data.constNames.size},\"imports\":{arr (data.imports.map importJson)},\"index\":{i},\"isModule\":{boolJson data.isModule},\"module\":{nameJson names[i]},\"records\":{perModule[i]!}}\n"
-  ((action.run env).run' {}).run decls |>.run' {}
+  ((action.run env).run' { statements }).run decls |>.run' {}
   decls.flush
   modules.flush
+  if let some axioms := axiomsSink then axioms.flush
 
 end ShomeiHost

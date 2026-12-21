@@ -223,7 +223,7 @@ mod tests {
         let mut cmp = Comparison::new(&store, &is_theorem);
 
         let val = |ty| ConstVal { name: n("foo"), lparams: vec![n("u")], ty };
-        let thm = |ty, value| Decl::Thm { val: val(ty), value, all: vec![n("foo")] };
+        let thm = |ty, value| Decl::Thm { val: val(ty), value: Some(value), all: vec![n("foo")] };
         assert_eq!(cmp.compare(&thm(ty, proof1), &thm(ty, proof2)), []);
         // Binder information and binder names are part of the type.
         assert_eq!(cmp.compare(&thm(ty, proof1), &thm(ty_implicit, proof1)), [Mismatch::Type(n("foo"))]);
@@ -243,11 +243,12 @@ mod tests {
         );
         let other = Decl::Thm {
             val: ConstVal { name: n("bar"), lparams: vec![n("u")], ty },
-            value: proof1,
+            value: Some(proof1),
             all: vec![n("bar")],
         };
         assert_eq!(cmp.compare(&thm(ty, proof1), &other), [Mismatch::Names]);
-        let fewer = Decl::Thm { val: ConstVal { name: n("foo"), lparams: vec![], ty }, value: proof1, all: vec![n("foo")] };
+        let fewer =
+            Decl::Thm { val: ConstVal { name: n("foo"), lparams: vec![], ty }, value: Some(proof1), all: vec![n("foo")] };
         assert_eq!(cmp.compare(&thm(ty, proof1), &fewer), [Mismatch::LevelParams(n("foo"))]);
     }
 }

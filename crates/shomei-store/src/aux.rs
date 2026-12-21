@@ -55,19 +55,34 @@ pub enum Reducibility {
 }
 
 /// The kind of a constant, as a module shows it in one of its views.
+#[repr(u8)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum ConstKind {
-    Axiom,
-    Def,
-    Thm,
-    Opaque,
-    Quot,
-    Induct,
-    Ctor,
-    Rec,
+    Axiom = 0,
+    Def = 1,
+    Thm = 2,
+    Opaque = 3,
+    Quot = 4,
+    Induct = 5,
+    Ctor = 6,
+    Rec = 7,
 }
 
 impl ConstKind {
+    /// The kind stored as `index` in a table row.
+    pub fn from_index(index: u8) -> Self {
+        match index {
+            0 => Self::Axiom,
+            1 => Self::Def,
+            2 => Self::Thm,
+            3 => Self::Opaque,
+            4 => Self::Quot,
+            5 => Self::Induct,
+            6 => Self::Ctor,
+            _ => Self::Rec,
+        }
+    }
+
     pub fn from_code(code: u8) -> Option<Self> {
         Some(match code {
             b'a' => Self::Axiom,
@@ -169,6 +184,11 @@ pub enum Entry {
     /// The constants a module shows in the exported view, sorted by name,
     /// with the kind each has in that view.
     Consts { names: Vec<NameId>, kinds: Vec<ConstKind> },
+    /// The constants of the module that exist for metaprograms only.
+    Meta(Vec<NameId>),
+    /// The axioms a constant depends on, through its proof too (sorted by
+    /// `Name.lt`).  Constants that depend on none have no entry.
+    Axioms { name: NameId, axioms: Vec<NameId> },
     Instance(Instance),
     DefaultInstance { class: NameId, instance: NameId, priority: u32 },
     Simp { set: NameId, scope: Scope, entry: SimpEntry },

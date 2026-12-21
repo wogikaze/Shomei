@@ -53,6 +53,23 @@ pub fn version_id() -> String {
     hash.finalize().iter().take(12).map(|b| format!("{b:02x}")).collect()
 }
 
+/// The identifier of the part of the tool that writes declarations.  The
+/// tool changes more often than that part does, and the declarations of a
+/// large library take long to write.
+pub fn decls_version_id() -> String {
+    let mut hash = Sha256::new();
+    hash.update(crate::toolchain::LEAN_VERSION.as_bytes());
+    for (name, text) in SOURCES {
+        if matches!(*name, "ShomeiHost/Out.lean" | "ShomeiHost/Decls.lean") {
+            hash.update(name.as_bytes());
+            hash.update([0]);
+            hash.update(text.as_bytes());
+            hash.update([0]);
+        }
+    }
+    hash.finalize().iter().take(12).map(|b| format!("{b:02x}")).collect()
+}
+
 /// Which of a module's views to read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Level {
@@ -76,6 +93,8 @@ pub struct DeclFiles {
     pub decls: PathBuf,
     /// One line per module of the environment, in import order.
     pub modules: PathBuf,
+    /// The axioms each constant depends on, when asked for.
+    pub axioms: Option<PathBuf>,
 }
 
 impl HostTool {
@@ -162,19 +181,37 @@ impl HostTool {
     ///   are taken as known to the reader.
     /// - `targets`: write only these constants (as lists of name
     ///   components) and what they depend on.
+    /// - `statements`: write theorems without their proofs.  The result
+    ///   serves an elaborator and is a fraction of the size; a kernel
+    ///   cannot check it.
+    /// - `axioms`: also write the axioms each constant depends on.  They
+    ///   are complete when every module is written, with proofs.
     pub fn decls(
         &self,
         lean_path: &[PathBuf],
         roots: &[String],
         only: Option<&[String]>,
         targets: Option<&[String]>,
+        statements: bool,
+        axioms: bool,
         out_dir: &Path,
         timeout: Duration,
     ) -> Result<DeclFiles> {
         std::fs::create_dir_all(out_dir).map_err(|e| io_err(out_dir.display(), e))?;
-        let files = DeclFiles { decls: out_dir.join("decls.ndjson"), modules: out_dir.join("modules.ndjson") };
+        let stem = if statements { "statements" } else { "decls" };
+        let files = DeclFiles {
+            decls: out_dir.join(format!("{stem}.ndjson")),
+            modules: out_dir.join(format!("{stem}.modules.ndjson")),
+            axioms: axioms.then(|| out_dir.join(format!("{stem}.axioms.ndjson"))),
+        };
         let mut command = self.command(lean_path)?;
         command.arg("decls").arg("--out").arg(&files.decls).arg("--modules").arg(&files.modules);
+        if let Some(path) = &files.axioms {
+            command.arg("--axioms").arg(path);
+        }
+        if statements {
+            command.arg("--statements");
+        }
         if let Some(only) = only {
             command.arg("--only").arg(only.join(","));
         }
@@ -210,7 +247,18 @@ impl HostTool {
         if let Some(only) = only {
             command.arg("--only").arg(only.join(","));
         }
-        command.args(roots);
+        // Many roots do not fit a command line.
+        if roots.len() > 64 {
+            let file = out.with_extension("roots.json");
+            let lines: Vec<String> = roots
+                .iter()
+                .map(|r| format!("[{}]", r.split('.').map(|p| format!("{p:?}")).collect::<Vec<_>>().join(",")))
+                .collect();
+            std::fs::write(&file, lines.join("\n")).map_err(|e| io_err(file.display(), e))?;
+            command.arg("--roots").arg(&file);
+        } else {
+            command.args(roots);
+        }
         self.finish("the auxiliary information", run(&mut command, timeout))?;
         Ok(())
     }

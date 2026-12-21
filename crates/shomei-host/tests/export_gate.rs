@@ -180,7 +180,7 @@ fn exports_are_deterministic_and_carry_visibility_and_scope() {
     let built = host.build(&ws, &[], TIMEOUT).unwrap();
     assert!(built.success, "the host failed to build the fixture:\n{}", built.diagnostics());
 
-    let request = ExportRequest { roots: roots(), only: Some(project_modules()), targets: None };
+    let request = ExportRequest { roots: roots(), only: Some(project_modules()), ..ExportRequest::default() };
     let out = project.dir.join("out");
     let mut runs = Vec::new();
     for run in ["a", "b"] {
@@ -366,9 +366,12 @@ fn chosen_declarations_are_exported_with_their_dependencies() {
     let built = host.build(&ws, &[], TIMEOUT).unwrap();
     assert!(built.success, "{}", built.diagnostics());
 
-    let targets =
-        vec![r#"["exposedInc_eq"]"#.to_string(), r#"["classicInc_pos"]"#.to_string(), r#"["Point","rec"]"#.to_string()];
-    let request = ExportRequest { roots: roots(), only: None, targets: Some(targets) };
+    // `funext` brings in the quotient, whose four constants the kernel
+    // takes in a fixed order.
+    let targets = ["exposedInc_eq", "classicInc_pos", "Point.rec", "funext"]
+        .map(|n| format!("[{}]", n.split('.').map(|p| format!("\"{p}\"")).collect::<Vec<_>>().join(",")))
+        .to_vec();
+    let request = ExportRequest { roots: roots(), targets: Some(targets), ..ExportRequest::default() };
     let a = host.export_decls(&ws, &request, &project.dir.join("out/a"), TIMEOUT).unwrap();
     let b = host.export_decls(&ws, &request, &project.dir.join("out/b"), TIMEOUT).unwrap();
     same_bytes(&a.decls, &b.decls);
@@ -381,7 +384,9 @@ fn chosen_declarations_are_exported_with_their_dependencies() {
         Ok(())
     })
     .unwrap();
-    for wanted in ["exposedInc_eq", "exposedInc", "classicInc_pos", "classicInc", "Point", "Point.mk", "Point.rec", "Nat", "Eq"] {
+    for wanted in
+        ["exposedInc_eq", "exposedInc", "classicInc_pos", "classicInc", "Point", "Point.mk", "Point.rec", "Nat", "Eq", "Quot.lift"]
+    {
         assert!(declared.contains(&names.n(wanted)), "{wanted} is missing from the closure");
     }
     // Nothing the targets do not depend on.
@@ -395,7 +400,7 @@ fn chosen_declarations_are_exported_with_their_dependencies() {
     assert!(count > 20);
 
     // An unknown name is an error, not an empty export.
-    let bad = ExportRequest { roots: roots(), only: None, targets: Some(vec![r#"["noSuchConstant"]"#.to_string()]) };
+    let bad = ExportRequest { roots: roots(), targets: Some(vec![r#"["noSuchConstant"]"#.to_string()]), ..ExportRequest::default() };
     let e = host.export_decls(&ws, &bad, &project.dir.join("out/c"), TIMEOUT).unwrap_err();
     assert!(e.0.contains("unknown constant noSuchConstant"), "{e}");
 }
@@ -417,7 +422,7 @@ fn leap_exports_what_lean_exports() {
         let ws = Workspace::resolve(&project.dir, &host.lean).unwrap();
         let built = host.build(&ws, &[], TIMEOUT).unwrap();
         assert!(built.success, "{} failed to build the fixture:\n{}", host.kind.name(), built.diagnostics());
-        let request = ExportRequest { roots: roots(), only: Some(project_modules()), targets: None };
+        let request = ExportRequest { roots: roots(), only: Some(project_modules()), ..ExportRequest::default() };
         let out = project.dir.join("out");
         let files = host.export_decls(&ws, &request, &out, TIMEOUT).unwrap();
         let mut decls: Vec<(NameId, Decl)> = Vec::new();

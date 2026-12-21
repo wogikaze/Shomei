@@ -363,11 +363,12 @@ impl<'s> Reader<'s> {
             }
             "thm" => {
                 only(&d, &["all", "levelParams", "name", "type", "value"], kind)?;
-                Ok(Decl::Thm {
-                    val: self.const_val(&d)?,
-                    value: self.expr_field(&d, "value")?,
-                    all: self.name_list(d.req("all")?)?,
-                })
+                // `null` in an export of statements only (not lean4export).
+                let value = match d.req("value")? {
+                    "null" => None,
+                    raw => Some(self.expr_at(json::number(raw)?)?),
+                };
+                Ok(Decl::Thm { val: self.const_val(&d)?, value, all: self.name_list(d.req("all")?)? })
             }
             "opaque" => {
                 only(&d, &["all", "isUnsafe", "levelParams", "name", "type", "value"], kind)?;
@@ -514,6 +515,8 @@ pub struct Writer<'s> {
     names: FxHashMap<NameId, u32>,
     levels: FxHashMap<LevelId, u32>,
     exprs: FxHashMap<ExprId, u32>,
+    next_name: u32,
+    next_level: u32,
     next_expr: u32,
 }
 
@@ -570,11 +573,46 @@ impl Put for Vec<u32> {
 
 impl<'s> Writer<'s> {
     pub fn new(store: &'s Store) -> Self {
+        Self::continuing(store, 1, 1, 0)
+    }
+
+    /// A writer whose records continue a stream that already used the
+    /// indices below the given ones.  The anonymous name and level zero
+    /// keep index 0, as in every stream.
+    pub fn continuing(store: &'s Store, next_name: u32, next_level: u32, next_expr: u32) -> Self {
         let mut names = FxHashMap::default();
         names.insert(NameId::ANON, 0);
         let mut levels = FxHashMap::default();
         levels.insert(LevelId::ZERO, 0);
-        Self { store, names, levels, exprs: FxHashMap::default(), next_expr: 0 }
+        Self { store, names, levels, exprs: FxHashMap::default(), next_name, next_level, next_expr }
+    }
+
+    /// A writer whose records follow the ones `reader` has read: they
+    /// refer to the names and levels defined there by the indices they
+    /// have there, so that no name or level is defined twice, and number
+    /// their terms from `next_expr`.
+    pub fn after(reader: &Reader<'s>, next_expr: u32) -> Self {
+        let mut names = FxHashMap::default();
+        for (index, &name) in reader.names.iter().enumerate().rev() {
+            if name != UNSET {
+                names.insert(NameId(name), index as u32);
+            }
+        }
+        let mut levels = FxHashMap::default();
+        for (index, &level) in reader.levels.iter().enumerate().rev() {
+            if level != UNSET {
+                levels.insert(LevelId(level), index as u32);
+            }
+        }
+        Self {
+            store: reader.store,
+            names,
+            levels,
+            exprs: FxHashMap::default(),
+            next_name: reader.names.len() as u32,
+            next_level: reader.levels.len() as u32,
+            next_expr,
+        }
     }
 
     fn name(&mut self, n: NameId, out: &mut Vec<u8>) -> u32 {
@@ -584,7 +622,8 @@ impl<'s> Writer<'s> {
         let names = &self.store.names;
         let (prefix, part) = names.split(n).expect("the anonymous name is index 0");
         let pre = self.name(prefix, out);
-        let index = self.names.len() as u32;
+        let index = self.next_name;
+        self.next_name += 1;
         match part {
             Part::Str(s) => {
                 put!(out, "{\"in\":", index, ",\"str\":{\"pre\":", pre, ",\"str\":");
@@ -613,7 +652,8 @@ impl<'s> Writer<'s> {
             L::Param(n) => ("param", vec![self.name(n, out)]),
             L::MVar(_) => panic!("a level metavariable cannot be exported"),
         };
-        let index = self.levels.len() as u32;
+        let index = self.next_level;
+        self.next_level += 1;
         put!(out, "{\"il\":", index, ",\"", record.0, "\":");
         if record.1.len() == 1 {
             put!(out, record.1[0]);
@@ -753,10 +793,16 @@ impl<'s> Writer<'s> {
             }
             Decl::Thm { val, value, all } => {
                 let (lparams, name, ty) = self.const_val(val, out);
-                let value = self.expr(*value, out);
+                let value = value.map(|v| self.expr(v, out));
                 let all = self.name_list(all, out);
                 put!(out, "{\"thm\":{\"all\":", all, ",\"levelParams\":", lparams, ",\"name\":", name,
-                    ",\"type\":", ty, ",\"value\":", value, "}}\n");
+                    ",\"type\":", ty, ",\"value\":");
+                match value {
+                    Some(value) => put!(out, value),
+                    // A statement without its proof: not a lean4export record.
+                    None => put!(out, "null"),
+                }
+                put!(out, "}}\n");
             }
             Decl::Opaque { val, value, is_unsafe, all } => {
                 let (lparams, name, ty) = self.const_val(val, out);
@@ -833,8 +879,17 @@ impl<'s> Writer<'s> {
 
 /// A declaration as a self-contained sequence of records (no header): what
 /// the embedded kernel checks.
+///
+/// A theorem without its proof is written as an axiom with the theorem's
+/// statement, which is what it is to everything that depends on it.
 pub fn bundle(store: &Store, decl: &Decl) -> Vec<u8> {
     let mut out = Vec::new();
-    Writer::new(store).decl(decl, &mut out);
+    let mut writer = Writer::new(store);
+    match decl {
+        Decl::Thm { val, value: None, .. } => {
+            writer.decl(&Decl::Axiom { val: val.clone(), is_unsafe: false }, &mut out)
+        }
+        decl => writer.decl(decl, &mut out),
+    }
     out
 }

@@ -119,6 +119,12 @@ def exportAux (env : Environment) (path : System.FilePath) (only : Option NameSe
     let consts := order.map fun j => nameJson data.constNames[j]!
     let kinds := String.join (order.map fun j => kindCode data.constants[j]!).toList
     out.put s!"\{\"k\":\"consts\",\"kinds\":{str kinds},\"m\":{i},\"names\":{arr consts}}\n"
+    -- Constants that exist for metaprograms only (`meta def`, declarations
+    -- of a `meta section`).
+    let metas := order.filterMap fun j =>
+      if isMarkedMeta env data.constNames[j]! then some (nameJson data.constNames[j]!) else none
+    unless metas.isEmpty do
+      out.put s!"\{\"k\":\"meta\",\"m\":{i},\"names\":{arr metas}}\n"
     for entry in instanceExtension.ext.getModuleEntries env idx do
       let (scope, e) := scopeOf entry
       let some name := e.globalName? | continue

@@ -98,7 +98,9 @@ pub enum Decl {
     },
     Thm {
         val: ConstVal,
-        value: ExprId,
+        /// The proof.  `None` in an environment that keeps statements only:
+        /// nothing that depends on a theorem can observe its proof.
+        value: Option<ExprId>,
         all: Vec<NameId>,
     },
     Opaque {
@@ -146,7 +148,8 @@ impl Decl {
     pub fn exprs(&self) -> Vec<ExprId> {
         let mut out: Vec<ExprId> = self.consts().iter().map(|c| c.ty).collect();
         match self {
-            Decl::Def { value, .. } | Decl::Thm { value, .. } | Decl::Opaque { value, .. } => out.push(*value),
+            Decl::Def { value, .. } | Decl::Opaque { value, .. } => out.push(*value),
+            Decl::Thm { value, .. } => out.extend(*value),
             Decl::Inductive { recs, .. } => {
                 out.extend(recs.iter().flat_map(|r| r.rules.iter().map(|rule| rule.rhs)))
             }

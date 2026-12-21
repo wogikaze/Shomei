@@ -462,6 +462,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "shomei-build"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "memchr",
+ "rustc-hash",
+ "sha2 0.10.9",
+ "shomei-aitp",
+ "shomei-host",
+ "shomei-store",
+ "shomei-syntax",
+ "susz",
+]
+
+[[package]]
 name = "shomei-host"
 version = "0.1.0"
 dependencies = [
@@ -469,6 +484,7 @@ dependencies = [
  "sha2 0.10.9",
  "shomei-aitp",
  "shomei-store",
+ "shomei-syntax",
  "toml",
 ]
 
@@ -484,6 +500,10 @@ dependencies = [
  "parking_lot",
  "rustc-hash",
 ]
+
+[[package]]
+name = "shomei-syntax"
+version = "0.1.0"
 
 [[package]]
 name = "smallvec"

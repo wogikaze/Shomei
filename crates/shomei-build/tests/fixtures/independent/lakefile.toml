@@ -1,0 +1,11 @@
+name = "independent"
+defaultTargets = ["Left", "Right"]
+
+[[lean_lib]]
+name = "Common"
+
+[[lean_lib]]
+name = "Left"
+
+[[lean_lib]]
+name = "Right"

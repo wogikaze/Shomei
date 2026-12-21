@@ -3,10 +3,14 @@ The host tool of Shomei: a program that runs on the host's Lean and writes
 what Shomei takes from it (`architecture/environment-import.md` of the
 specification).
 
-    shomei-host decls --out DECLS --modules MODULES [--only M,M,...] [--names FILE] ROOT...
+    shomei-host decls --out DECLS --modules MODULES [--statements] [--only M,M,...] [--names FILE] ROOT...
     shomei-host aux --out AUX [--level exported|private] [--only M,M,...] ROOT...
 
 `ROOT...` are module names; both commands cover their import closure.
+`--roots FILE` adds the modules listed in `FILE` (one JSON array of name
+components per line) to the roots.
+`--statements` writes theorems without their proofs.
+`--axioms FILE` writes the axioms each constant depends on.
 `--only` restricts what is written to the listed modules.
 `--names FILE` restricts `decls` to the constants listed in `FILE` (one JSON
 array of name components per line) and what they depend on.
@@ -22,6 +26,9 @@ structure Args where
   level : String := "exported"
   only : Option NameSet := none
   names : Option String := none
+  rootsFile : Option String := none
+  statements : Bool := false
+  axioms : Option String := none
   roots : Array Name := #[]
 
 def parseArgs : List String → Args → Except String Args
@@ -30,6 +37,9 @@ def parseArgs : List String → Args → Except String Args
   | "--modules" :: v :: rest, a => parseArgs rest { a with modules := some v }
   | "--level" :: v :: rest, a => parseArgs rest { a with level := v }
   | "--names" :: v :: rest, a => parseArgs rest { a with names := some v }
+  | "--roots" :: v :: rest, a => parseArgs rest { a with rootsFile := some v }
+  | "--statements" :: rest, a => parseArgs rest { a with statements := true }
+  | "--axioms" :: v :: rest, a => parseArgs rest { a with axioms := some v }
   | "--only" :: v :: rest, a =>
     let names := (v.splitOn ",").filter (· ≠ "") |>.map String.toName
     parseArgs rest { a with only := some (names.foldl (·.insert ·) {}) }
@@ -38,10 +48,13 @@ def parseArgs : List String → Args → Except String Args
     else parseArgs rest { a with roots := a.roots.push arg.toName }
 
 def usage : String :=
-  "usage: shomei-host decls --out DECLS --modules MODULES [--only M,...] [--names FILE] ROOT...\n" ++
-  "       shomei-host aux --out AUX [--level exported|private] [--only M,...] ROOT..."
+  "usage: shomei-host decls --out DECLS --modules MODULES [--statements] [--axioms FILE] [--only M,...] [--names FILE] [--roots FILE] ROOT...\n" ++
+  "       shomei-host aux --out AUX [--level exported|private] [--only M,...] [--roots FILE] ROOT..."
 
 unsafe def run (command : String) (args : Args) : IO UInt32 := do
+  let args ← match args.rootsFile with
+    | some file => pure { args with roots := args.roots ++ (← readNames file) }
+    | none => pure args
   if args.roots.isEmpty then
     IO.eprintln usage
     return 64
@@ -54,7 +67,7 @@ unsafe def run (command : String) (args : Args) : IO UInt32 := do
     let imports := args.roots.map fun m => { module := m, importAll := true : Import }
     let env ← importModules imports {} (loadExts := false)
     let targets ← args.names.mapM readNames
-    exportDecls env out modules args.only targets
+    exportDecls env out modules args.only targets args.statements (args.axioms.map System.FilePath.mk)
     return 0
   | "aux" =>
     let some out := args.out

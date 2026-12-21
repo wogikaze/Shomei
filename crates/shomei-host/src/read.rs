@@ -217,6 +217,7 @@ fn entry(store: &Store, kind: &str, f: &Fields<'_>) -> Result<Entry> {
                 _ => return err("the kinds of a module's constants do not match their names"),
             }
         }
+        "meta" => Entry::Meta(names(store, f.req("names")?)?),
         "inst" => Entry::Instance(Instance {
             name: name(store, f.req("name")?)?,
             priority: f.u32("prio")?,
@@ -336,6 +337,27 @@ pub fn read_aux(store: &Store, path: &Path) -> Result<AuxInfo> {
         parse().map_err(|e| at(path, number + 1, e))?;
     }
     Ok(info)
+}
+
+/// Read the axioms file of a declarations export: for each constant that
+/// depends on axioms, the module's index and an [`Entry::Axioms`].
+pub fn read_axioms(store: &Store, path: &Path) -> Result<Vec<(u32, Entry)>> {
+    let file = File::open(path).map_err(|e| io_err(path.display(), e))?;
+    let mut out = Vec::new();
+    for (number, line) in BufReader::new(file).lines().enumerate() {
+        let line = line.map_err(|e| io_err(path.display(), e))?;
+        let mut parse = || -> Result<()> {
+            let f = json::object(&line)?;
+            let module = f.u32("index")?;
+            let axioms = names(store, f.req("axioms")?)?;
+            for name in names(store, f.req("names")?)? {
+                out.push((module, Entry::Axioms { name, axioms: axioms.clone() }));
+            }
+            Ok(())
+        };
+        parse().map_err(|e| at(path, number + 1, e))?;
+    }
+    Ok(out)
 }
 
 /// A natural number literal key, for tests.
