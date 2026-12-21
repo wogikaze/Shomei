@@ -1,0 +1,127 @@
+//! The `shomei` command on a small project (`toolchain/cli.md`): the
+//! commands of M0.4 and their exit codes.
+//!
+//! The official Lean toolchain is required; without it the test reports
+//! that it did not run (and fails under `SHOMEI_REQUIRE_GATES`).
+
+use std::{
+    path::{Path, PathBuf},
+    process::{Command, Output},
+};
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+fn shomei(dir: &Path, args: &[&str]) -> (i32, String, String) {
+    let Output { status, stdout, stderr } = Command::new(env!("CARGO_BIN_EXE_shomei"))
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("run shomei");
+    (status.code().unwrap_or(-1), String::from_utf8_lossy(&stdout).into_owned(), String::from_utf8_lossy(&stderr).into_owned())
+}
+
+#[test]
+fn the_commands_check_export_and_report() {
+    if let Err(e) = shomei_host::Host::discover(Some(shomei_host::HostKind::Lean)) {
+        assert!(std::env::var_os("SHOMEI_REQUIRE_GATES").is_none(), "the official Lean toolchain is required: {e}");
+        eprintln!("[cli] NOT RUN: {e}");
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("shomei-m04-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../shomei-build/tests/fixtures/project");
+    copy_dir(&fixture, &dir);
+
+    // Invocations that are wrong exit with 64 or more and do nothing.
+    let (code, out, _) = shomei(&dir, &["--version"]);
+    assert_eq!(code, 0);
+    assert!(out.starts_with("shomei ") && out.contains("4.36.0"), "{out}");
+    assert_eq!(shomei(&dir, &["--help"]).0, 0);
+    assert_eq!(shomei(&dir, &["check", "--no-such-option"]).0, 64);
+    assert_eq!(shomei(&dir, &["frobnicate"]).0, 64);
+    assert_eq!(shomei(&dir, &["report", "--host", "lean"]).0, 74, "no run yet");
+
+    // Without the fallback nothing can be decided yet.
+    let (code, _, err) = shomei(&dir, &["check", "--host", "lean", "--fallback", "none"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("Demo.Basic"), "{err}");
+
+    // The whole project has a hole and axioms that are not allowed.
+    let (code, out, err) = shomei(&dir, &["check", "--host", "lean"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(out.is_empty());
+    assert!(err.contains("Demo.Gaps: Demo.unfinished") && err.contains("Demo.assumed"), "{err}");
+    // Allowing the axioms leaves the hole.
+    let (code, _, err) = shomei(&dir, &["check", "--host", "lean", "--axioms", "Demo.assumed,compiler"]);
+    assert_eq!(code, 1, "{err}");
+    assert!(err.contains("Demo.unfinished") && !err.contains("Demo.assumed"), "{err}");
+
+    // A module that is all proved, named as a module and as a file.
+    let (code, out, err) = shomei(&dir, &["check", "--host", "lean", "Demo.Proofs", "--report", "json"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.starts_with("{\"project\":\"demo\",\"host\":\"lean\"") && out.contains("\"failed\":0"), "{out}");
+    assert!(out.contains("\"name\":\"Demo.Tree.size_mirror\",\"kind\":\"thm\",\"origin\":\"module\",\"status\":\"checked\""), "{out}");
+    assert!(out.contains("\"stages\":{\"scan: project\":{\"wallSeconds\":"), "{out}");
+    let (code, _, err) = shomei(&dir, &["check", "--host", "lean", "Demo/Proofs.lean", "--kernel", "none"]);
+    assert_eq!(code, 2, "{err}");
+
+    // The breakdown of the last run.
+    let (code, out, _) = shomei(&dir, &["report", "--host", "lean"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("self rate: 0.0% of declarations") && out.contains("fallback: module"), "{out}");
+    let (code, out, _) = shomei(&dir, &["report", "--host", "lean", "--json"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("\"kernel\":\"none\""), "{out}");
+
+    // The pack of the dependencies.
+    let (code, out, err) = shomei(&dir, &["env", "status", "--host", "lean"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("roots: Init") && out.contains("checked: yes") && out.contains("current: yes"), "{out}");
+
+    // The environment written out, in both formats, and checked as a whole.
+    let written = dir.join("proofs.ndjson");
+    let (code, _, err) = shomei(&dir, &["export", "--host", "lean", "Demo.Proofs", "-o", written.to_str().unwrap(), "--verify"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("the kernel accepts all"), "{err}");
+    let first = std::fs::read_to_string(&written).unwrap();
+    assert!(first.starts_with("{\"meta\":"));
+    let packed = dir.join("proofs.susz");
+    let (code, _, err) = shomei(&dir, &["export", "--host", "lean", "Demo.Proofs", "-o", packed.to_str().unwrap(), "--verify"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(std::fs::metadata(&packed).unwrap().len() > 0);
+    assert_eq!(shomei(&dir, &["export", "--host", "lean"]).0, 64, "no output file");
+
+    // The host's files compared with themselves, and with a changed copy.
+    let exports = dir.join(".lake/shomei");
+    let (code, _, err) = shomei(&dir, &["diff", exports.to_str().unwrap(), exports.to_str().unwrap()]);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("0 differ"), "{err}");
+    let changed = dir.join("changed");
+    copy_dir(&exports, &changed);
+    let text = std::fs::read_to_string(changed.join("decls.ndjson")).unwrap();
+    // `Demo.two_eq : 1 + 1 = 2` becomes a statement about another number.
+    let record = text.lines().find(|l| l.contains("\"natVal\":\"2\"")).expect("the literal 2");
+    std::fs::write(changed.join("decls.ndjson"), text.replace(record, &record.replace("\"natVal\":\"2\"", "\"natVal\":\"3\""))).unwrap();
+    let (code, out, err) = shomei(&dir, &["diff", exports.to_str().unwrap(), changed.to_str().unwrap()]);
+    assert_eq!(code, 1, "{err}");
+    assert!(out.lines().any(|l| l.starts_with("differs: ") && l.contains("type of")), "{out}");
+
+    // Another Lean version is refused before anything is done.
+    std::fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
+    let (code, _, err) = shomei(&dir, &["check", "--host", "lean"]);
+    assert!(code >= 64, "{err}");
+    assert!(err.contains("v4.36.0"), "{err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

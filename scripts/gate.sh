@@ -11,6 +11,8 @@
 #   SHOMEI_LEAN_HOME  official Lean 4.36.0 toolchain (default: elan's)
 #   SHOMEI_LEAP       Leap binary
 #   SHOMEI_MATHLIB    built checkout of Mathlib at the reference revision
+#   SHOMEI_CORPORA    corpus checkouts made by scripts/corpus.sh
+#   SHOMEI_EXTERNAL_KERNELS  kernels outside Shomei, `name=command` per line
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export SHOMEI_REQUIRE_GATES=1
@@ -43,8 +45,30 @@ M0.3)
     # pack checked by the kernel and opened in under 100 ms.
     cargo test --release -p shomei-build --test pack_gate -- --include-ignored --nocapture
     ;;
+M0.4)
+    cargo test --workspace
+    # Kernels outside Shomei for what it writes: the official one, which
+    # comes with the toolchain, and Gruszka from the Arena's checkers (it
+    # takes the environment as susz, packed by its own script).
+    lean_bin="${SHOMEI_LEAN_HOME:-$HOME/.elan/toolchains/leanprover--lean4---v4.36.0}/bin"
+    gruszka="${SHOMEI_ARENA:-$HOME/wgkz/lean-kernel-arena}/_build/checkers/gruszka/src"
+    official="official=PATH='$lean_bin':\"\$PATH\" '$lean_bin/leanchecker' --from-export {}"
+    independent="gruszka='$gruszka/scripts/arena-run' {} 8"
+    # The module stage on a small project, the written environment, the
+    # differ and the measurement harness; the command itself.
+    SHOMEI_EXTERNAL_KERNELS="${SHOMEI_EXTERNAL_KERNELS:-$official
+$independent}" cargo test --release -p shomei-build --test project_gate -- --nocapture
+    cargo test --release -p shomei-cli -- --nocapture
+    # The corpora end to end, with an independent kernel on what is
+    # written (the official one takes most of an hour on each), and Leap
+    # against the official toolchain.
+    scripts/corpus.sh
+    scripts/corpus.sh --leap
+    SHOMEI_EXTERNAL_KERNELS="${SHOMEI_EXTERNAL_KERNELS:-$independent}" \
+        cargo test --release -p shomei-build --test project_gate -- --ignored --nocapture --test-threads 1
+    ;;
 *)
-    echo "usage: scripts/gate.sh <sub-goal>, one of: M0.1 M0.2 M0.3" >&2
+    echo "usage: scripts/gate.sh <sub-goal>, one of: M0.1 M0.2 M0.3 M0.4" >&2
     exit 64
     ;;
 esac

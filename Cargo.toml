@@ -6,6 +6,7 @@ members = [
     "crates/shomei-syntax",
     "crates/shomei-host",
     "crates/shomei-build",
+    "crates/shomei-cli",
 ]
 
 [workspace.package]

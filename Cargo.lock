@@ -477,6 +477,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "shomei-cli"
+version = "0.1.0"
+dependencies = [
+ "shomei-build",
+ "shomei-host",
+ "shomei-store",
+]
+
+[[package]]
 name = "shomei-host"
 version = "0.1.0"
 dependencies = [

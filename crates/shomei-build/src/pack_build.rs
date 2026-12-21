@@ -509,19 +509,31 @@ pub fn build_pack(
             dropped[module as usize].extend(decl.consts().iter().map(|c| c.name));
         }
     }
+    // The constants that stay, whichever module declares them.
+    let kept: FxHashSet<NameId> =
+        per_module.iter().flatten().flat_map(|d| d.consts().into_iter().map(|c| c.name)).collect();
     for (index, module) in modules.iter().enumerate() {
         let name = module.info.name;
         let mut entries: Vec<Entry> = private_entries.remove(&name).unwrap_or_default();
         let shown = exported_entries.remove(&name);
-        // The host lists every constant of the module; the ones without a
-        // declaration here (unsafe and partial ones, which the export
-        // leaves out) are not part of the environment either.
+        // The host lists every constant of the module.  One without a
+        // declaration here is either declared by a module before this one
+        // (Lean makes some auxiliary constants in every module that refers
+        // to them, and the export writes each once), or not part of the
+        // environment (unsafe and partial ones, which the export leaves
+        // out).
         let declared: FxHashSet<NameId> =
             per_module[index].iter().flat_map(|d| d.consts().into_iter().map(|c| c.name)).collect();
+        let mut also_holds: Vec<NameId> = Vec::new();
         for entry in &entries {
             if let Entry::Consts { names, .. } = entry {
                 for &constant in names {
-                    if !declared.contains(&constant) && !left_out.contains(&constant) {
+                    if declared.contains(&constant) {
+                        continue;
+                    }
+                    if kept.contains(&constant) {
+                        also_holds.push(constant);
+                    } else if !left_out.contains(&constant) {
                         left_out.insert(constant);
                         dropped[index].push(constant);
                     }
@@ -547,9 +559,9 @@ pub fn build_pack(
             let mut exported_entries: Vec<Entry> =
                 shown.into_iter().filter(|e| !matches!(e, Entry::Consts { .. } | Entry::Meta(_))).collect();
             exported_entries.extend(entries.iter().filter(|e| matches!(e, Entry::Meta(_))).cloned());
-            ModuleAux { exported: Some(kinds), entries, exported_entries: Some(exported_entries) }
+            ModuleAux { exported: Some(kinds), entries, exported_entries: Some(exported_entries), also_holds }
         } else {
-            ModuleAux { exported: None, entries, exported_entries: None }
+            ModuleAux { exported: None, entries, exported_entries: None, also_holds }
         };
         env.add_module(name, module.info.is_module, &module.info.imports, &per_module[index], &aux).map_err(HostError)?;
         per_module[index] = Vec::new();

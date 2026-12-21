@@ -368,8 +368,16 @@ impl Kernel {
     /// The native operation implemented by a constant, provided the
     /// environment declares it with the canonical signature.
     pub(super) fn native_operation(&self, name: &Name) -> Option<NatOp> {
-        let op = NatOp::from_field(name.as_str().strip_prefix("s3:Nat")?)?;
+        NatOp::from_field(name.as_str().strip_prefix("s3:Nat")?)?;
         let decl = self.visible_constant(name)?;
+        self.native_operation_of(name, &decl)
+    }
+
+    /// [`Kernel::native_operation`] for a constant given with its
+    /// declaration: while the constant is being registered, the tables
+    /// `visible_constant` reads need not hold it yet.
+    pub(super) fn native_operation_of(&self, name: &Name, decl: &super::Constant) -> Option<NatOp> {
+        let op = NatOp::from_field(name.as_str().strip_prefix("s3:Nat")?)?;
         if !decl.params.is_empty()
             || !self.has_nat()
             || self.visible_constant(&Name::new(NAT)).is_none()

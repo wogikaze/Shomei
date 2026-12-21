@@ -1193,7 +1193,9 @@ impl Kernel {
         if !self.quotients.is_empty() && self.quotients.contains(&name) {
             flags |= FLAG_QUOTIENT;
         }
-        let native_op = self.native_operation(&name);
+        // From the declaration itself: a kernel layered over a seed looks
+        // constants up in the very table this entry is being made for.
+        let native_op = self.native_operation_of(&name, &constant);
         if native_op.is_some() {
             flags |= FLAG_NATIVE;
         }

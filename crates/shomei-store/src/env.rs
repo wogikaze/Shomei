@@ -404,6 +404,12 @@ pub struct ModuleAux {
     /// The entries importers see (a subset of `entries`).  `None` when they
     /// see all of them.
     pub exported_entries: Option<Vec<crate::aux::Entry>>,
+    /// Constants the module holds that a module before it declared.  Lean
+    /// makes some auxiliary constants when they are first referred to
+    /// (equation lemmas, congruence lemmas, unfolding principles), in
+    /// every module that refers to them: such a constant is seen through
+    /// each of these modules.
+    pub also_holds: Vec<NameId>,
 }
 
 impl Env {
@@ -577,6 +583,9 @@ impl Env {
         for decl in decls {
             self.add_decl(module, decl, aux.exported.as_ref());
         }
+        for &name in &aux.also_holds {
+            self.add_holder(module, name, aux.exported.as_ref());
+        }
         let exported_entries = aux.exported_entries.as_deref();
         for entry in &aux.entries {
             let exported = exported_entries.is_none_or(|list| list.contains(entry));
@@ -722,6 +731,35 @@ impl Env {
             types: types_n,
             ctors: ctors_n,
         });
+    }
+
+    /// Make `module` another holder of the constant `name`, which a module
+    /// before it declared: a row of the same unit that is seen through
+    /// `module`.  Nothing happens when no module declared it.
+    fn add_holder(&self, module: u32, name: NameId, exported: Option<&FxHashMap<NameId, ConstKind>>) {
+        let head = self.const_index.head(name);
+        if head == NONE {
+            return;
+        }
+        let mut row = self.consts.get(head);
+        if row.module == module {
+            return;
+        }
+        let kind = ConstKind::from_index(row.kind);
+        row.module = module;
+        row.flags = (row.flags & CONST_UNSAFE)
+            | match exported {
+                None => CONST_EXPORTED | CONST_BODY_EXPORTED,
+                Some(map) => match map.get(&name) {
+                    None => 0,
+                    Some(shown) if *shown == kind => CONST_EXPORTED | CONST_BODY_EXPORTED,
+                    Some(_) => CONST_EXPORTED,
+                },
+            };
+        let index = self.consts.len() as u32;
+        row.next = self.const_index.push(name, index);
+        let pushed = self.consts.push(row);
+        debug_assert_eq!(pushed, index);
     }
 
     fn add_fact(&self, module: u32, exported: bool, kind: u16, name: NameId, a: u32, b: u32, list: ListId) {

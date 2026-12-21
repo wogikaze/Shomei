@@ -120,6 +120,7 @@ fn build(env: &Env) {
         exported: None,
         entries: vec![Entry::Class { name: b.n("Tag"), out_params: vec![] }, Entry::Namespace(b.n("Nat"))],
         exported_entries: None,
+        also_holds: vec![],
     };
     env.add_module(b.n("Base"), false, &[], &base, &base_aux).unwrap();
 
@@ -140,8 +141,26 @@ fn build(env: &Env) {
                 Entry::Reducibility { name: b.n(&lower), status: Reducibility::Reducible },
             ],
             exported_entries: None,
+            also_holds: vec![],
         };
         env.add_module(b.n(module), false, &[b.import("Base", true, false)], &decls, &aux).unwrap();
+    }
+    // Holder imports Base alone and holds the constant `a` that A declared
+    // (as Lean makes an equation lemma again in every module that refers
+    // to it): `a` is seen through Holder as well, as the same unit.
+    let holder_aux = ModuleAux { also_holds: vec![b.n("a"), b.n("nowhere")], ..ModuleAux::default() };
+    env.add_module(b.n("Holder"), false, &[b.import("Base", true, false)], &[], &holder_aux).unwrap();
+    {
+        let through = |module: &str| {
+            let view = env.view(false, &[ImportOf { module: b.n(module), all: false, exported: false }]).unwrap();
+            env.find_const(&view, b.n("a")).map(|c| c.row.unit)
+        };
+        assert_eq!(through("Base"), None);
+        assert!(through("A").is_some());
+        assert_eq!(through("Holder"), through("A"));
+        assert_eq!(through("B"), None);
+        let view = env.view(false, &[ImportOf { module: b.n("Holder"), all: false, exported: false }]).unwrap();
+        assert!(env.find_const(&view, b.n("nowhere")).is_none());
     }
 
     // M1: a `module` file with a private constant, a definition whose body
@@ -169,6 +188,7 @@ fn build(env: &Env) {
         exported: Some(exported),
         entries: vec![scoped.clone(), secret_simp],
         exported_entries: Some(vec![scoped]),
+        also_holds: vec![],
     };
     env.add_module(b.n("M1"), true, &[], &m1, &m1_aux).unwrap();
     // M2 imports M1 privately, M3 imports M2 publicly, M4 imports M3 publicly.

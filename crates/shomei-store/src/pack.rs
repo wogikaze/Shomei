@@ -32,7 +32,7 @@ use std::{
 
 const MAGIC: [u8; 8] = *b"SHOMEIPK";
 /// The version of the layout below.
-pub const FORMAT_VERSION: u32 = 1;
+pub const FORMAT_VERSION: u32 = 2;
 const PAGE: u64 = 4096;
 const HEADER_BYTES: u64 = PAGE;
 

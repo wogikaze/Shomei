@@ -1,0 +1,17 @@
+[package]
+name = "shomei-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "shomei"
+path = "src/main.rs"
+
+[dependencies]
+shomei-build = { path = "../shomei-build" }
+shomei-host = { path = "../shomei-host" }
+shomei-store = { path = "../shomei-store" }
+
+[dev-dependencies]
+shomei-host = { path = "../shomei-host" }
