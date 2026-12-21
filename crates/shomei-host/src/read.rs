@@ -364,3 +364,85 @@ pub fn read_axioms(store: &Store, path: &Path) -> Result<Vec<(u32, Entry)>> {
 pub fn nat_key(n: u64) -> Key {
     Key::Nat(NatLit::Small(n))
 }
+
+/// Derive the view importers have of the auxiliary information in
+/// `private` (the view `import all` has), for a host that reads modules in
+/// full only.
+///
+/// What is private stays behind: private constants, and every entry that
+/// names one.  This is an approximation of what Lean writes for importers.
+/// Lean also keeps the bodies of definitions that are not `@[expose]`d
+/// from them, which is not known here: the kinds of the constants are left
+/// as they are.
+pub fn write_exported_view(private: &Path, out: &Path) -> Result<()> {
+    use std::io::{BufRead, BufWriter, Write};
+    const PRIVATE: &str = "[\"_private\",";
+    let bad = |e: JsonError| HostError(format!("{}: {e}", private.display()));
+    let reader = std::io::BufReader::new(std::fs::File::open(private).map_err(|e| io_err(private.display(), e))?);
+    let mut writer = BufWriter::new(std::fs::File::create(out).map_err(|e| io_err(out.display(), e))?);
+    let mut put = |line: &str| writer.write_all(line.as_bytes()).and_then(|()| writer.write_all(b"\n"));
+    for line in reader.lines() {
+        let line = line.map_err(|e| io_err(private.display(), e))?;
+        let written = if !line.contains(PRIVATE) {
+            put(&line)
+        } else {
+            let fields = json::object(&line).map_err(bad)?;
+            let kind = fields.str("k").map_err(bad)?;
+            if kind != "consts" && kind != "meta" {
+                continue;
+            }
+            // The lists of a module's constants, without the private ones.
+            let kept: Vec<(usize, &str)> = json::array(fields.req("names").map_err(bad)?)
+                .map_err(bad)?
+                .collect::<std::result::Result<Vec<&str>, _>>()
+                .map_err(bad)?
+                .into_iter()
+                .enumerate()
+                .filter(|(_, name)| !name.starts_with(PRIVATE))
+                .collect();
+            let names = kept.iter().map(|(_, name)| *name).collect::<Vec<_>>().join(",");
+            let module = fields.req("m").map_err(bad)?;
+            if kind == "meta" {
+                if kept.is_empty() {
+                    continue;
+                }
+                put(&format!("{{\"k\":\"meta\",\"m\":{module},\"names\":[{names}]}}"))
+            } else {
+                let codes = fields.str("kinds").map_err(bad)?;
+                let codes: Vec<char> = codes.chars().collect();
+                let kinds: String = kept.iter().filter_map(|(i, _)| codes.get(*i)).collect();
+                put(&format!("{{\"k\":\"consts\",\"kinds\":\"{kinds}\",\"m\":{module},\"names\":[{names}]}}"))
+            }
+        };
+        written.map_err(|e| io_err(out.display(), e))?;
+    }
+    writer.flush().map_err(|e| io_err(out.display(), e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::write_exported_view;
+
+    #[test]
+    fn the_exported_view_leaves_private_names_behind() {
+        let dir = std::env::temp_dir().join(format!("shomei-exported-view-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (private, exported) = (dir.join("private.ndjson"), dir.join("exported.ndjson"));
+        let lines = [
+            r#"{"k":"module","imports":[],"index":0,"isModule":true,"module":["A"]}"#,
+            r#"{"k":"consts","kinds":"dtd","m":0,"names":[["A","f"],["_private","A",0,"A","g"],["A","h"]]}"#,
+            r#"{"k":"meta","m":0,"names":[["_private","A",0,"A","m"]]}"#,
+            r#"{"k":"protected","m":0,"name":["A","f"]}"#,
+            r#"{"k":"protected","m":0,"name":["_private","A",0,"A","g"]}"#,
+        ];
+        std::fs::write(&private, lines.join("\n") + "\n").unwrap();
+        write_exported_view(&private, &exported).unwrap();
+        let expected = [
+            lines[0],
+            r#"{"k":"consts","kinds":"dd","m":0,"names":[["A","f"],["A","h"]]}"#,
+            lines[3],
+        ];
+        assert_eq!(std::fs::read_to_string(&exported).unwrap(), expected.join("\n") + "\n");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

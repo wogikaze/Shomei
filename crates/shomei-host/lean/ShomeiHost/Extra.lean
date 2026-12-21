@@ -140,8 +140,8 @@ def exportAux (env : Environment) (path : System.FilePath) (only : Option NameSe
       out.put s!"\{\"k\":\"protected\",\"m\":{i},\"name\":{nameJson n}}\n"
     for n in rawEntries data namespacesExtName Name do
       out.put s!"\{\"k\":\"namespace\",\"m\":{i},\"name\":{nameJson n}}\n"
-    for (alias, target) in aliasExtension.getModuleEntries env idx do
-      out.put s!"\{\"k\":\"alias\",\"alias\":{nameJson alias},\"m\":{i},\"target\":{nameJson target}}\n"
+    for (short, target) in aliasExtension.getModuleEntries env idx do
+      out.put s!"\{\"k\":\"alias\",\"alias\":{nameJson short},\"m\":{i},\"target\":{nameJson target}}\n"
     -- Per-constant information that is looked up by name.
     for j in order do
       let n := data.constNames[j]!

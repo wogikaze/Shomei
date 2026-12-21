@@ -185,8 +185,8 @@ impl Host {
 
     /// Write the auxiliary information asked for to `out`.
     ///
-    /// Leap reads modules in full, so with it only [`Level::Private`] is
-    /// available.
+    /// Leap reads modules in full: with it, the view importers have is
+    /// derived from the full one ([`crate::read::write_exported_view`]).
     pub fn export_aux(
         &self,
         workspace: &Workspace,
@@ -205,19 +205,36 @@ impl Host {
                 timeout,
             ),
             HostKind::Leap => {
-                if level != Level::Private {
-                    return err("Leap exports the auxiliary information of the private view only");
-                }
                 if let Some(parent) = out.parent() {
                     std::fs::create_dir_all(parent).map_err(|e| io_err(parent.display(), e))?;
                 }
+                let full = match level {
+                    Level::Private => out.to_path_buf(),
+                    Level::Exported => out.with_extension("full.ndjson"),
+                };
                 let body = format!(
                     "  let env ← Lean.getEnv\n  Lean.Elab.Command.liftCoreM <| ShomeiHost.exportAux env {} {}\n",
-                    lean_string(&out.to_string_lossy()),
+                    lean_string(&full.to_string_lossy()),
                     lean_name_set(request.only.as_deref()),
                 );
-                self.run_leap_driver(workspace, &request.roots, &body, timeout)
+                self.run_leap_driver(workspace, &request.roots, &body, timeout)?;
+                if level == Level::Exported {
+                    crate::read::write_exported_view(&full, out)?;
+                    let _ = std::fs::remove_file(&full);
+                }
+                Ok(())
             }
+        }
+    }
+
+    /// Write the parser state of the import closure of `roots` to `out`.
+    ///
+    /// It is read from the modules the official toolchain built; a project
+    /// built by Leap alone has none.
+    pub fn export_parser(&self, workspace: &Workspace, roots: &[String], out: &Path, timeout: Duration) -> Result<()> {
+        match self.kind {
+            HostKind::Lean => HostTool::get(&self.lean)?.parser(&workspace.lean_path(&self.lean), roots, out, timeout),
+            HostKind::Leap => err("the parser state is written by the official Lean only"),
         }
     }
 

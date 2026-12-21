@@ -22,7 +22,7 @@ use shomei_host::{
     toolchain::LEAN_VERSION,
 };
 use shomei_store::{
-    Decl, E, ExprId, NameId, Store,
+    Decl, NameId, Store,
     aux::{AuxInfo, ConstKind, Entry, SimpEntry},
     env::{Env, ModuleAux},
     pack::{self, PackInfo},
@@ -65,9 +65,11 @@ pub struct PackReport {
     pub info: PackInfo,
     pub modules: usize,
     pub constants: usize,
-    /// Constants that were left out: the ones for metaprograms only (D25)
-    /// and the unsafe and partial ones.
+    /// Constants marked as for metaprograms only (D25).  They are in the
+    /// tables, for the proofs that mention them.
     pub meta_only: usize,
+    /// Constants the host lists and does not write: unsafe and partial ones.
+    pub not_exported: usize,
     pub terms: usize,
     pub instances: usize,
     pub simp_entries: usize,
@@ -96,22 +98,6 @@ pub(crate) fn file_hash(path: &Path) -> Result<[u8; 32]> {
         hash.update(&buffer[..n]);
     }
     Ok(hash.finalize().into())
-}
-
-/// The constants a term mentions.
-fn mentioned(store: &Store, root: ExprId, seen: &mut FxHashSet<ExprId>, out: &mut Vec<NameId>) {
-    let mut stack = vec![root];
-    while let Some(e) = stack.pop() {
-        if !seen.insert(e) {
-            continue;
-        }
-        let node = store.node(e);
-        if let E::Const(name, _) = node.view() {
-            out.push(name);
-        }
-        let (children, n) = node.children();
-        stack.extend_from_slice(&children[..n]);
-    }
 }
 
 /// Where the sources of modules may be: the project's libraries, the
@@ -369,8 +355,34 @@ pub fn build_pack(
         axioms: None,
     };
     let (aux_private, aux_exported) = (exports.join("aux.private.ndjson"), exports.join("aux.exported.ndjson"));
-    let (decls_version, tool_version) = (tool::decls_version_id(), tool::version_id());
+    let parser = exports.join("parser.ndjson");
+    let (decls_version, aux_version, parser_version) =
+        (tool::decls_version_id(), tool::aux_version_id(), tool::parser_version_id());
     let mut checked_before = current("checked.ok", &decls_version) && exports.join("decls.sha256").is_file();
+    // A project need not import the roots themselves, and the host builds
+    // what is imported: before it is asked for their closure, it builds
+    // the roots that come from the project's packages.
+    let stale = (options.check && !current("decls.ok", &decls_version))
+        || !current("statements.ok", &decls_version)
+        || !current("aux.ok", &aux_version)
+        || !current("parser.ok", &parser_version);
+    if stale {
+        let targets: Vec<String> = roots
+            .iter()
+            .filter(|root| {
+                let relative = PathBuf::from(root.replace('.', "/")).with_extension("lean");
+                workspace.packages.iter().any(|p| p.dir.join(&relative).is_file())
+            })
+            .map(|root| format!("+{root}"))
+            .collect();
+        if !targets.is_empty() {
+            let built = host.build(workspace, &targets, options.timeout)?;
+            if !built.success {
+                return fail(format!("the host failed to build the dependencies:\n{}", built.diagnostics()));
+            }
+            meter.lap("host: build of the roots");
+        }
+    }
     if options.check && !current("decls.ok", &decls_version) {
         let _ = std::fs::remove_file(exports.join("decls.ok"));
         host.export_decls(workspace, &ExportRequest { axioms: true, ..request.clone() }, &exports, options.timeout)?;
@@ -384,7 +396,7 @@ pub fn build_pack(
         mark("statements.ok", &decls_version)?;
         meter.lap("host: statements");
     }
-    if !current("aux.ok", &tool_version) {
+    if !current("aux.ok", &aux_version) {
         let _ = std::fs::remove_file(exports.join("aux.ok"));
         host.export_aux(workspace, &request, Level::Private, &aux_private, options.timeout)?;
         // The exported view exists for the files of the module system; a
@@ -402,8 +414,14 @@ pub fn build_pack(
             let exported = ExportRequest { roots: module_roots, ..ExportRequest::default() };
             host.export_aux(workspace, &exported, Level::Exported, &aux_exported, options.timeout)?;
         }
-        mark("aux.ok", &tool_version)?;
+        mark("aux.ok", &aux_version)?;
         meter.lap("host: auxiliary information");
+    }
+    if !current("parser.ok", &parser_version) {
+        let _ = std::fs::remove_file(exports.join("parser.ok"));
+        host.export_parser(workspace, roots, &parser, options.timeout)?;
+        mark("parser.ok", &parser_version)?;
+        meter.lap("host: parser state");
     }
 
     // The kernel's verdict on every declaration.
@@ -456,8 +474,11 @@ pub fn build_pack(
     }
     meter.lap("read: auxiliary information");
 
-    // Constants for metaprograms only are left out, unless a declaration
-    // that stays mentions them (D25).
+    // Constants for metaprograms only (D25) stay in the tables, marked:
+    // Lean's own proofs mention some of them (the instances of
+    // `Lean.Meta.FastSubsingleton` in congruence proofs, for one), so the
+    // kernel has to be able to find them when a proof of the project does.
+    // What reads the environment to elaborate skips the marked ones.
     let mut meta: FxHashSet<NameId> = FxHashSet::default();
     for entries in private_entries.values() {
         for entry in entries {
@@ -466,38 +487,11 @@ pub fn build_pack(
             }
         }
     }
-    let mut unit_of: FxHashMap<NameId, usize> = FxHashMap::default();
-    for (i, (_, decl)) in decls.iter().enumerate() {
-        for c in decl.consts() {
-            unit_of.insert(c.name, i);
-        }
-    }
-    let mut keep: Vec<bool> = decls.iter().map(|(_, d)| !meta.contains(&d.main_name())).collect();
-    let (mut seen, mut names) = (FxHashSet::default(), Vec::new());
-    for i in (0..decls.len()).rev() {
-        if !keep[i] {
-            continue;
-        }
-        names.clear();
-        seen.clear();
-        for e in decls[i].1.exprs() {
-            mentioned(store, e, &mut seen, &mut names);
-        }
-        for name in &names {
-            if let Some(&unit) = unit_of.get(name)
-                && unit < i
-            {
-                keep[unit] = true;
-            }
-        }
-    }
+    let keep: Vec<bool> = vec![true; decls.len()];
+    // The constants the host lists and does not write (unsafe and partial
+    // ones) are found below, module by module.
     let mut left_out: FxHashSet<NameId> = FxHashSet::default();
-    for (i, (_, decl)) in decls.iter().enumerate() {
-        if !keep[i] {
-            left_out.extend(decl.consts().iter().map(|c| c.name));
-        }
-    }
-    meter.lap("select: declarations that are not for metaprograms only");
+    meter.lap("select: declarations for metaprograms only");
 
     // Module by module into the tables.
     let mut per_module: Vec<Vec<Decl>> = vec![Vec::new(); modules.len()];
@@ -541,9 +535,17 @@ pub fn build_pack(
             }
         }
         let about_kept = |entry: &Entry| subject(entry).is_none_or(|name| !left_out.contains(&name));
+        // One mark for the constants the module declares for metaprograms
+        // and the ones it lists that are not in the environment at all.
+        let mut marked: Vec<NameId> = std::mem::take(&mut dropped[index]);
+        for entry in &entries {
+            if let Entry::Meta(names) = entry {
+                marked.extend(names.iter().copied());
+            }
+        }
         entries.retain(|e| !matches!(e, Entry::Consts { .. } | Entry::Meta(_)) && about_kept(e));
-        if !dropped[index].is_empty() {
-            entries.push(Entry::Meta(std::mem::take(&mut dropped[index])));
+        if !marked.is_empty() {
+            entries.push(Entry::Meta(marked));
         }
         let aux = if module.info.is_module {
             // What importers see: the constants of the exported view with
@@ -601,6 +603,7 @@ pub fn build_pack(
     field("statements", &hex(&file_hash(&statements.decls)?), &mut manifest);
     field("auxPrivate", &hex(&file_hash(&aux_private)?), &mut manifest);
     field("auxExported", &hex(&file_hash(&aux_exported)?), &mut manifest);
+    field("parser", &hex(&file_hash(&parser)?), &mut manifest);
     field("checked", if options.check { "true" } else { "false" }, &mut manifest);
     let checked_decls = if options.check { std::fs::read_to_string(exports.join("decls.sha256")).ok() } else { None };
     field("decls", checked_decls.as_deref().unwrap_or("unchecked"), &mut manifest);
@@ -611,17 +614,17 @@ pub fn build_pack(
     if let Some(parent) = out.parent() {
         std::fs::create_dir_all(parent).map_err(|e| HostError(format!("{}: {e}", parent.display())))?;
     }
-    if let Some(parent) = out.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| HostError(format!("{}: {e}", parent.display())))?;
-    }
-    pack::write(&env, &info, &syntax, out).map_err(|e| HostError(format!("{}: {e}", out.display())))?;
+    let parser_state = std::fs::read(&parser).map_err(|e| HostError(format!("{}: {e}", parser.display())))?;
+    pack::write(&env, &info, pack::Extras { syntax: &syntax, parser: &parser_state }, out)
+        .map_err(|e| HostError(format!("{}: {e}", out.display())))?;
     meter.lap("write: pack");
 
     Ok(PackReport {
         info,
         modules: env.module_count(),
         constants: env.const_count(),
-        meta_only: left_out.len(),
+        meta_only: meta.len(),
+        not_exported: left_out.len(),
         terms: env.store.persistent_len(),
         instances: env.instance_count(),
         simp_entries: env.simp_count(),

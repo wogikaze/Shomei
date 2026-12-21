@@ -11,27 +11,49 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use shomei_aitp::embed::{Base, Bundle, Replay, Session, Snapshot, Verdict};
 use shomei_store::{
     Decl, E, ExprId, NameId,
-    env::{Access, CONST_BODY_EXPORTED, Env, View},
+    decl::ConstVal,
+    env::{Access, CONST_BODY_EXPORTED, CONST_EXPORTED, Env, View},
     ndjson,
 };
 use std::sync::Arc;
 
-/// A unit of the environment as the kernel of a view takes it: a definition
-/// whose body the view does not see, and a theorem, are axioms.
-pub fn kernel_decl(env: &Env, unit: u32, full: bool) -> Decl {
+/// A unit of the environment as the kernel of a view takes it.
+///
+/// A view that sees the unit's module in full takes the unit as it is.
+/// Importers of a `module` see less, and the kernel is given what they
+/// see: a definition whose body is not exposed and a theorem are axioms;
+/// of an inductive type with a constructor or recursor that is not shown
+/// (a structure with private fields, such as `IO.Promise`), the constants
+/// that are shown are axioms too, since the declaration of the type could
+/// not be stated without the hidden ones.
+pub fn kernel_decls(env: &Env, unit: u32, full: bool) -> Vec<Decl> {
     let decl = env.decl(unit);
     if full {
-        return decl;
+        return vec![decl];
     }
+    let row = env.unit(unit);
+    let rows = || (row.first_const..row.first_const + row.consts).map(|i| env.const_row(i));
+    let axiom = |val: ConstVal| Decl::Axiom { val, is_unsafe: false };
     match decl {
         Decl::Def { val, .. } | Decl::Opaque { val, .. }
-            if env.const_row(env.unit(unit).first_const).flags & CONST_BODY_EXPORTED == 0 =>
+            if env.const_row(row.first_const).flags & CONST_BODY_EXPORTED == 0 =>
         {
-            Decl::Axiom { val, is_unsafe: false }
+            vec![axiom(val)]
         }
-        Decl::Thm { val, .. } => Decl::Axiom { val, is_unsafe: false },
-        other => other,
+        Decl::Thm { val, .. } => vec![axiom(val)],
+        Decl::Inductive { .. } if rows().any(|r| r.flags & CONST_EXPORTED == 0) => {
+            let shown: FxHashSet<NameId> =
+                rows().filter(|r| r.flags & CONST_EXPORTED != 0).map(|r| r.name).collect();
+            decl.consts().into_iter().filter(|c| shown.contains(&c.name)).cloned().map(axiom).collect()
+        }
+        other => vec![other],
     }
+}
+
+/// The one declaration of [`kernel_decls`], for a unit that is one to the
+/// view (every unit but an inductive type with hidden parts).
+pub fn kernel_decl(env: &Env, unit: u32, full: bool) -> Decl {
+    kernel_decls(env, unit, full).into_iter().next().unwrap_or_else(|| env.decl(unit))
 }
 
 /// Registers a unit of the environment again when a session is rebuilt.
@@ -39,11 +61,13 @@ struct FromEnv {
     env: Arc<Env>,
     unit: u32,
     full: bool,
+    /// Which of the unit's declarations for the kernel ([`kernel_decls`]).
+    part: usize,
 }
 
 impl Replay for FromEnv {
     fn records(&self) -> Vec<u8> {
-        ndjson::bundle(&self.env.store, &kernel_decl(&self.env, self.unit, self.full))
+        ndjson::bundle(&self.env.store, &kernel_decls(&self.env, self.unit, self.full)[self.part])
     }
 }
 
@@ -117,6 +141,10 @@ pub struct Checker {
     /// constants.
     pending: Vec<Decl>,
     pending_names: FxHashSet<NameId>,
+    /// Constants the module being processed holds though a module it does
+    /// not import declared them (the ones Lean makes on demand wherever
+    /// they are referred to).
+    held: FxHashSet<NameId>,
     /// Units registered on demand, for reports.
     pub units_loaded: usize,
     /// How often the session started again because a constant was needed
@@ -135,9 +163,17 @@ impl Checker {
             loaded: FxHashMap::default(),
             pending: Vec::new(),
             pending_names: FxHashSet::default(),
+            held: FxHashSet::default(),
             units_loaded: 0,
             restarts: 0,
         })
+    }
+
+    /// The constants the module about to be processed holds besides the
+    /// ones it declares: they are visible to its declarations.
+    pub fn set_held(&mut self, held: impl IntoIterator<Item = NameId>) {
+        self.held.clear();
+        self.held.extend(held);
     }
 
     /// Limit the kernel's work on one declaration.
@@ -250,8 +286,10 @@ impl Checker {
                     seen.clear();
                     for &member in &group {
                         let full = view.access(self.env.unit(member).module) == Access::All;
-                        for e in kernel_decl(&self.env, member, full).exprs() {
-                            mentioned(&self.env, e, &mut seen, &mut names);
+                        for decl in kernel_decls(&self.env, member, full) {
+                            for e in decl.exprs() {
+                                mentioned(&self.env, e, &mut seen, &mut names);
+                            }
                         }
                     }
                     stack.push(Work::Register(group.clone()));
@@ -272,17 +310,19 @@ impl Checker {
                             Some(_) => return Ok(false),
                             None => {}
                         }
-                        let decl = kernel_decl(&self.env, u, full);
-                        let replay: Arc<dyn Replay> = Arc::new(FromEnv { env: self.env.clone(), unit: u, full });
-                        let bundle = Bundle::with_replay(ndjson::bundle(&self.env.store, &decl), replay);
-                        let next = self.session.at().extended(&bundle);
-                        self.session.goto(&next).map_err(|e| {
-                            format!(
-                                "the kernel refuses {} of the environment: {}",
-                                self.env.store.names.display(decl.main_name()),
-                                e.message
-                            )
-                        })?;
+                        for (part, decl) in kernel_decls(&self.env, u, full).iter().enumerate() {
+                            let replay: Arc<dyn Replay> =
+                                Arc::new(FromEnv { env: self.env.clone(), unit: u, full, part });
+                            let bundle = Bundle::with_replay(ndjson::bundle(&self.env.store, decl), replay);
+                            let next = self.session.at().extended(&bundle);
+                            self.session.goto(&next).map_err(|e| {
+                                format!(
+                                    "the kernel refuses {} of the environment: {}",
+                                    self.env.store.names.display(decl.main_name()),
+                                    e.message
+                                )
+                            })?;
+                        }
                         self.loaded.insert(u, full);
                         self.units_loaded += 1;
                     }
@@ -294,7 +334,11 @@ impl Checker {
 
     /// The unit that declares `name` for the view.
     fn unit_of(&self, view: &View, name: NameId) -> Option<u32> {
-        self.env.find_const(view, name).map(|c| c.row.unit)
+        match self.env.find_const(view, name) {
+            Some(constant) => Some(constant.row.unit),
+            None if self.held.contains(&name) => self.env.find_anywhere(name).map(|c| c.row.unit),
+            None => None,
+        }
     }
 
     /// Check `decl`, a declaration of the module whose view is `view`, and
@@ -350,6 +394,7 @@ impl Checker {
         self.loaded.extend((row.first_unit..row.first_unit + row.units).map(|u| (u, true)));
         self.pending.clear();
         self.pending_names.clear();
+        self.held.clear();
     }
 
     /// The bundles the session holds, and the units and pending

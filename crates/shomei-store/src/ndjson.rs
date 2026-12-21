@@ -95,6 +95,12 @@ impl<'s> Reader<'s> {
         Self { seen_header: true, ..Self::new(store) }
     }
 
+    /// The name a record of the stream refers to by `index`, when the
+    /// stream has defined it.
+    pub fn name(&self, index: u64) -> Option<NameId> {
+        self.name_at(index).ok()
+    }
+
     fn name_at(&self, index: u64) -> Result<NameId> {
         match self.names.get(index as usize) {
             Some(&n) if n != UNSET => Ok(NameId(n)),

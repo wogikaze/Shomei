@@ -263,6 +263,17 @@ impl RegionChain {
 #[derive(Clone, Copy, Debug)]
 pub struct Mark(u32);
 
+impl Mark {
+    /// The number of terms the scratch tier had at the mark.
+    pub fn len(self) -> usize {
+        self.0 as usize
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
 /// The scratch tier: the terms of the declaration being elaborated.
 pub struct Scratch {
     regions: Vec<Arc<Region>>,

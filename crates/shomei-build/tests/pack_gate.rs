@@ -37,10 +37,11 @@ fn copy_dir(from: &Path, to: &Path) {
 
 fn print_report(what: &str, report: &PackReport) {
     eprintln!(
-        "[pack] {what}: {} modules, {} constants ({} for metaprograms only left out), {} terms, {} instances, {} simp entries, {} syntax entries ({} modules without source), {:.1} MiB, identity {}",
+        "[pack] {what}: {} modules, {} constants ({} marked as for metaprograms only; {} unsafe or partial ones not in it), {} terms, {} instances, {} simp entries, {} syntax entries ({} modules without source), {:.1} MiB, identity {}",
         report.modules,
         report.constants,
         report.meta_only,
+        report.not_exported,
         report.terms,
         report.instances,
         report.simp_entries,
@@ -183,7 +184,7 @@ fn the_mathlib_pack_is_checked_and_opens_in_100_ms() {
     assert_eq!(ws.package, "mathlib");
     // The place a project that depends on this Mathlib looks for its pack:
     // made here, it is shared with the gates that check such projects.
-    let roots = ["Mathlib".to_string()];
+    let roots = ["Lean", "Mathlib", "Std"].map(String::from);
     let location = shomei_build::pack_build::locate(&ws, &roots).unwrap();
     eprintln!("[pack] {} (host files in {})", location.pack.display(), location.exports.display());
     let out = location.pack.clone();

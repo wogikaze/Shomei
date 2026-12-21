@@ -162,6 +162,24 @@ impl Names {
         NameId(self.nodes.intern(NameNode { hash, ..key }))
     }
 
+    /// The interned string `s`, if there is one.
+    pub fn find_str_id(&self, s: &str) -> Option<StrId> {
+        self.strs.find(s.as_bytes()).map(StrId)
+    }
+
+    /// `Name.str prefix s` if that name was made before.
+    pub fn find_str(&self, prefix: NameId, s: &str) -> Option<NameId> {
+        let sid = self.find_str_id(s)?;
+        let key = NameNode { prefix: prefix.0, kind: KIND_STR, val: u64::from(sid.0), hash: 0 };
+        self.nodes.find(&key).map(NameId)
+    }
+
+    /// `Name.num prefix n` if that name was made before.
+    pub fn find_num(&self, prefix: NameId, n: u64) -> Option<NameId> {
+        let key = NameNode { prefix: prefix.0, kind: KIND_NUM, val: n, hash: 0 };
+        self.nodes.find(&key).map(NameId)
+    }
+
     /// `Name.num prefix n`.
     pub fn num(&self, prefix: NameId, n: u64) -> NameId {
         let key = NameNode {
@@ -321,6 +339,34 @@ impl Names {
             }
             _ => n,
         }
+    }
+
+    /// Lean's `Name.hasMacroScopes`: whether the name was made hygienic by
+    /// a macro expansion (`x._@.Module._hyg.42`).
+    pub fn has_macro_scopes(&self, mut n: NameId) -> bool {
+        loop {
+            match self.split(n) {
+                Some((_, Part::Str(s))) => return s == "_hyg",
+                Some((prefix, Part::Num(_))) => n = prefix,
+                None => return false,
+            }
+        }
+    }
+
+    /// Lean's `Name.eraseMacroScopes`: the name a hygienic name was made
+    /// from; the name itself when it has no macro scopes.
+    pub fn erase_macro_scopes(&self, n: NameId) -> NameId {
+        if !self.has_macro_scopes(n) {
+            return n;
+        }
+        let mut m = n;
+        while let Some((prefix, part)) = self.split(m) {
+            if matches!(part, Part::Str("_@")) {
+                return prefix;
+            }
+            m = prefix;
+        }
+        NameId::ANON
     }
 
     /// The first component, as a name of one component.

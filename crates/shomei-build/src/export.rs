@@ -1,12 +1,15 @@
 //! Writing a checked environment out for other kernels
 //! (`architecture/trust-and-kernel.md`, "外部での再検査").
 //!
-//! The environment of a project is its dependencies' declarations followed
-//! by its own.  The dependencies' part is the host's file the kernel
-//! checked when the pack was made, copied as it is: the pack itself keeps
-//! the statements of theorems only.  The project's part is written from
-//! the store and continues the copied records: it refers to the names and
-//! levels they define and numbers its terms after theirs.
+//! The environment of a project is the declarations of the modules it
+//! imports, directly or not, followed by its own.  The dependencies' part
+//! comes from the host's file the kernel checked when the pack was made
+//! (the pack itself keeps the statements of theorems only): copied as it
+//! is when the project imports all of it, and otherwise without the
+//! declarations of the modules the project does not import.  The
+//! project's part is written from the store and continues the copied
+//! records: it refers to the names and levels they define and numbers its
+//! terms after theirs.
 
 use crate::{
     pack_build::{file_hash, manifest_field},
@@ -15,7 +18,8 @@ use crate::{
 use sha2::{Digest, Sha256};
 use shomei_host::HostError;
 use shomei_store::{
-    Store,
+    NameId, Store,
+    env::View,
     ndjson::{self, Reader, Writer},
 };
 use std::{
@@ -58,6 +62,9 @@ impl Format {
 pub struct ExportSummary {
     /// Bytes copied from the dependencies' file.
     pub dependency_bytes: u64,
+    /// Declarations of the dependencies that were written: the ones of
+    /// the modules the project imports, directly or not.
+    pub dependency_decls: usize,
     /// Declarations of the project written after them.
     pub project_decls: usize,
     /// The size of the NDJSON.
@@ -94,16 +101,65 @@ impl Copied<'_> {
     }
 }
 
+/// Whether a record is a declaration (and not a name, a level, a term or
+/// the header).  The writer puts the keys of a record in alphabetical
+/// order, and no key of the other records precedes these.
+fn is_declaration(line: &[u8]) -> bool {
+    [&b"{\"axiom\":"[..], b"{\"def\":", b"{\"thm\":", b"{\"opaque\":", b"{\"quot\":", b"{\"inductive\":"]
+        .iter()
+        .any(|prefix| line.starts_with(prefix))
+}
+
+/// The name of a constant a declaration record declares: the first there
+/// is.  A declaration refers to names by index and holds no text of the
+/// source, so the first `"name":` is the field of one of its constants.
+fn declared_name(line: &[u8], tables: &Reader<'_>) -> Option<NameId> {
+    let at = memchr::memmem::find(line, b"\"name\":")? + 7;
+    let mut index = 0u64;
+    for &b in line[at..].iter().take_while(|b| b.is_ascii_digit()) {
+        index = index.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+    }
+    tables.name(index)
+}
+
 /// Copy `from` to `out`, hashing it and noting what it defines.
-fn copy_records<'s>(store: &'s Store, from: &Path, out: &mut impl Write) -> Result<(u64, [u8; 32], Copied<'s>)> {
+///
+/// With `keep`, the declarations it leaves out (by a constant they
+/// declare) are not copied; the names, levels and terms all are (the ones
+/// only a left-out declaration uses stay unused).  Returns the bytes
+/// written, the hash of all of `from`, and the number of declarations
+/// copied.
+fn copy_records<'s>(
+    store: &'s Store,
+    from: &Path,
+    out: &mut impl Write,
+    keep: Option<&dyn Fn(NameId) -> bool>,
+) -> Result<(u64, [u8; 32], Copied<'s>, usize)> {
     let at = |e: std::io::Error| HostError(format!("{}: {e}", from.display()));
+    let written = |e: std::io::Error| HostError(e.to_string());
     let mut file = std::fs::File::open(from).map_err(at)?;
-    let (mut hash, mut total) = (Sha256::new(), 0u64);
+    let (mut hash, mut total, mut declarations) = (Sha256::new(), 0u64, 0usize);
     let mut copied = Copied { tables: Reader::without_header(store), next_expr: 0 };
     // A record is a line; `pending` holds the start of a line that the
     // last read did not finish.
     let mut buffer = vec![0u8; 4 << 20];
     let mut pending: Vec<u8> = Vec::new();
+    // Note a record; whether it is copied.
+    let mut record = |copied: &mut Copied<'s>, line: &[u8]| -> Result<bool> {
+        if is_declaration(line) {
+            let copy = match keep {
+                None => true,
+                Some(keep) => match declared_name(line, &copied.tables) {
+                    Some(name) => keep(name),
+                    None => return fail(format!("{}: a declaration without a name", from.display())),
+                },
+            };
+            declarations += copy as usize;
+            return Ok(copy);
+        }
+        copied.note(line)?;
+        Ok(true)
+    };
     loop {
         let n = file.read(&mut buffer).map_err(at)?;
         if n == 0 {
@@ -111,27 +167,91 @@ fn copy_records<'s>(store: &'s Store, from: &Path, out: &mut impl Write) -> Resu
         }
         let chunk = &buffer[..n];
         hash.update(chunk);
-        out.write_all(chunk).map_err(|e| HostError(e.to_string()))?;
-        total += n as u64;
+        if keep.is_none() {
+            out.write_all(chunk).map_err(written)?;
+            total += n as u64;
+        }
         let mut rest = chunk;
         while let Some(end) = memchr::memchr(b'\n', rest) {
-            if pending.is_empty() {
-                copied.note(&rest[..end])?;
+            let line: &[u8] = if pending.is_empty() {
+                &rest[..end]
             } else {
                 pending.extend_from_slice(&rest[..end]);
-                copied.note(&pending)?;
-                pending.clear();
+                &pending
+            };
+            if record(&mut copied, line)? && keep.is_some() {
+                out.write_all(line).and_then(|()| out.write_all(b"\n")).map_err(written)?;
+                total += line.len() as u64 + 1;
             }
+            pending.clear();
             rest = &rest[end + 1..];
         }
         pending.extend_from_slice(rest);
     }
     if !pending.is_empty() {
-        copied.note(&pending)?;
-        out.write_all(b"\n").map_err(|e| HostError(e.to_string()))?;
-        total += 1;
+        let copy = record(&mut copied, &pending)?;
+        if keep.is_none() {
+            out.write_all(b"\n").map_err(written)?;
+            total += 1;
+        } else if copy {
+            out.write_all(&pending).and_then(|()| out.write_all(b"\n")).map_err(written)?;
+            total += pending.len() as u64 + 1;
+        }
     }
-    Ok((total, hash.finalize().into(), copied))
+    Ok((total, hash.finalize().into(), copied, declarations))
+}
+
+/// Which units of the dependencies belong to the environment of the
+/// project: the ones of the modules its modules import, directly or not.
+/// `None` when that is all of them.
+///
+/// A pack holds a library as a whole, and a project imports a part of it.
+/// The rest is no part of the project's environment, and need not go with
+/// it: a project may declare a name that a module it does not import
+/// declares too (PFR and Mathlib both have
+/// `ProbabilityTheory.IdentDistrib.prodMk`).
+fn dependency_units(report: &ProjectReport) -> Option<(Vec<bool>, View)> {
+    let env = &report.env;
+    // The pack's modules come first.
+    let pack_modules = report.module_indices.iter().copied().min().unwrap_or(env.module_count() as u32);
+    let pack_units = match pack_modules {
+        0 => 0,
+        n => {
+            let last = env.module(n - 1);
+            last.first_unit + last.units
+        }
+    };
+    let mut reached = vec![false; pack_modules as usize];
+    let mut work: Vec<u32> = Vec::new();
+    let mut follow = |module: u32, work: &mut Vec<u32>| {
+        for pair in env.list_items(env.module(module).imports).chunks_exact(2) {
+            if pair[0] < pack_modules && !std::mem::replace(&mut reached[pair[0] as usize], true) {
+                work.push(pair[0]);
+            }
+        }
+    };
+    for &module in &report.module_indices {
+        follow(module, &mut work);
+    }
+    while let Some(module) = work.pop() {
+        follow(module, &mut work);
+    }
+    if reached.iter().all(|&r| r) {
+        return None;
+    }
+    let mut keep = vec![false; pack_units as usize];
+    for module in (0..pack_modules).filter(|&m| reached[m as usize]) {
+        let row = env.module(module);
+        // The module's own constants, and the ones it holds that an
+        // earlier module's unit declares.
+        for index in row.first_const..row.first_const + row.consts {
+            let unit = env.const_row(index).unit;
+            if let Some(slot) = keep.get_mut(unit as usize) {
+                *slot = true;
+            }
+        }
+    }
+    Some((keep, View::everything(pack_modules as usize)))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -157,7 +277,16 @@ pub fn write_environment(
     let write_error = |e: std::io::Error| HostError(format!("{}: {e}", ndjson_path.display()));
 
     let env = &report.env;
-    let (dependency_bytes, hash, copied) = copy_records(&env.store, dependencies, &mut writer)?;
+    let units = dependency_units(report);
+    // A declaration of the dependencies goes with the project when the
+    // unit that declares its constants does.
+    let keep = units.as_ref().map(|(units, pack)| {
+        move |name: NameId| {
+            env.find_const(pack, name).is_none_or(|c| units.get(c.row.unit as usize).copied().unwrap_or(true))
+        }
+    });
+    let (dependency_bytes, hash, copied, dependency_decls) =
+        copy_records(&env.store, dependencies, &mut writer, keep.as_ref().map(|k| k as &dyn Fn(NameId) -> bool))?;
     match manifest_field(&report.pack, "decls") {
         Some(expected) if expected == hex(&hash) => {}
         Some(expected) if expected == "unchecked" => {}
@@ -201,7 +330,7 @@ pub fn write_environment(
             return fail(format!("{}: packing to susz failed: {e:?}", out.display()));
         }
     }
-    Ok(ExportSummary { dependency_bytes, project_decls, bytes })
+    Ok(ExportSummary { dependency_bytes, dependency_decls, project_decls, bytes })
 }
 
 /// Check a written environment (NDJSON or susz) with the bundled kernel as

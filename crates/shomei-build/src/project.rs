@@ -23,7 +23,7 @@ use shomei_host::{
 use shomei_store::{
     Decl, NameId, Store,
     aux::{AuxInfo, ConstKind, Entry},
-    env::{Env, ImportOf, ModuleAux, View},
+    env::{Env, ModuleAux, View},
     pack::{self, Pack, PackInfo},
 };
 use std::{
@@ -518,7 +518,8 @@ fn dependency_sources(workspace: &Workspace, host: &Host) -> Vec<PathBuf> {
 /// (`Mathlib` for `Mathlib.Data.Nat.Basic`) when that root exists.  A
 /// library that another of them is built on is left out: its root is in
 /// the other's closure, or nearly (what is not is found later and taken
-/// from the host).  Projects with the same dependencies come to the same
+/// from the host).  The libraries that come with Lean (`Std`, `Lean`) are
+/// always roots.  Projects with the same dependencies come to the same
 /// roots, and share a pack.
 pub fn dependency_roots(workspace: &Workspace, host: &Host, modules: &BTreeMap<String, PathBuf>) -> Result<Vec<String>> {
     let sources = dependency_sources(workspace, host);
@@ -541,8 +542,6 @@ pub fn dependency_roots(workspace: &Workspace, host: &Host, modules: &BTreeMap<S
     let all: Vec<String> = roots.iter().cloned().collect();
     let below = |root: &str, other: &str| -> bool {
         match (package_of(root), package_of(other)) {
-            // Lean's own libraries are below every package.
-            (None, Some(_)) => true,
             (Some(mine), Some(theirs)) if mine != theirs => {
                 crate::pack_build::dependency_packages(workspace, &[other.to_string()]).iter().any(|(name, _)| name == mine)
             }
@@ -550,11 +549,12 @@ pub fn dependency_roots(workspace: &Workspace, host: &Host, modules: &BTreeMap<S
         }
     };
     roots.retain(|root| !all.iter().any(|other| other != root && below(root, other)));
-    // Every module that is not `Init` itself imports `Init`: it is a root
-    // of its own only when there is no other.
-    if roots.len() > 1 {
-        roots.remove("Init");
-    }
+    // The libraries that come with Lean are part of every pack, whole: they
+    // are the same for every project, and Shomei reads Lean's own grammar
+    // from them.  `Init` is in their closure.
+    roots.remove("Init");
+    roots.insert("Lean".to_string());
+    roots.insert("Std".to_string());
     Ok(roots.into_iter().collect())
 }
 
@@ -664,10 +664,6 @@ fn check_on_this_thread(host: &Host, workspace: &Workspace, options: &ProjectOpt
     if project.is_empty() {
         return fail(format!("{}: the project has no modules to check", workspace.root.display()));
     }
-    let roots = match &options.pack_roots {
-        Some(roots) => roots.clone(),
-        None => dependency_roots(workspace, host, &project)?,
-    };
     meter.lap("scan: project");
 
     // The host builds the project (and with it the dependencies) once, the
@@ -688,6 +684,16 @@ fn check_on_this_thread(host: &Host, workspace: &Workspace, options: &ProjectOpt
         built = true;
         meter.lap("host: build");
         Ok(())
+    };
+
+    // Which library a module belongs to is read from the packages'
+    // sources: the host fetches the ones that are not there yet.
+    if workspace.packages.iter().any(|p| !p.dir.is_dir()) {
+        build(&mut meter, &mut host_time)?;
+    }
+    let roots = match &options.pack_roots {
+        Some(roots) => roots.clone(),
+        None => dependency_roots(workspace, host, &project)?,
     };
 
     // The dependencies' pack.  A pack given by the user is taken as it is;
@@ -769,9 +775,11 @@ fn check_on_this_thread(host: &Host, workspace: &Workspace, options: &ProjectOpt
     let env = Arc::new(env);
     let store = &env.store;
 
-    let mut per_module: FxHashMap<u32, Vec<Decl>> = FxHashMap::default();
+    // The declarations in the order the host wrote them: what a
+    // declaration mentions comes before it.
+    let mut stream: Vec<(u32, Decl)> = Vec::new();
     let listed = read_decls(store, &files, |module, decl| {
-        per_module.entry(module).or_default().push(decl);
+        stream.push((module, decl));
         Ok(())
     })?;
     let private = read_aux(store, &aux_private)?;
@@ -781,7 +789,52 @@ fn check_on_this_thread(host: &Host, workspace: &Workspace, options: &ProjectOpt
     };
     meter.lap("read: project");
 
-    // Module by module: check every declaration, then add the module.
+    // The modules that go through the module stage, in import order, each
+    // with the constants the host lists for it.
+    struct Stage<'l> {
+        module: &'l shomei_host::read::ModuleDecls,
+        display: String,
+        is_dependency: bool,
+        entries: Vec<Entry>,
+        lists: FxHashSet<NameId>,
+        /// The declarations that become the module's units (indices into the stream).
+        decls: Vec<usize>,
+    }
+    let mut stages: Vec<Stage> = Vec::new();
+    let mut stage_of_block: FxHashMap<u32, usize> = FxHashMap::default();
+    for (index, listed_module) in listed.iter().enumerate() {
+        let display = store.names.display(listed_module.info.name);
+        if !modules.contains_key(&display) {
+            continue;
+        }
+        let entries = entries_of(&private, listed_module.info.name);
+        let lists: FxHashSet<NameId> = entries
+            .iter()
+            .filter_map(|e| match e {
+                Entry::Consts { names, .. } => Some(names.iter().copied()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        stage_of_block.insert(index as u32, stages.len());
+        stages.push(Stage {
+            module: listed_module,
+            is_dependency: outside.contains_key(&display),
+            display,
+            entries,
+            lists,
+            decls: Vec::new(),
+        });
+    }
+
+    // The kernel checks every declaration in that order, with the whole
+    // environment in view.  Not with the view of the declaration's module:
+    // Lean lets two modules declare a theorem of the same name and type
+    // with proofs of their own, and of the two the host hands over one,
+    // which need not be the one of the module it is first listed in.  What
+    // the kernel accepts this way is an environment that holds together as
+    // a whole, which is what is claimed of declarations the host made.
+    let everything = View::everything(env.module_count());
     let mut checker = match options.kernel {
         KernelPolicy::Skip => None,
         _ => {
@@ -792,119 +845,152 @@ fn check_on_this_thread(host: &Host, workspace: &Workspace, options: &ProjectOpt
     };
     let allowed: FxHashSet<&str> =
         STANDARD_AXIOMS.iter().copied().chain(options.allowed_axioms.iter().map(String::as_str)).collect();
-    let mut records = Vec::new();
-    let mut module_indices = Vec::new();
-    // The constants of declarations in error, in any module.
+    // The constants of declarations in error.
     let mut failed: FxHashSet<NameId> = FxHashSet::default();
-    for (index, listed_module) in listed.iter().enumerate() {
-        let name = listed_module.info.name;
-        let display = store.names.display(name);
-        if !modules.contains_key(&display) {
-            continue;
+    // The axioms behind the constants declared so far.
+    let mut own_axioms: FxHashMap<NameId, Vec<NameId>> = FxHashMap::default();
+    // The module each constant declared so far is a unit of.
+    let mut home_of: FxHashMap<NameId, usize> = FxHashMap::default();
+    let mut verdicts: Vec<(Status, Vec<NameId>, Duration)> = Vec::with_capacity(stream.len());
+    for (index, (block, decl)) in stream.iter().enumerate() {
+        let (mut seen, mut names) = (FxHashSet::default(), Vec::new());
+        for e in decl.exprs() {
+            mentioned(&env, e, &mut seen, &mut names);
         }
-        let is_dependency = outside.contains_key(&display);
-        let decls = per_module.remove(&(index as u32)).unwrap_or_default();
-        let imports: Vec<ImportOf> = listed_module
-            .info
-            .imports
-            .iter()
-            .map(|i| ImportOf { module: i.module, all: i.all, exported: i.exported })
-            .collect();
-        let view = env.view(listed_module.info.is_module, &imports).map_err(HostError)?;
-        let mut decl_records = Vec::with_capacity(decls.len());
-        // The axioms of the module's own constants, for the declarations after them.
-        let mut own_axioms: FxHashMap<NameId, Vec<NameId>> = FxHashMap::default();
-        let mut aux_entries = entries_of(&private, name);
-        for decl in &decls {
-            let (mut seen, mut names) = (FxHashSet::default(), Vec::new());
-            for e in decl.exprs() {
-                mentioned(&env, e, &mut seen, &mut names);
+        // The module the declaration is a unit of: where the host wrote
+        // it, unless something it mentions is a unit of a later module, or
+        // that module does not list it.
+        let mut home = stage_of_block.get(block).copied().unwrap_or(0);
+        for name in &names {
+            if let Some(&other) = home_of.get(name) {
+                home = home.max(other);
             }
-            let started = Instant::now();
-            // A declaration that builds on one in error is in error, and
-            // the kernel is not asked: it never saw what is missing.
-            let outcome = match names.iter().find(|n| failed.contains(n)) {
-                Some(&broken) => Some(Err(broken)),
-                None => checker.as_mut().map(|checker| Ok(checker.check(&view, decl))),
-            };
-            let kernel_time = started.elapsed();
-            let axioms = axioms_of(&env, &view, decl, &names, &own_axioms);
+        }
+        let main = decl.main_name();
+        if !stages[home].lists.contains(&main)
+            && let Some(lists_it) = (home..stages.len()).find(|&s| stages[s].lists.contains(&main))
+        {
+            home = lists_it;
+        }
+        let is_dependency = stages[home].is_dependency;
+
+        let started = Instant::now();
+        // A declaration that builds on one in error is in error, and the
+        // kernel is not asked: it never saw what is missing.
+        let outcome = match names.iter().find(|n| failed.contains(n)) {
+            Some(&broken) => Some(Err(broken)),
+            None => checker.as_mut().map(|checker| Ok(checker.check(&everything, decl))),
+        };
+        let kernel_time = started.elapsed();
+        let axioms = axioms_of(&env, &everything, decl, &names, &own_axioms);
+        let status = match outcome {
+            None => Status::Unverified,
+            Some(Err(broken)) => {
+                Status::Failed(format!("depends on {}, which is in error", store.names.display(broken)))
+            }
+            Some(Ok(Outcome::Rejected(message))) => {
+                Status::Failed(format!("the kernel rejects the declaration: {message}"))
+            }
+            Some(Ok(Outcome::Undecided(message))) => Status::Undecided(message),
+            Some(Ok(Outcome::Refused(Refusal::NotVisible(constant)))) => Status::Failed(format!(
+                "the declaration mentions {}, which is not in the environment",
+                store.names.display(constant)
+            )),
+            // A module of the dependencies is held to what the pack's
+            // are: the kernel's verdict.
+            Some(Ok(Outcome::Accepted)) if is_dependency => Status::Checked,
+            Some(Ok(Outcome::Accepted)) => {
+                let is_sorry = |a: &NameId| store.names.display(*a) == "sorryAx";
+                let forbidden = axioms.iter().find(|a| {
+                    let name = store.names.display(**a);
+                    name != "sorryAx"
+                        && !allowed.contains(name.as_str())
+                        && !(options.allow_compiler_trust && is_compiler_trust(&name))
+                });
+                if axioms.iter().any(is_sorry) {
+                    Status::Incomplete
+                } else if let Some(axiom) = forbidden {
+                    Status::Disallowed(format!(
+                        "depends on the axiom {}, which is not allowed",
+                        store.names.display(*axiom)
+                    ))
+                } else {
+                    Status::Checked
+                }
+            }
+        };
+        if matches!(status, Status::Failed(_) | Status::Undecided(_)) {
+            failed.extend(decl.consts().iter().map(|c| c.name));
+        } else {
             for constant in decl.consts() {
                 own_axioms.insert(constant.name, axioms.clone());
-                if !axioms.is_empty() {
-                    aux_entries.push(Entry::Axioms { name: constant.name, axioms: axioms.clone() });
-                }
+                home_of.insert(constant.name, home);
             }
+            stages[home].decls.push(index);
+        }
+        verdicts.push((status, axioms, kernel_time));
+        // The record goes with the module too, whatever the verdict.
+        if matches!(verdicts[index].0, Status::Failed(_) | Status::Undecided(_)) {
+            stages[home].decls.push(index);
+        }
+    }
+    let dependency_units = checker.as_ref().map_or(0, |c| c.units_loaded);
+    drop(checker);
+
+    // The modules join the environment in import order, each with the
+    // declarations the kernel did not turn down.
+    let mut records = Vec::new();
+    let mut module_indices = Vec::new();
+    let mut shown_kinds: Vec<Option<FxHashMap<NameId, ConstKind>>> = Vec::new();
+    for stage in &stages {
+        let info = &stage.module.info;
+        let mut decl_records = Vec::with_capacity(stage.decls.len());
+        let mut accepted: Vec<Decl> = Vec::new();
+        let mut aux_entries = stage.entries.clone();
+        for &index in &stage.decls {
+            let decl = &stream[index].1;
+            let (status, axioms, kernel_time) = &verdicts[index];
             let axiom_names: Vec<String> = axioms.iter().map(|&a| store.names.display(a)).collect();
-            let compiler_trust = axiom_names.iter().any(|a| is_compiler_trust(a));
-            let status = match outcome {
-                None => Status::Unverified,
-                Some(Err(broken)) => {
-                    Status::Failed(format!("depends on {}, which is in error", store.names.display(broken)))
-                }
-                Some(Ok(Outcome::Rejected(message))) => {
-                    Status::Failed(format!("the kernel rejects the declaration: {message}"))
-                }
-                Some(Ok(Outcome::Undecided(message))) => Status::Undecided(message),
-                Some(Ok(Outcome::Refused(Refusal::NotVisible(constant)))) => Status::Failed(format!(
-                    "the declaration mentions {}, which its module does not import",
-                    store.names.display(constant)
-                )),
-                // A module of the dependencies is held to what the pack's
-                // are: the kernel's verdict.
-                Some(Ok(Outcome::Accepted)) if is_dependency => Status::Checked,
-                Some(Ok(Outcome::Accepted)) => {
-                    let forbidden = axiom_names.iter().find(|a| {
-                        a.as_str() != "sorryAx"
-                            && !allowed.contains(a.as_str())
-                            && !(options.allow_compiler_trust && is_compiler_trust(a))
-                    });
-                    if axiom_names.iter().any(|a| a == "sorryAx") {
-                        Status::Incomplete
-                    } else if let Some(axiom) = forbidden {
-                        Status::Disallowed(format!("depends on the axiom {axiom}, which is not allowed"))
-                    } else {
-                        Status::Checked
+            if !matches!(status, Status::Failed(_) | Status::Undecided(_)) {
+                accepted.push(decl.clone());
+                if !axioms.is_empty() {
+                    for constant in decl.consts() {
+                        aux_entries.push(Entry::Axioms { name: constant.name, axioms: axioms.clone() });
                     }
                 }
-            };
-            if matches!(status, Status::Failed(_) | Status::Undecided(_)) {
-                failed.extend(decl.consts().iter().map(|c| c.name));
             }
             decl_records.push(DeclRecord {
                 name: store.names.display(decl.main_name()),
                 kind: decl.kind(),
                 origin: Origin::ModuleFallback,
-                status,
+                status: status.clone(),
+                compiler_trust: axiom_names.iter().any(|a| is_compiler_trust(a)),
                 axioms: axiom_names,
-                compiler_trust,
-                kernel_time,
+                kernel_time: *kernel_time,
             });
         }
-        // Only what the kernel did not turn down enters the environment.
-        let accepted: Vec<Decl> = decls
-            .into_iter()
-            .zip(&decl_records)
-            .filter(|(_, r)| !matches!(r.status, Status::Failed(_) | Status::Undecided(_)))
-            .map(|(d, _)| d)
-            .collect();
-        let shown = listed_module.info.is_module.then(|| entries_of(&exported, name));
-        let declared: FxHashSet<NameId> = accepted.iter().flat_map(|d| d.consts().into_iter().map(|c| c.name)).collect();
-        let aux = module_aux(listed_module.info.is_module, aux_entries, shown, &declared);
-        let added = env
-            .add_module(name, listed_module.info.is_module, &listed_module.info.imports, &accepted, &aux)
-            .map_err(HostError)?;
-        if let Some(checker) = checker.as_mut() {
-            checker.module_added(added);
-        }
+        let shown = info.is_module.then(|| entries_of(&exported, info.name));
+        let aux = module_aux(info.is_module, aux_entries, shown);
+        shown_kinds.push(aux.exported.clone());
+        let added = env.add_module(info.name, info.is_module, &info.imports, &accepted, &aux).map_err(HostError)?;
         module_indices.push(added);
         records.push(ModuleRecord {
-            name: display.clone(),
-            dependency: is_dependency,
-            uses_module_system: listed_module.info.is_module,
+            name: stage.display.clone(),
+            dependency: stage.is_dependency,
+            uses_module_system: info.is_module,
             decls: decl_records,
-            host_time: host_time.get(&display).copied(),
+            host_time: host_time.get(&stage.display).copied(),
         });
+    }
+    // A module also holds the constants the host lists for it that are
+    // units of another module: the ones Lean makes again wherever they are
+    // referred to, and theorems that several modules declare.
+    for (position, stage) in stages.iter().enumerate() {
+        for &name in &stage.lists {
+            if home_of.get(&name) != Some(&position) {
+                env.add_holder(module_indices[position], name, shown_kinds[position].as_ref());
+            }
+        }
     }
     meter.lap("kernel: project declarations");
 
@@ -918,35 +1004,19 @@ fn check_on_this_thread(host: &Host, workspace: &Workspace, options: &ProjectOpt
         modules: records,
         stages: meter.stages,
         reused_exports,
-        dependency_units: checker.map_or(0, |c| c.units_loaded),
+        dependency_units,
         env: env.clone(),
         module_indices,
     })
 }
 
 /// Split a module's entries into what it shows to everyone and to importers.
-///
-/// The constants the host lists for the module and `declared` does not
-/// have are the ones a module before it declared (Lean makes some
-/// auxiliary constants in every module that refers to them): the module
-/// holds them too.
-fn module_aux(
-    uses_module_system: bool,
-    entries: Vec<Entry>,
-    shown: Option<Vec<Entry>>,
-    declared: &FxHashSet<NameId>,
-) -> ModuleAux {
+fn module_aux(uses_module_system: bool, entries: Vec<Entry>, shown: Option<Vec<Entry>>) -> ModuleAux {
     let plain = |entries: Vec<Entry>| -> Vec<Entry> {
         entries.into_iter().filter(|e| !matches!(e, Entry::Consts { .. } | Entry::Meta(_))).collect()
     };
-    let mut also_holds: Vec<NameId> = Vec::new();
-    for entry in &entries {
-        if let Entry::Consts { names, .. } = entry {
-            also_holds.extend(names.iter().copied().filter(|n| !declared.contains(n)));
-        }
-    }
     if !uses_module_system {
-        return ModuleAux { exported: None, entries: plain(entries), exported_entries: None, also_holds };
+        return ModuleAux { exported: None, entries: plain(entries), exported_entries: None, also_holds: Vec::new() };
     }
     let shown = shown.unwrap_or_default();
     let mut kinds: FxHashMap<NameId, ConstKind> = FxHashMap::default();
@@ -958,7 +1028,12 @@ fn module_aux(
     // The axioms behind a constant are known wherever the constant is.
     let mut exported_entries = plain(shown);
     exported_entries.extend(entries.iter().filter(|e| matches!(e, Entry::Axioms { .. })).cloned());
-    ModuleAux { exported: Some(kinds), entries: plain(entries), exported_entries: Some(exported_entries), also_holds }
+    ModuleAux {
+        exported: Some(kinds),
+        entries: plain(entries),
+        exported_entries: Some(exported_entries),
+        also_holds: Vec::new(),
+    }
 }
 
 /// The axioms a declaration depends on: the axioms of everything it

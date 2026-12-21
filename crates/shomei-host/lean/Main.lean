@@ -5,8 +5,9 @@ specification).
 
     shomei-host decls --out DECLS --modules MODULES [--statements] [--only M,M,...] [--names FILE] ROOT...
     shomei-host aux --out AUX [--level exported|private] [--only M,M,...] ROOT...
+    shomei-host parser --out FILE ROOT...
 
-`ROOT...` are module names; both commands cover their import closure.
+`ROOT...` are module names; the commands cover their import closure.
 `--roots FILE` adds the modules listed in `FILE` (one JSON array of name
 components per line) to the roots.
 `--statements` writes theorems without their proofs.
@@ -49,7 +50,8 @@ def parseArgs : List String → Args → Except String Args
 
 def usage : String :=
   "usage: shomei-host decls --out DECLS --modules MODULES [--statements] [--axioms FILE] [--only M,...] [--names FILE] [--roots FILE] ROOT...\n" ++
-  "       shomei-host aux --out AUX [--level exported|private] [--only M,...] [--roots FILE] ROOT..."
+  "       shomei-host aux --out AUX [--level exported|private] [--only M,...] [--roots FILE] ROOT...\n" ++
+  "       shomei-host parser --out FILE [--roots FILE] ROOT..."
 
 unsafe def run (command : String) (args : Args) : IO UInt32 := do
   let args ← match args.rootsFile with
@@ -81,6 +83,15 @@ unsafe def run (command : String) (args : Args) : IO UInt32 := do
     let env ← importModules imports {} (loadExts := true) (level := level)
     let ctx : Core.Context := { fileName := "<shomei-host>", fileMap := default }
     discard <| (exportAux env out args.only).toIO ctx { env }
+    return 0
+  | "parser" =>
+    let some out := args.out
+      | IO.eprintln usage; return 64
+    -- The entries of the parser extension are read from the module data;
+    -- no extension state is built.
+    let imports := args.roots.map fun m => { module := m, importAll := true : Import }
+    let env ← importModules imports {} (loadExts := false)
+    exportParser env out
     return 0
   | _ =>
     IO.eprintln usage

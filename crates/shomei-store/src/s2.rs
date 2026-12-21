@@ -12,7 +12,7 @@ use crate::{
     name::NameId,
     store::Store,
 };
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// Where two declarations differ.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,18 +30,98 @@ pub enum Mismatch {
     Field(NameId, &'static str),
 }
 
+/// Where two terms first differ, in words: for the report of a mismatch.
+/// `None` when they are the same term.
+pub fn first_difference(store: &Store, a: ExprId, b: ExprId) -> Option<String> {
+    fn go(store: &Store, a: ExprId, b: ExprId, seen: &mut FxHashSet<(ExprId, ExprId)>) -> Option<String> {
+        if a == b || !seen.insert((a, b)) {
+            return None;
+        }
+        let name = |n: NameId| store.names.display(n);
+        let hygienic = |n: NameId, n2: NameId| {
+            store.names.has_macro_scopes(n)
+                && store.names.has_macro_scopes(n2)
+                && store.names.erase_macro_scopes(n) == store.names.erase_macro_scopes(n2)
+        };
+        let binder = |what: &str, n: NameId, bi: crate::BinderInfo, n2: NameId, bi2: crate::BinderInfo| {
+            if n != n2 && !hygienic(n, n2) {
+                Some(format!("{what} binder `{}` and `{}`", name(n), name(n2)))
+            } else if bi != bi2 {
+                Some(format!("{what} binder `{}`: {bi:?} and {bi2:?}", name(n)))
+            } else {
+                None
+            }
+        };
+        match (store.node(a).view(), store.node(b).view()) {
+            (E::App(f, x), E::App(g, y)) => go(store, f, g, seen).or_else(|| go(store, x, y, seen)),
+            (E::Lam(n, bi, t, body), E::Lam(n2, bi2, t2, body2)) => binder("fun", n, bi, n2, bi2)
+                .or_else(|| go(store, t, t2, seen))
+                .or_else(|| go(store, body, body2, seen)),
+            (E::Pi(n, bi, t, body), E::Pi(n2, bi2, t2, body2)) => binder("∀", n, bi, n2, bi2)
+                .or_else(|| go(store, t, t2, seen))
+                .or_else(|| go(store, body, body2, seen)),
+            (E::Let(n, t, v, body, nondep), E::Let(n2, t2, v2, body2, nondep2)) => {
+                if n != n2 && !hygienic(n, n2) {
+                    Some(format!("let binder `{}` and `{}`", name(n), name(n2)))
+                } else if nondep != nondep2 {
+                    Some(format!("let `{}`: `let` and `have`", name(n)))
+                } else {
+                    go(store, t, t2, seen).or_else(|| go(store, v, v2, seen)).or_else(|| go(store, body, body2, seen))
+                }
+            }
+            (E::MData(k, x), E::MData(k2, y)) if k == k2 => go(store, x, y, seen),
+            (E::MData(..), E::MData(..)) => Some("different metadata".to_string()),
+            (E::MData(..), _) | (_, E::MData(..)) => Some("metadata on one side only".to_string()),
+            (E::Proj(s, i, x), E::Proj(s2, i2, y)) if s == s2 && i == i2 => go(store, x, y, seen),
+            (E::Const(n, us), E::Const(n2, us2)) => Some(if n != n2 {
+                format!("constant `{}` and `{}`", name(n), name(n2))
+            } else {
+                let show = |us: crate::LevelsId| {
+                    store.levels.list_items(us).iter().map(|&u| store.levels.display(&store.names, u)).collect::<Vec<_>>().join(", ")
+                };
+                format!("universe levels of `{}`: {{{}}} and {{{}}}", name(n), show(us), show(us2))
+            }),
+            (E::Sort(u), E::Sort(u2)) => Some(format!(
+                "sort `{}` and `{}`",
+                store.levels.display(&store.names, u),
+                store.levels.display(&store.names, u2)
+            )),
+            (x, y) => Some(format!("{} and {}", shape(&x), shape(&y))),
+        }
+    }
+    fn shape(e: &E) -> &'static str {
+        match e {
+            E::BVar(_) => "a bound variable",
+            E::FVar(_) => "a free variable",
+            E::MVar(_) => "a metavariable",
+            E::Sort(_) => "a sort",
+            E::Const(..) => "a constant",
+            E::App(..) => "an application",
+            E::Lam(..) => "a function",
+            E::Pi(..) => "a function type",
+            E::Let(..) => "a let",
+            E::Nat(_) => "a number",
+            E::Str(_) => "a string",
+            E::MData(..) => "metadata",
+            E::Proj(..) => "a projection",
+        }
+    }
+    go(store, a, b, &mut FxHashSet::default())
+}
+
 /// A comparison of declarations whose terms live in one store.
 pub struct Comparison<'a> {
     store: &'a Store,
     /// Whether a constant is a theorem (in either result): an application
     /// of one is a proof.
     is_theorem: &'a dyn Fn(NameId) -> bool,
-    seen: FxHashSet<(ExprId, ExprId)>,
+    /// The pairs compared so far, as types or as values, with the result.
+    seen: FxHashMap<(ExprId, ExprId, bool), bool>,
 }
 
 impl<'a> Comparison<'a> {
     pub fn new(store: &'a Store, is_theorem: &'a dyn Fn(NameId) -> bool) -> Self {
-        Self { store, is_theorem, seen: FxHashSet::default() }
+        Self { store, is_theorem, seen: FxHashMap::default() }
     }
 
     /// Whether a term is recognizably a proof: an application of a theorem,
@@ -57,40 +137,90 @@ impl<'a> Comparison<'a> {
         }
     }
 
-    /// Whether two values are the same up to the proofs inside them.
-    pub fn values_agree(&mut self, a: ExprId, b: ExprId) -> bool {
-        if a == b || !self.seen.insert((a, b)) {
+    /// Whether two binder names are the same for the comparison: the same
+    /// name, or two hygienic names made from the same name.
+    ///
+    /// A macro expansion gives the binders it introduces names that no
+    /// source text can refer to (`x._@.Module._hyg.42`).  The number counts
+    /// the expansions the elaborator made before that one; two elaborators
+    /// that expand in a different order, or one that does not elaborate
+    /// every proof, number them differently (the official Lean and Leap do,
+    /// premise V9).  Nothing a user writes can tell the numbers apart.
+    fn binders_agree(&self, a: NameId, b: NameId) -> bool {
+        a == b || {
+            let names = &self.store.names;
+            names.has_macro_scopes(a)
+                && names.has_macro_scopes(b)
+                && names.erase_macro_scopes(a) == names.erase_macro_scopes(b)
+        }
+    }
+
+    /// Whether two terms are the same up to the numbering of hygienic
+    /// binder names, and, when `values`, up to the proofs inside them and
+    /// to metadata.
+    fn agree(&mut self, a: ExprId, b: ExprId, values: bool) -> bool {
+        if a == b {
             return true;
         }
-        if self.is_proof(a) && self.is_proof(b) {
-            return true;
+        if let Some(&known) = self.seen.get(&(a, b, values)) {
+            return known;
         }
+        let result = values && self.is_proof(a) && self.is_proof(b) || self.agree_nodes(a, b, values);
+        self.seen.insert((a, b, values), result);
+        result
+    }
+
+    fn agree_nodes(&mut self, a: ExprId, b: ExprId, values: bool) -> bool {
         match (self.store.node(a).view(), self.store.node(b).view()) {
-            (E::App(f, x), E::App(g, y)) => self.values_agree(f, g) && self.values_agree(x, y),
+            (E::App(..), E::App(..)) => {
+                // Along the spine without recursion: applications nest deep.
+                let (mut f, mut g) = (a, b);
+                let mut args = Vec::new();
+                while let (E::App(f2, x), E::App(g2, y)) = (self.store.node(f).view(), self.store.node(g).view()) {
+                    if f == g {
+                        break;
+                    }
+                    args.push((x, y));
+                    (f, g) = (f2, g2);
+                }
+                self.agree(f, g, values) && args.into_iter().all(|(x, y)| self.agree(x, y, values))
+            }
             (E::Lam(n, bi, t, body), E::Lam(n2, bi2, t2, body2))
             | (E::Pi(n, bi, t, body), E::Pi(n2, bi2, t2, body2)) => {
-                n == n2 && bi == bi2 && self.values_agree(t, t2) && self.values_agree(body, body2)
+                self.binders_agree(n, n2) && bi == bi2 && self.agree(t, t2, values) && self.agree(body, body2, values)
             }
             (E::Let(n, t, v, body, nondep), E::Let(n2, t2, v2, body2, nondep2)) => {
-                n == n2
+                self.binders_agree(n, n2)
                     && nondep == nondep2
-                    && self.values_agree(t, t2)
-                    && self.values_agree(v, v2)
-                    && self.values_agree(body, body2)
+                    && self.agree(t, t2, values)
+                    && self.agree(v, v2, values)
+                    && self.agree(body, body2, values)
             }
-            (E::MData(_, x), _) => self.values_agree(x, b),
-            (_, E::MData(_, y)) => self.values_agree(a, y),
-            (E::Proj(s, i, x), E::Proj(s2, i2, y)) => s == s2 && i == i2 && self.values_agree(x, y),
+            (E::MData(k, x), E::MData(k2, y)) if k == k2 => self.agree(x, y, values),
+            (E::MData(_, x), _) if values => self.agree(x, b, values),
+            (_, E::MData(_, y)) if values => self.agree(a, y, values),
+            (E::Proj(s, i, x), E::Proj(s2, i2, y)) => s == s2 && i == i2 && self.agree(x, y, values),
             // Leaves with the same structure have the same index.
             _ => false,
         }
+    }
+
+    /// Whether two values are the same up to the proofs inside them.
+    pub fn values_agree(&mut self, a: ExprId, b: ExprId) -> bool {
+        self.agree(a, b, true)
+    }
+
+    /// Whether two types are the same: the same terms, up to the numbering
+    /// of hygienic binder names.
+    pub fn types_agree(&mut self, a: ExprId, b: ExprId) -> bool {
+        self.agree(a, b, false)
     }
 
     fn const_val(&mut self, a: &ConstVal, b: &ConstVal, out: &mut Vec<Mismatch>) {
         if a.lparams != b.lparams {
             out.push(Mismatch::LevelParams(a.name));
         }
-        if a.ty != b.ty {
+        if !self.types_agree(a.ty, b.ty) {
             out.push(Mismatch::Type(a.name));
         }
     }
@@ -250,5 +380,37 @@ mod tests {
         let fewer =
             Decl::Thm { val: ConstVal { name: n("foo"), lparams: vec![], ty }, value: Some(proof1), all: vec![n("foo")] };
         assert_eq!(cmp.compare(&thm(ty, proof1), &fewer), [Mismatch::LevelParams(n("foo"))]);
+    }
+
+    #[test]
+    fn hygienic_binder_names_are_compared_by_the_name_they_were_made_from() {
+        let store = Store::new();
+        let n = |s: &str| store.names.dotted(s);
+        // `base._@.M._hyg.scope`, as a macro expansion names a binder.
+        let hygienic = |base: &str, scope: u64| {
+            let at = store.names.str(n(base), "_@");
+            store.names.num(store.names.str(store.names.str(at, "M"), "_hyg"), scope)
+        };
+        assert!(store.names.has_macro_scopes(hygienic("x", 3)));
+        assert!(!store.names.has_macro_scopes(n("x")));
+        assert_eq!(store.names.erase_macro_scopes(hygienic("a.x", 3)), n("a.x"));
+        assert_eq!(store.names.erase_macro_scopes(n("a.x")), n("a.x"));
+
+        let mut t = Terms::new(&store);
+        let nat = t.const_with(n("Nat"), &[]);
+        let prop = t.sort(LevelId::ZERO);
+        let mut ty = |name: NameId| {
+            let e = t.pi(name, BinderInfo::Default, nat, prop);
+            t.promote(e)
+        };
+        let (x3, x7, y3, plain) = (ty(hygienic("x", 3)), ty(hygienic("x", 7)), ty(hygienic("y", 3)), ty(n("x")));
+        let is_theorem = |_: NameId| false;
+        let mut cmp = Comparison::new(&store, &is_theorem);
+        let axiom = |ty| Decl::Axiom { val: ConstVal { name: n("foo"), lparams: vec![], ty }, is_unsafe: false };
+        assert_eq!(cmp.compare(&axiom(x3), &axiom(x7)), []);
+        assert_eq!(cmp.compare(&axiom(x3), &axiom(y3)), [Mismatch::Type(n("foo"))]);
+        assert_eq!(cmp.compare(&axiom(x3), &axiom(plain)), [Mismatch::Type(n("foo"))]);
+        assert_eq!(first_difference(&store, x3, x7), None);
+        assert!(first_difference(&store, x3, y3).is_some());
     }
 }

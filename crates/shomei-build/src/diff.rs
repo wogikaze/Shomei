@@ -91,6 +91,12 @@ impl DeclDiff {
     }
 }
 
+/// The types of the constant `name` on the two sides, when both have it.
+fn types_of(a: &Decl, b: &Decl, name: NameId) -> Option<(shomei_store::ExprId, shomei_store::ExprId)> {
+    let of = |d: &Decl| d.consts().into_iter().find(|c| c.name == name).map(|c| c.ty);
+    Some((of(a)?, of(b)?))
+}
+
 fn describe(store: &Store, mismatch: &Mismatch) -> String {
     let name = |n: &NameId| store.names.display(*n);
     match mismatch {
@@ -140,7 +146,22 @@ pub fn diff_decls(store: &Store, left: &Side, right: &Side, is_theorem: &dyn Fn(
             diff.differences.push(Difference {
                 module: store.names.display(entry.0),
                 name: store.names.display(entry.1.main_name()),
-                what: mismatches.iter().map(|m| describe(store, m)).collect(),
+                what: mismatches
+                    .iter()
+                    .map(|m| {
+                        let text = describe(store, m);
+                        // Where the types part, for the reader of the report.
+                        let detail = match m {
+                            Mismatch::Type(n) => types_of(&entry.1, other, *n)
+                                .and_then(|(a, b)| shomei_store::s2::first_difference(store, a, b)),
+                            _ => None,
+                        };
+                        match detail {
+                            Some(detail) => format!("{text} ({detail})"),
+                            None => text,
+                        }
+                    })
+                    .collect(),
             });
         } else if entry.1 != *other {
             diff.differing_proofs += 1;

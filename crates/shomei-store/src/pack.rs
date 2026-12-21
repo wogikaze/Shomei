@@ -32,7 +32,7 @@ use std::{
 
 const MAGIC: [u8; 8] = *b"SHOMEIPK";
 /// The version of the layout below.
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 4;
 const PAGE: u64 = 4096;
 const HEADER_BYTES: u64 = PAGE;
 
@@ -94,6 +94,7 @@ mod section {
     pub const TRIE_VALUES: u32 = 42;
     pub const TRIE_ROOTS: u32 = 43;
     pub const SYNTAX: u32 = 50;
+    pub const PARSER: u32 = 51;
     pub const MANIFEST: u32 = 60;
 }
 
@@ -306,11 +307,20 @@ impl PackWriter {
     }
 }
 
+/// What a pack carries beside the environment's tables, opaque to this
+/// crate.
+#[derive(Clone, Copy, Default)]
+pub struct Extras<'a> {
+    /// The serialized syntax table of the dependencies.
+    pub syntax: &'a [u8],
+    /// The parser state the host wrote for the dependencies.
+    pub parser: &'a [u8],
+}
+
 /// Write the environment as a pack.
 ///
-/// `syntax` is the serialized syntax table of the dependencies (opaque to
-/// this crate).  The environment must not have a pack underneath it.
-pub fn write(env: &Env, info: &PackInfo, syntax: &[u8], path: &Path) -> io::Result<()> {
+/// The environment must not have a pack underneath it.
+pub fn write(env: &Env, info: &PackInfo, extras: Extras<'_>, path: &Path) -> io::Result<()> {
     let staging = path.with_extension(format!("tmp{}", std::process::id()));
     let mut w = PackWriter { out: BufWriter::new(File::create(&staging)?), offset: 0, sections: Vec::new() };
     w.out.write_all(&vec![0u8; HEADER_BYTES as usize])?;
@@ -373,7 +383,8 @@ pub fn write(env: &Env, info: &PackInfo, syntax: &[u8], path: &Path) -> io::Resu
     w.slice(section::TRIE_VALUES, &values)?;
     w.slice(section::TRIE_ROOTS, &roots)?;
 
-    w.slice(section::SYNTAX, syntax)?;
+    w.slice(section::SYNTAX, extras.syntax)?;
+    w.slice(section::PARSER, extras.parser)?;
     w.slice(section::MANIFEST, info.manifest.as_bytes())?;
 
     let header = FileHeader {
@@ -404,6 +415,8 @@ pub struct Pack {
     pub tries: Tries,
     /// The serialized syntax table of the dependencies.
     pub syntax: Frozen<u8>,
+    /// The parser state the host wrote for the dependencies.
+    pub parser: Frozen<u8>,
 }
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -511,7 +524,7 @@ pub fn open(path: &Path) -> io::Result<Pack> {
         checked: header.flags & PACK_CHECKED != 0,
         manifest: String::from_utf8_lossy(manifest.as_slice()).into_owned(),
     };
-    Ok(Pack { env, info, tries, syntax: m.get(SYNTAX)? })
+    Ok(Pack { env, info, tries, syntax: m.get(SYNTAX)?, parser: m.get(PARSER)? })
 }
 
 /// The keys of a path, encoded for a lookup in [`Tries`].

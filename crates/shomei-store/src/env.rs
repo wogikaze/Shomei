@@ -258,6 +258,12 @@ impl View {
         Self { access: vec![0; modules] }
     }
 
+    /// The view that sees every one of `modules` modules in full: not the
+    /// view of a file, but of whoever checks an environment as a whole.
+    pub fn everything(modules: usize) -> Self {
+        Self { access: vec![Access::All as u8; modules] }
+    }
+
     #[inline]
     pub fn access(&self, module: u32) -> Access {
         match self.access.get(module as usize) {
@@ -584,7 +590,7 @@ impl Env {
             self.add_decl(module, decl, aux.exported.as_ref());
         }
         for &name in &aux.also_holds {
-            self.add_holder(module, name, aux.exported.as_ref());
+            self.hold(module, name, aux.exported.as_ref());
         }
         let exported_entries = aux.exported_entries.as_deref();
         for entry in &aux.entries {
@@ -736,7 +742,12 @@ impl Env {
     /// Make `module` another holder of the constant `name`, which a module
     /// before it declared: a row of the same unit that is seen through
     /// `module`.  Nothing happens when no module declared it.
-    fn add_holder(&self, module: u32, name: NameId, exported: Option<&FxHashMap<NameId, ConstKind>>) {
+    pub fn add_holder(&self, module: u32, name: NameId, exported: Option<&FxHashMap<NameId, ConstKind>>) {
+        let _guard = self.appending.lock();
+        self.hold(module, name, exported);
+    }
+
+    fn hold(&self, module: u32, name: NameId, exported: Option<&FxHashMap<NameId, ConstKind>>) {
         let head = self.const_index.head(name);
         if head == NONE {
             return;
@@ -950,6 +961,15 @@ impl Env {
             }
         }
         None
+    }
+
+    /// A constant named `name`, whichever module holds it and whoever may
+    /// see it.  For the constants Lean makes on demand in every module that
+    /// refers to them: a module that is about to hold one sees it before
+    /// it is a module of the environment.
+    pub fn find_anywhere(&self, name: NameId) -> Option<ConstInfo> {
+        let index = self.const_index.head(name);
+        (index != NONE).then(|| ConstInfo { index, row: self.consts.get(index), body_hidden: true })
     }
 
     /// The facts of one kind about `name` that the view sees, newest first.

@@ -87,7 +87,7 @@ fn the_commands_check_export_and_report() {
     // The pack of the dependencies.
     let (code, out, err) = shomei(&dir, &["env", "status", "--host", "lean"]);
     assert_eq!(code, 0, "{err}");
-    assert!(out.contains("roots: Init") && out.contains("checked: yes") && out.contains("current: yes"), "{out}");
+    assert!(out.contains("roots: Lean Std") && out.contains("checked: yes") && out.contains("current: yes"), "{out}");
 
     // The environment written out, in both formats, and checked as a whole.
     let written = dir.join("proofs.ndjson");

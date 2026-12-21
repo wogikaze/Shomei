@@ -22,6 +22,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("ShomeiHost/Out.lean", include_str!("../lean/ShomeiHost/Out.lean")),
     ("ShomeiHost/Decls.lean", include_str!("../lean/ShomeiHost/Decls.lean")),
     ("ShomeiHost/Extra.lean", include_str!("../lean/ShomeiHost/Extra.lean")),
+    ("ShomeiHost/Parser.lean", include_str!("../lean/ShomeiHost/Parser.lean")),
 ];
 
 /// The directory for files Shomei derives and can make again:
@@ -53,14 +54,12 @@ pub fn version_id() -> String {
     hash.finalize().iter().take(12).map(|b| format!("{b:02x}")).collect()
 }
 
-/// The identifier of the part of the tool that writes declarations.  The
-/// tool changes more often than that part does, and the declarations of a
-/// large library take long to write.
-pub fn decls_version_id() -> String {
+/// The identifier of some of the tool's sources.
+fn part_id(files: &[&str]) -> String {
     let mut hash = Sha256::new();
     hash.update(crate::toolchain::LEAN_VERSION.as_bytes());
     for (name, text) in SOURCES {
-        if matches!(*name, "ShomeiHost/Out.lean" | "ShomeiHost/Decls.lean") {
+        if files.contains(name) {
             hash.update(name.as_bytes());
             hash.update([0]);
             hash.update(text.as_bytes());
@@ -68,6 +67,24 @@ pub fn decls_version_id() -> String {
         }
     }
     hash.finalize().iter().take(12).map(|b| format!("{b:02x}")).collect()
+}
+
+/// The identifier of the part of the tool that writes declarations.  The
+/// tool changes more often than that part does, and the declarations of a
+/// large library take long to write.
+pub fn decls_version_id() -> String {
+    part_id(&["ShomeiHost/Out.lean", "ShomeiHost/Decls.lean"])
+}
+
+/// The identifier of the part of the tool that writes the auxiliary
+/// information.
+pub fn aux_version_id() -> String {
+    part_id(&["ShomeiHost/Out.lean", "ShomeiHost/Extra.lean"])
+}
+
+/// The identifier of the part of the tool that writes the parser state.
+pub fn parser_version_id() -> String {
+    part_id(&["ShomeiHost/Out.lean", "ShomeiHost/Parser.lean"])
 }
 
 /// Which of a module's views to read.
@@ -247,7 +264,28 @@ impl HostTool {
         if let Some(only) = only {
             command.arg("--only").arg(only.join(","));
         }
-        // Many roots do not fit a command line.
+        self.roots(&mut command, roots, out)?;
+        self.finish("the auxiliary information", run(&mut command, timeout))?;
+        Ok(())
+    }
+
+    /// Write the parser state of the import closure of `roots` to `out`:
+    /// what Lean's own initialization registers, and each module's entries
+    /// of the parser extension.
+    pub fn parser(&self, lean_path: &[PathBuf], roots: &[String], out: &Path, timeout: Duration) -> Result<()> {
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| io_err(parent.display(), e))?;
+        }
+        let mut command = self.command(lean_path)?;
+        command.arg("parser").arg("--out").arg(out);
+        self.roots(&mut command, roots, out)?;
+        self.finish("the parser state", run(&mut command, timeout))?;
+        Ok(())
+    }
+
+    /// Pass `roots` to the tool: on the command line, or through a file
+    /// beside `out` when they are too many for one.
+    fn roots(&self, command: &mut Command, roots: &[String], out: &Path) -> Result<()> {
         if roots.len() > 64 {
             let file = out.with_extension("roots.json");
             let lines: Vec<String> = roots
@@ -259,7 +297,6 @@ impl HostTool {
         } else {
             command.args(roots);
         }
-        self.finish("the auxiliary information", run(&mut command, timeout))?;
         Ok(())
     }
 }
