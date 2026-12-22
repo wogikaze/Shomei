@@ -107,7 +107,7 @@ fn repetitions_and_optional_parts_are_matched_and_built() {
 /// A macro of kind `kind` with one rule.
 fn rule(st: &mut Store, kind: Name, decl: &str, pat: Pat, template: Tmpl) -> MacroDef {
     let decl = st.names.of(decl);
-    MacroDef { kind, decl, native: Some(NativeMacro { decl, kind, alts: vec![(pat, template)] }) }
+    MacroDef { kind, decl, native: Some(NativeMacro { decl, kind, alts: vec![(pat, template)] }), toolchain: false }
 }
 
 #[test]
@@ -138,7 +138,7 @@ fn macros_are_tried_newest_first_and_expansions_are_hygienic() {
     assert_eq!(expanded(&mut st, &macros), ("1 * 1".to_string(), 1));
     // A macro that is code stops the search: what it would do is not known.
     let opaque = st.names.of("opaque");
-    macros.add_macro(Kind::Global, MacroDef { kind: k, decl: opaque, native: None });
+    macros.add_macro(Kind::Global, MacroDef { kind: k, decl: opaque, native: None, toolchain: false });
     let defs = macros.of_kind(k);
     assert!(matches!(expand_with(&mut st.names, &defs, &input, &mut Scopes::new(module)), Expansion::Opaque(d) if d == opaque));
 
