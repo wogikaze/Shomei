@@ -34,6 +34,8 @@ Commands:
   env status            Show the pack: its identity and whether it is checked
   export -o FILE        Write the checked environment as NDJSON or susz
   report                Show the breakdown of the last run
+  serve                 Answer requests on standard input (JSON-RPC 2.0, one a
+                        line): env/open, check, check/batch, query/type, …
   diff LEFT RIGHT       Compare two directories of host files declaration by declaration
 
 Options:
@@ -471,6 +473,24 @@ fn diff(dirs: &[String]) -> Result<u8, Failure> {
     Ok(if agrees { 0 } else { 1 })
 }
 
+/// `shomei serve`: the server on standard input and output (`toolchain/server-api.md`).
+fn serve(args: &Args) -> Result<u8, Failure> {
+    // The pack `env/open` opens when it names none: the one given, or the one of the project here.
+    let of_project = || -> Option<PathBuf> {
+        let context = context(args).ok()?;
+        let modules = project_modules(&context.workspace, &[]).ok()?;
+        let roots = match &args.pack_roots {
+            Some(roots) => roots.clone(),
+            None => dependency_roots(&context.workspace, &context.host, &modules).ok()?,
+        };
+        locate(&context.workspace, &roots).ok().map(|location| location.pack)
+    };
+    let pack = args.pack.clone().or_else(of_project);
+    let server = shomei_build::server::Server::new(args.jobs.unwrap_or_else(shomei_build::read::default_threads), pack);
+    server.serve(std::io::stdin().lock(), std::io::stdout());
+    Ok(0)
+}
+
 fn run(raw: &[String]) -> Result<u8, Failure> {
     if raw.iter().any(|a| a == "-h" || a == "--help") || raw.is_empty() {
         print!("{HELP}");
@@ -488,7 +508,8 @@ fn run(raw: &[String]) -> Result<u8, Failure> {
         "export" => export(&args, rest),
         "report" => report(&args),
         "diff" => diff(rest),
-        "build" | "serve" | "lsp" => usage(format!("{command}: not available yet in this version")),
+        "serve" => serve(&args),
+        "build" | "lsp" => usage(format!("{command}: not available yet in this version")),
         other => usage(format!("unknown command `{other}` (see --help)")),
     }
 }

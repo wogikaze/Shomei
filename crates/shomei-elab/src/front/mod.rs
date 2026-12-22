@@ -884,6 +884,11 @@ impl Session {
                 fe.next_command(ps, &mut Src::new(fs, None))
             };
             if Frontend::is_eoi(reading.ps, &stx) {
+                // What stands between the last command and the end and is no command (the parser passed over
+                // it to reach the end) is an error of the file like any other.
+                for (pos, _, message) in reading.fe.file.errors.clone() {
+                    reading.fs.notes.push(Note::ParseError { pos, message });
+                }
                 break;
             }
             let first_note = reading.fs.notes.len();

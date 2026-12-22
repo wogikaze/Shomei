@@ -17,6 +17,13 @@ use shomei_store::{
 };
 use std::sync::Arc;
 
+/// A point of a [`Checker`] to come back to.
+pub struct Mark {
+    at: Snapshot,
+    pending: usize,
+    loaded: FxHashMap<u32, bool>,
+}
+
 /// A unit of the environment as the kernel of a view takes it.
 ///
 /// A view that sees the unit's module in full takes the unit as it is.
@@ -395,6 +402,45 @@ impl Checker {
         self.pending.clear();
         self.pending_names.clear();
         self.held.clear();
+    }
+
+    /// Check `decl` like [`Checker::check`] and keep nothing of it: the
+    /// answer is all that remains (a candidate that may be one of many).
+    pub fn check_dry(&mut self, view: &View, decl: &Decl) -> Outcome {
+        let units = match self.units_mentioned(view, decl) {
+            Ok(units) => units,
+            Err(name) => return Outcome::Refused(Refusal::NotVisible(name)),
+        };
+        for &unit in &units {
+            match self.ensure(view, unit) {
+                Ok(true) => {}
+                Ok(false) => return Outcome::Rejected("the kernel session mixes two views of a module".into()),
+                Err(message) => return Outcome::Rejected(message),
+            }
+        }
+        let replay: Arc<dyn Replay> = Arc::new(Pending { env: self.env.clone(), decl: decl.clone() });
+        let bundle = Bundle::with_replay(ndjson::bundle(&self.env.store, decl), replay);
+        match self.session.check(&bundle, false) {
+            Verdict::Accepted => Outcome::Accepted,
+            Verdict::Rejected(e) => Outcome::Rejected(e.message),
+            Verdict::Undecided(e) => Outcome::Undecided(e.message),
+        }
+    }
+
+    /// The point the checker is at, to come back to ([`Checker::rewind`]).
+    pub fn mark(&self) -> Mark {
+        Mark { at: self.session.at().clone(), pending: self.pending.len(), loaded: self.loaded.clone() }
+    }
+
+    /// Give up what was checked and kept since `mark` was taken.
+    pub fn rewind(&mut self, mark: &Mark) -> Result<(), String> {
+        for decl in self.pending.drain(mark.pending..) {
+            for constant in decl.consts() {
+                self.pending_names.remove(&constant.name);
+            }
+        }
+        self.loaded = mark.loaded.clone();
+        self.session.goto(&mark.at).map_err(|e| e.message)
     }
 
     /// The module being processed was added to the environment's tables

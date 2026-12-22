@@ -57,6 +57,21 @@ fn show(what: &str, report: &DisplayReport) {
     reasons.sort_by(|a, b| b.1.cmp(a.1));
     for (reason, count) in reasons.iter().take(12) {
         println!("[display] {what}: {count:6} × not marked: {reason}");
+        if std::env::var_os("SHOMEI_SHOW_ERRORS").is_some() {
+            for example in report.examples.get(*reason).into_iter().flatten() {
+                println!("[display] {what}:     {example}");
+            }
+        }
+    }
+    let mut reasons: Vec<(&String, &usize)> = report.short_reasons.iter().collect();
+    reasons.sort_by(|a, b| b.1.cmp(a.1));
+    for (reason, count) in reasons.iter().take(12) {
+        println!("[display] {what}: {count:6} × the short form does not read back: {reason}");
+        if std::env::var_os("SHOMEI_SHOW_ERRORS").is_some() {
+            for example in report.short_examples.get(*reason).into_iter().flatten() {
+                println!("[display] {what}:     {example}");
+            }
+        }
     }
     for violation in report.violations.iter().take(10) {
         println!("[display] {what}: VIOLATION {violation}");
@@ -78,6 +93,9 @@ fn statements_written_out_read_back() {
     assert!(report.statements >= 45, "{}", report.statements);
     assert!(report.statements_marked * 10 >= report.statements * 8, "{} of {} statements read back", report.statements_marked, report.statements);
     assert!(report.parts_marked * 10 >= report.parts * 8, "{} of {} parts read back", report.parts_marked, report.parts);
+    // The theorems the sources declare are told from the ones made for definitions.
+    assert!(report.written >= 40 && report.written <= report.statements, "{} of {} written in the sources", report.written, report.statements);
+    assert!(report.written_marked * 10 >= report.written * 9, "{} of {} written statements read back", report.written_marked, report.written);
     // For a reader: declared notations are written as notations, implicit arguments are left out.
     let readable = |name: &str| report.readable.iter().find(|(n, _)| n == name).map(|(_, text)| text.as_str()).unwrap_or_else(|| panic!("no statement {name}"));
     for name in ["add_comm'", "Stm.Point.add_x", "Stm.oplus_x", "and_swap'", "Stm.weight_later"] {
@@ -115,6 +133,7 @@ fn pack_roots(dir: &Path) -> Option<Vec<String>> {
 fn the_statements_of_the_corpora_read_back() {
     let Some(host) = host() else { return };
     let (mut statements, mut marked, mut parts, mut parts_marked, mut violations) = (0, 0, 0, 0, 0);
+    let (mut written, mut written_marked, mut unwritable) = (0, 0, 0);
     for name in corpora() {
         let dir = corpora_dir().join(&name);
         if !dir.is_dir() {
@@ -133,10 +152,14 @@ fn the_statements_of_the_corpora_read_back() {
         parts += report.parts;
         parts_marked += report.parts_marked;
         violations += report.violations.len();
+        written += report.written;
+        written_marked += report.written_marked;
+        unwritable += report.unwritable;
     }
     println!(
-        "[display] all: {statements} statements, {marked} read back ({:.1} %); {parts} parts, {parts_marked} read back ({:.1} %); {violations} violations",
+        "[display] all: {statements} statements, {marked} read back ({:.1} %), of the {written} written in the sources {written_marked} ({:.1} %); {parts} parts, {parts_marked} read back ({:.1} %); {unwritable} texts not marked have what no text can write; {violations} violations",
         100.0 * marked as f64 / statements.max(1) as f64,
+        100.0 * written_marked as f64 / written.max(1) as f64,
         100.0 * parts_marked as f64 / parts.max(1) as f64
     );
     assert_eq!(violations, 0, "a marked text did not read back as its term");

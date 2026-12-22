@@ -12,6 +12,7 @@ pub mod project;
 pub mod elab_data;
 pub mod read;
 pub mod rejections;
+pub mod server;
 pub mod statements;
 pub mod stub;
 

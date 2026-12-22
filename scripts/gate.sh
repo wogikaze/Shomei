@@ -101,8 +101,20 @@ M1.3)
     # proofs), and what one fallback costs the host at least.
     cargo test --release -p shomei-build --test stage_gate -- --include-ignored --nocapture --test-threads 1
     ;;
+M1.4)
+    cargo test --workspace
+    # Terms written out and read back: the statements of the corpora and
+    # parts of them, each as text that is meant to read back; a text is
+    # marked when it reads back as the term, and no marked text may read
+    # back as another (the share of marked texts is premise V12).
+    scripts/corpus.sh
+    cargo test --release -p shomei-build --test display_gate -- --include-ignored --nocapture --test-threads 1
+    # The server: candidates of every kind on one snapshot at once, the
+    # snapshot unchanged, a cut-off candidate without effect on the others.
+    cargo test --release -p shomei-build --test server_gate -- --nocapture --test-threads 1
+    ;;
 *)
-    echo "usage: scripts/gate.sh <sub-goal>, one of: M0.1 M0.2 M0.3 M0.4 M1.1 M1.2 M1.3" >&2
+    echo "usage: scripts/gate.sh <sub-goal>, one of: M0.1 M0.2 M0.3 M0.4 M1.1 M1.2 M1.3 M1.4" >&2
     exit 64
     ;;
 esac

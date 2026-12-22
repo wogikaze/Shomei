@@ -1525,7 +1525,7 @@ fn module_aux(uses_module_system: bool, entries: Vec<Entry>, shown: Option<Vec<E
 
 /// The axioms a declaration depends on: the axioms of everything it
 /// mentions (`mentions`), proofs included, sorted by name.
-fn axioms_of(
+pub(crate) fn axioms_of(
     env: &Env,
     view: &View,
     decl: &Decl,

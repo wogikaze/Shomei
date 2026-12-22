@@ -10,8 +10,8 @@
 //! arguments of the conclusion), each as a closed function of those binders.  What is measured is how many of
 //! the texts are marked (premise V12).  The reader stands in a file that imports the theorem's module and has
 //! nothing open.
-use crate::statements::{HostModule, ModuleWork, StatementOptions, StatementReport, elaborate_module, first_line, lean_options, prepare};
-use shomei_elab::display::Display;
+use crate::statements::{HostModule, ModuleWork, StatementOptions, StatementReport, declared_ident, elaborate_module, first_line, innermost, is_theorem, lean_options, names_it, prepare};
+use shomei_elab::display::Form;
 use shomei_elab::driver::{FileElab, ImportOf, Syntax};
 use shomei_elab::expr::{E, Expr};
 use shomei_host::{Host, HostError, Workspace};
@@ -22,23 +22,49 @@ use std::time::Instant;
 
 type Result<T> = std::result::Result<T, HostError>;
 
+/// The steps reading a text back may take (thousands of the elaborator's steps, as Lean's `maxHeartbeats`): a
+/// text is checked every time it is given out, and one that takes more to read than a hundredth of what Lean
+/// allows a whole declaration is not marked.
+pub const READ_BACK_STEPS: u64 = 2000;
+
+/// The bytes a text that is meant to read back may have.  A term with much sharing is exponentially longer
+/// written out than it is (megabytes, for statements about towers of structures), and a text of that length is
+/// of no use to whoever is to send it back.
+pub const TEXT_LIMIT: usize = 1 << 16;
+
 /// What writing terms out and reading them back found.
 #[derive(Clone, Debug, Default)]
 pub struct DisplayReport {
     /// The statements written out, and those whose text read back as the statement.
     pub statements: usize,
     pub statements_marked: usize,
+    /// Of these, the statements of the theorems written in the sources (the others are theorems made for a
+    /// definition or a type: equations, injectivity, the cases of a `match`).
+    pub written: usize,
+    pub written_marked: usize,
+    /// The texts not marked that have `_` where the term has what no text can write (a private constant, …).
+    pub unwritable: usize,
+    /// The times a text was written again with a binder's name between `«` and `»`: the reader took the name
+    /// for a token.
+    pub escaped: usize,
     /// The parts of statements written out, and those whose text read back as the part.
     pub parts: usize,
     pub parts_marked: usize,
     /// Marked texts that a second reader, with nothing of the first, did not read as the term: there must be
     /// none.
     pub violations: Vec<String>,
-    /// Why texts were not marked, each with how many.
+    /// Why texts were not marked, each with how many, and the first texts of each kind.
     pub reasons: BTreeMap<String, usize>,
-    /// The bytes of the statements' texts, and of the statements as the reader for people writes them.
+    pub examples: BTreeMap<String, Vec<String>>,
+    /// The bytes of the marked statements' texts, and of all the statements as the reader for people writes
+    /// them.
     pub bytes: usize,
     pub readable_bytes: usize,
+    /// The marked texts that are in the short form (the others have everything written).
+    pub short: usize,
+    /// Why short texts did not read back, each with how many, and the first texts of each kind.
+    pub short_reasons: BTreeMap<String, usize>,
+    pub short_examples: BTreeMap<String, Vec<String>>,
     /// The first statements as the reader for people writes them, each with its theorem's name.
     pub readable: Vec<(String, String)>,
     /// The constants that are written with a notation.
@@ -51,17 +77,23 @@ impl DisplayReport {
     pub fn summary(&self) -> String {
         let rate = |marked: usize, all: usize| 100.0 * marked as f64 / all.max(1) as f64;
         format!(
-            "{} statements in {} modules in {:.1} s: {} read back ({:.1} %); {} parts: {} read back ({:.1} %); {} violations; {} bytes a statement written to read back, {} for a reader",
+            "{} statements in {} modules in {:.1} s: {} read back ({:.1} %), of the {} written in the sources {} ({:.1} %); {} parts: {} read back ({:.1} %); {} texts not marked have what no text can write, {} written again with a binder's name in «»; {} violations; {} of the marked texts are in the short form; {} bytes a marked statement, {} bytes a statement for a reader",
             self.statements,
             self.modules,
             self.seconds,
             self.statements_marked,
             rate(self.statements_marked, self.statements),
+            self.written,
+            self.written_marked,
+            rate(self.written_marked, self.written),
             self.parts,
             self.parts_marked,
             rate(self.parts_marked, self.parts),
+            self.unwritable,
+            self.escaped,
             self.violations.len(),
-            self.bytes / self.statements.max(1),
+            self.short,
+            self.bytes / self.statements_marked.max(1),
             self.readable_bytes / self.statements.max(1),
         )
     }
@@ -72,9 +104,31 @@ struct Item {
     theorem: String,
     term: ExprId,
     levels: Vec<NameId>,
-    is_type: bool,
     part: bool,
+    /// The theorem is written in the sources.
+    written: bool,
+    /// The text written last, what it has `_` for (the term has something no text can write), and whether it
+    /// was cut short.
     text: String,
+    unwritable: Option<&'static str>,
+    too_long: bool,
+    /// The binder names that the reader takes for tokens, written between `«` and `»`.
+    escaped: rustc_hash::FxHashSet<String>,
+    /// The form whose text read back as the term; else why the text written last did not.
+    marked: Option<Form>,
+    reason: Option<(String, Option<String>)>,
+}
+
+impl Item {
+    fn new(theorem: &str, term: ExprId, levels: Vec<NameId>, part: bool, written: bool) -> Item {
+        Item { theorem: theorem.to_string(), term, levels, part, written, text: String::new(), unwritable: None, too_long: false, escaped: Default::default(), marked: None, reason: None }
+    }
+
+    /// Write the term in the form `form`.
+    fn write(&mut self, elab: &FileElab, form: Form, notations: &rustc_hash::FxHashMap<shomei_elab::name::Name, shomei_elab::display::Notation>) {
+        let written = elab.written(self.term, form, notations, !self.part, &self.escaped, TEXT_LIMIT);
+        (self.text, self.unwritable, self.too_long) = (written.text, written.unwritable, written.too_long);
+    }
 }
 
 /// The parts of a statement that are written out: under the binders `∀ x₁ … xₙ,` of the statement, the type of
@@ -109,42 +163,7 @@ fn parts_of(elab: &mut FileElab, statement: ExprId, limit: usize) -> Vec<ExprId>
 
 /// The universe parameters a term mentions, in the order of `all`.
 fn levels_in(elab: &mut FileElab, term: ExprId, all: &[NameId]) -> Vec<NameId> {
-    use shomei_elab::level::{LNode, Level};
-    let st = elab.store();
-    let mut params: rustc_hash::FxHashSet<shomei_elab::name::Name> = Default::default();
-    fn of_level(st: &shomei_elab::env::Store, l: Level, params: &mut rustc_hash::FxHashSet<shomei_elab::name::Name>) {
-        match st.lv.get(l) {
-            LNode::Zero | LNode::MVar(_) => {}
-            LNode::Param(n) => {
-                params.insert(n);
-            }
-            LNode::Succ(a) => of_level(st, a, params),
-            LNode::Max(a, b) | LNode::IMax(a, b) => {
-                of_level(st, a, params);
-                of_level(st, b, params);
-            }
-        }
-    }
-    let mut seen: rustc_hash::FxHashSet<Expr> = Default::default();
-    let mut pending: Vec<Expr> = vec![term.into()];
-    while let Some(e) = pending.pop() {
-        if !seen.insert(e) {
-            continue;
-        }
-        match st.get(e) {
-            E::Sort(l) => of_level(st, l, &mut params),
-            E::Const(_, ls) => {
-                for &l in st.lv.list_get(ls) {
-                    of_level(st, l, &mut params);
-                }
-            }
-            E::App(f, a) => pending.extend([f, a]),
-            E::Lam(_, _, t, b) | E::Pi(_, _, t, b) => pending.extend([t, b]),
-            E::Let(_, t, v, b, _) => pending.extend([t, v, b]),
-            E::Proj(_, _, x) | E::MData(_, x) => pending.push(x),
-            E::BVar(_) | E::FVar(_) | E::MVar(_) | E::Nat(_) | E::BigNat(_) | E::Str(_) => {}
-        }
-    }
+    let params = shomei_elab::display::level_params(elab.store(), term.into());
     all.iter().copied().filter(|n| params.contains(&shomei_elab::name::Name::from(*n))).collect()
 }
 
@@ -159,6 +178,7 @@ pub fn check_display(host: &Host, workspace: &Workspace, options: &StatementOpti
         let records_bytes = prepared.records_bytes(module);
         let own = prepared.project.contains_key(&module.display);
         let wanted = own && (options.only.is_empty() || options.only.iter().any(|p| module.display.starts_with(p.as_str())));
+        let mut written: Vec<String> = Vec::new();
         if let Some(text) = prepared.sources.get(&module.display).and_then(|path| std::fs::read_to_string(path).ok()) {
             // The module as the statements' check processes it: its scopes followed, the host's part taken up.
             let parsed = prepared.session.read(&module.display, &text);
@@ -177,6 +197,16 @@ pub fn check_display(host: &Host, workspace: &Workspace, options: &StatementOpti
                 holes: false,
                 optimistic: None,
             };
+            if wanted {
+                // The theorems the file declares, as they are written.
+                let names = &prepared.names;
+                written = parsed
+                    .commands
+                    .iter()
+                    .filter(|c| is_theorem(names, innermost(names, &c.stx)))
+                    .filter_map(|c| declared_ident(names, &c.stx).map(|d| names.display(d).trim_start_matches("_root_.").to_string()))
+                    .collect();
+            }
             let mut aside = StatementReport::default();
             let finished = elaborate_module(&work, &mut prepared.names, &mut aside)?.macros;
             let mut interface = parsed.interface.clone();
@@ -189,8 +219,13 @@ pub fn check_display(host: &Host, workspace: &Workspace, options: &StatementOpti
         }
         prepared.join(module, &records_bytes)?;
         if wanted {
-            display_module(&mut prepared, module, parts, &mut report)?;
+            let (before, began) = (report.statements + report.parts, Instant::now());
+            display_module(&mut prepared, module, &written, parts, &mut report)?;
             report.modules += 1;
+            if std::env::var_os("SHOMEI_SHOW_PROGRESS").is_some() {
+                let resident = std::fs::read_to_string("/proc/self/statm").ok().and_then(|s| s.split(' ').nth(1)?.parse::<f64>().ok()).unwrap_or(0.0) * 4096.0 / (1u64 << 30) as f64;
+                eprintln!("[display] {}: {} texts in {:.1} s; {resident:.1} GiB resident", module.display, report.statements + report.parts - before, began.elapsed().as_secs_f64());
+            }
         }
     }
     report.seconds = started.elapsed().as_secs_f64();
@@ -203,48 +238,194 @@ fn reader(prepared: &crate::statements::Prepared, module: &HostModule, name: &st
     FileElab::new(prepared.env.clone(), prepared.info.clone(), name, false, &imports, text, &[]).map_err(HostError)
 }
 
-fn display_module(prepared: &mut crate::statements::Prepared, module: &HostModule, parts: usize, report: &mut DisplayReport) -> Result<()> {
+fn display_module(prepared: &mut crate::statements::Prepared, module: &HostModule, written: &[String], parts: usize, report: &mut DisplayReport) -> Result<()> {
     // The file the texts are read in: one command for each, after an import of the module.
     const READER: &str = "ShomeiDisplay.Reader";
     let header = format!("import {}\n", module.display);
     let mut elab = reader(prepared, module, READER, &header)?;
+    elab.set_step_budget(Some(READ_BACK_STEPS));
     let mut items: Vec<Item> = Vec::new();
     for decl in module.theorems() {
         let Decl::Thm { val, .. } = decl else { continue };
         let theorem = prepared.env.store.names.display(val.name).to_string();
-        let statement = Display::new(elab.store()).reparsable(val.ty.into());
-        report.bytes += statement.len();
-        items.push(Item { theorem: theorem.clone(), term: val.ty, levels: val.lparams.clone(), is_type: true, part: false, text: statement });
+        let written = written.iter().any(|declared| names_it(&theorem, declared));
+        items.push(Item::new(&theorem, val.ty, val.lparams.clone(), false, written));
         for part in parts_of(&mut elab, val.ty, parts) {
             let levels = levels_in(&mut elab, part, &val.lparams);
-            let text = Display::new(elab.store()).reparsable(part.into());
-            items.push(Item { theorem: theorem.clone(), term: part, levels, is_type: false, part: true, text });
+            items.push(Item::new(&theorem, part, levels, true, written));
         }
     }
     if items.is_empty() {
         return Ok(());
     }
-    // `example : T := sorry` for a type, `example := (t)` for a term: the parser gives the tree of each text.
-    let mut source = header.clone();
-    for item in &items {
-        match item.is_type {
-            true => source.push_str(&format!("example : {} := sorry\n", item.text)),
-            false => source.push_str(&format!("example := ({})\n", item.text)),
+    // The notations in force in a file that imports the module.
+    let probe = prepared.session.read(READER, &format!("{header}example : True := True.intro\n"));
+    let notations = probe.commands.first().map(|c| elab.notations(&c.syntax)).unwrap_or_default();
+    report.notations = report.notations.max(notations.len());
+    // For a reader.
+    for item in items.iter().filter(|i| !i.part) {
+        let text = elab.readable(item.term, &notations);
+        report.readable_bytes += text.len();
+        if report.readable.len() < 400 {
+            report.readable.push((item.theorem.clone(), text));
         }
     }
-    let parsed = prepared.session.read(READER, &source);
-    // For a reader: with the notations in force in a file that imports the module.
-    if let Some(first) = parsed.commands.first() {
-        let notations = elab.notations(&first.syntax);
-        report.notations = report.notations.max(notations.len());
-        for item in items.iter().filter(|i| !i.part) {
-            let text = elab.readable(item.term, &notations);
-            report.readable_bytes += text.len();
-            if report.readable.len() < 400 {
-                report.readable.push((item.theorem.clone(), text));
+    // A second reader, for the texts the first marks.  (With room to spare: what the first reader found within
+    // its steps, the second is not to lose to a cache it does not have.)
+    let mut second = reader(prepared, module, READER, &header)?;
+    second.set_step_budget(Some(10 * READ_BACK_STEPS));
+    // The short form first; what does not read back in it, with everything written.
+    for form in [Form::Short, Form::Explicit] {
+        read_back(prepared, module, &header, &mut elab, &mut second, &notations, form, &mut items, report)?;
+        if form == Form::Short {
+            for item in items.iter().filter(|i| i.marked.is_none()) {
+                let (why, more) = item.reason.clone().unwrap_or_else(|| ("the text was not read".to_string(), None));
+                *report.short_reasons.entry(why.clone()).or_default() += 1;
+                let examples = report.short_examples.entry(why).or_default();
+                if examples.len() < 3 {
+                    examples.push(format!("{}: {}\n      {}", item.theorem, item.text.chars().take(500).collect::<String>(), more.unwrap_or_default()));
+                }
             }
         }
     }
+    for item in &items {
+        if item.part {
+            report.parts += 1;
+        } else {
+            report.statements += 1;
+            report.written += item.written as usize;
+        }
+        match (&item.marked, &item.reason) {
+            (Some(form), _) => {
+                report.short += (*form == Form::Short) as usize;
+                if item.part {
+                    report.parts_marked += 1;
+                } else {
+                    report.statements_marked += 1;
+                    report.written_marked += item.written as usize;
+                    report.bytes += item.text.len();
+                }
+            }
+            (None, reason) => {
+                let (why, more) = reason.clone().unwrap_or_else(|| ("the text was not read".to_string(), None));
+                // A text with `_` in it that does not read back: the elaborator did not find what no text can
+                // write.
+                let (why, more) = match item.unwritable {
+                    Some(what) => {
+                        report.unwritable += 1;
+                        (format!("the term has {what}, which no text can write"), Some(more.map_or(why.clone(), |more| format!("{why}: {more}"))))
+                    }
+                    None => (why, more),
+                };
+                *report.reasons.entry(why.clone()).or_default() += 1;
+                let examples = report.examples.entry(why).or_default();
+                if examples.len() < 3 {
+                    let text: String = item.text.chars().take(400).collect();
+                    examples.push(match more {
+                        Some(more) => format!("{}: {text}\n      {more}", item.theorem),
+                        None => format!("{}: {text}", item.theorem),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Write the items that are not marked yet in the form `form`, read the texts back, and mark the ones that read
+/// back as their terms.
+#[allow(clippy::too_many_arguments)]
+fn read_back(
+    prepared: &mut crate::statements::Prepared,
+    module: &HostModule,
+    header: &str,
+    elab: &mut FileElab,
+    second: &mut FileElab,
+    notations: &rustc_hash::FxHashMap<shomei_elab::name::Name, shomei_elab::display::Notation>,
+    form: Form,
+    items: &mut [Item],
+    report: &mut DisplayReport,
+) -> Result<()> {
+    const READER: &str = "ShomeiDisplay.Reader";
+    // The items of this round, and whether the text of each parses.
+    let round: Vec<usize> = (0..items.len()).filter(|&i| items[i].marked.is_none()).collect();
+    let mut parses: rustc_hash::FxHashMap<usize, bool> = Default::default();
+    for &i in &round {
+        items[i].write(elab, form, notations);
+        if items[i].too_long {
+            items[i].reason = Some((format!("the text would be longer than {} KiB", TEXT_LIMIT >> 10), None));
+        }
+        parses.insert(i, !items[i].too_long);
+    }
+    // `example : T := sorry` for a type, `example := (t)` for a term, one on a line: the parser gives the tree of
+    // each text.  A text that does not parse is taken out, and the rest is read again.
+    let mut parsed;
+    let mut kept: Vec<usize>;
+    loop {
+        kept = round.iter().copied().filter(|i| parses[i]).collect();
+        let mut source = header.to_string();
+        let mut line_of_item: Vec<usize> = Vec::new();
+        for &i in &kept {
+            line_of_item.push(source.matches('\n').count());
+            let text = items[i].text.replace('\n', " ");
+            match items[i].part {
+                false => source.push_str(&format!("example : {text} := sorry\n")),
+                true => source.push_str(&format!("example := ({text})\n")),
+            }
+        }
+        parsed = prepared.session.read(READER, &source);
+        // The lines the parser has an error on.
+        let line_starts: Vec<usize> = std::iter::once(0).chain(source.match_indices('\n').map(|(i, _)| i + 1)).collect();
+        let mut bad: Vec<(usize, String)> = parsed
+            .notes
+            .iter()
+            .filter_map(|n| match n {
+                // An error found at the first token of a line is about the line before, which did not end.
+                shomei_elab::front::Note::ParseError { pos, message } => {
+                    let pos = *pos as usize;
+                    let line = line_starts.partition_point(|&s| s <= pos).saturating_sub(1);
+                    let at = (0..=pos.min(source.len())).rev().find(|&at| source.is_char_boundary(at)).unwrap_or(0);
+                    let before: String = source[..at].chars().rev().take(60).collect::<Vec<_>>().into_iter().rev().collect();
+                    let near: String = source[at..].chars().take(30).collect();
+                    let said = format!("{} at `{before}⟨here⟩{near}`", first_line(message));
+                    Some((if line_starts.get(line) == Some(&pos) { line.saturating_sub(1) } else { line }, said))
+                }
+                _ => None,
+            })
+            .collect();
+        bad.sort();
+        bad.dedup_by_key(|(line, _)| *line);
+        if bad.is_empty() {
+            break;
+        }
+        let mut changed = false;
+        for (line, said) in bad {
+            let at = line_of_item.iter().rposition(|&l| l <= line).unwrap_or(0);
+            let Some(&i) = kept.get(at) else { continue };
+            if !parses[&i] {
+                continue;
+            }
+            // A binder named by a word that is a token here: written again with the name between `«` and `»`.
+            if let Some(word) = shomei_elab::display::unexpected_word(&said)
+                && items[i].escaped.insert(word)
+            {
+                let before = std::mem::take(&mut items[i].text);
+                items[i].write(elab, form, notations);
+                if items[i].text != before && !items[i].too_long {
+                    report.escaped += 1;
+                    changed = true;
+                    continue;
+                }
+            }
+            parses.insert(i, false);
+            items[i].reason = Some(("the text does not parse".to_string(), Some(said)));
+            changed = true;
+        }
+        if !changed {
+            break;
+        }
+    }
+    let readable = parsed.commands.len() == kept.len() && !parsed.notes.iter().any(|n| matches!(n, shomei_elab::front::Note::ParseError { .. }));
     let tree_of = |k: usize, is_type: bool| -> Option<shomei_elab::parse::stx::Stx> {
         // declaration: modifiers, `example` optDeclSig declVal
         let example = parsed.commands.get(k)?.stx.args().get(1)?.clone();
@@ -256,48 +437,54 @@ fn display_module(prepared: &mut crate::statements::Prepared, module: &HostModul
             false => value.args().get(1)?.args().get(1).cloned(),
         }
     };
-    let readable = parsed.commands.len() == items.len() && !parsed.notes.iter().any(|n| matches!(n, shomei_elab::front::Note::ParseError { .. }));
-    // A second reader, for the texts the first marks.
-    let mut second = reader(prepared, module, READER, &header)?;
     let store = &prepared.env.store;
     let is_theorem = |_: NameId| false;
-    for (k, item) in items.iter().enumerate() {
-        if item.part {
-            report.parts += 1;
-        } else {
-            report.statements += 1;
-        }
-        let tree = if readable { tree_of(k, item.is_type) } else { None };
-        let Some(tree) = tree else {
-            *report.reasons.entry("the text does not parse".into()).or_default() += 1;
+    let progress = std::env::var_os("SHOMEI_SHOW_PROGRESS").is_some();
+    for (k, &i) in kept.iter().enumerate() {
+        let item = &mut items[i];
+        let Some(tree) = readable.then(|| tree_of(k, !item.part)).flatten() else {
+            item.reason = Some(("the text does not parse".to_string(), None));
             continue;
         };
         let syntax: Syntax = parsed.commands.get(k).map(|c| Rc::new(c.syntax.clone()) as Rc<dyn shomei_elab::elab::lean_meta::SyntaxView>);
-        let (read, outcome) = elab.term(&tree, &item.levels, item.is_type, syntax.clone());
-        let same = |read: Option<ExprId>| read.is_some_and(|read| read == item.term || shomei_store::s2::Comparison::new(store, &is_theorem).types_agree(read, item.term));
+        let began = Instant::now();
+        let (read, outcome) = elab.term(&tree, &item.levels, !item.part, syntax.clone());
+        if progress && began.elapsed().as_secs_f64() > 1.0 {
+            eprintln!("[display]   {:.1} s to read {} bytes of {} ({})", began.elapsed().as_secs_f64(), item.text.len(), item.theorem, outcome.errors.first().map_or("read", |e| first_line(e)).chars().take(80).collect::<String>());
+        }
+        // A statement on its own is the same up to the names of its bound variables; a part is the same term.
+        let same = |read: Option<ExprId>| {
+            read.is_some_and(|read| {
+                let mut comparison = shomei_store::s2::Comparison::new(store, &is_theorem);
+                read == item.term || if item.part { comparison.reads_back(item.term, read) } else { comparison.reads_back_closed(item.term, read) }
+            })
+        };
         if !same(read) {
-            let why = match (read, outcome.errors.first().or(outcome.unsupported.first())) {
-                (Some(_), _) => "the text reads back as another term".to_string(),
+            item.reason = Some(match (read, outcome.errors.first().or(outcome.unsupported.first())) {
+                (Some(read), _) => (
+                    "the text reads back as another term".to_string(),
+                    if item.part { shomei_store::s2::first_difference_read(store, item.term, read) } else { shomei_store::s2::first_difference_read_closed(store, item.term, read) },
+                ),
+                (None, Some(error)) if error.contains("(deterministic) timeout") => ("reading the text back takes more steps than a text is given".to_string(), None),
                 (None, Some(error)) => {
                     // The message without what it is about.
                     let line = first_line(error);
-                    line.split(['`', '\'']).next().unwrap_or(line).trim().chars().take(60).collect()
+                    (line.split(['`', '\'']).next().unwrap_or(line).trim().chars().take(60).collect(), Some(line.chars().take(300).collect()))
                 }
-                (None, None) => "the text reads back as nothing".to_string(),
-            };
-            *report.reasons.entry(why).or_default() += 1;
+                (None, None) => ("the text reads back as nothing".to_string(), None),
+            });
             continue;
         }
-        if item.part {
-            report.parts_marked += 1;
-        } else {
-            report.statements_marked += 1;
-        }
         // What is marked reads back as the term for anyone who reads it.
-        let (again, _) = second.term(&tree, &item.levels, item.is_type, syntax);
+        let (again, second_outcome) = second.term(&tree, &item.levels, !item.part, syntax);
         if !same(again) {
-            report.violations.push(format!("{}: {}: {}", module.display, item.theorem, item.text.chars().take(200).collect::<String>()));
+            let how = match again {
+                Some(again) => if item.part { shomei_store::s2::first_difference_read(store, item.term, again) } else { shomei_store::s2::first_difference_read_closed(store, item.term, again) }.unwrap_or_else(|| "another term".to_string()),
+                None => second_outcome.errors.first().or(second_outcome.unsupported.first()).map_or("nothing", |e| first_line(e)).to_string(),
+            };
+            report.violations.push(format!("{}: {}: the second reader reads {how}: {}", module.display, item.theorem, item.text.chars().take(2000).collect::<String>()));
         }
+        item.marked = Some(form);
     }
     Ok(())
 }

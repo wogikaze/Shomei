@@ -33,15 +33,40 @@ pub enum Mismatch {
 /// Where two terms first differ, in words: for the report of a mismatch.
 /// `None` when they are the same term.
 pub fn first_difference(store: &Store, a: ExprId, b: ExprId) -> Option<String> {
-    fn go(store: &Store, a: ExprId, b: ExprId, seen: &mut FxHashSet<(ExprId, ExprId)>) -> Option<String> {
+    difference(store, a, b, 0, &mut FxHashSet::default())
+}
+
+/// [`first_difference`] of a term and what a text written from it read back as
+/// ([`Comparison::reads_back`]): a binder of `original` with a hygienic name
+/// differs from none.
+pub fn first_difference_read(store: &Store, original: ExprId, read: ExprId) -> Option<String> {
+    difference(store, original, read, 1, &mut FxHashSet::default())
+}
+
+/// [`first_difference`] of a closed statement and what a text written from it
+/// read back as ([`Comparison::reads_back_closed`]): the names of binders
+/// differ from none.
+pub fn first_difference_read_closed(store: &Store, original: ExprId, read: ExprId) -> Option<String> {
+    difference(store, original, read, 2, &mut FxHashSet::default())
+}
+
+/// `names`: how the names of binders are compared (0: as they are, up to the
+/// numbering of hygienic names; 1: a binder of `a` with a name no text can
+/// write differs from none; 2: no names differ).
+fn difference(store: &Store, a: ExprId, b: ExprId, names: u8, seen: &mut FxHashSet<(ExprId, ExprId)>) -> Option<String> {
+        let go = |store: &Store, a: ExprId, b: ExprId, seen: &mut FxHashSet<(ExprId, ExprId)>| difference(store, a, b, names, seen);
         if a == b || !seen.insert((a, b)) {
             return None;
         }
         let name = |n: NameId| store.names.display(n);
         let hygienic = |n: NameId, n2: NameId| {
-            store.names.has_macro_scopes(n)
-                && store.names.has_macro_scopes(n2)
-                && store.names.erase_macro_scopes(n) == store.names.erase_macro_scopes(n2)
+            if names == 2 {
+                return true;
+            }
+            if names == 1 {
+                return store.names.has_macro_scopes(n) || n == NameId::ANON || store.names.display(n) == "_";
+            }
+            store.names.has_macro_scopes(n) && store.names.has_macro_scopes(n2) && store.names.erase_macro_scopes(n) == store.names.erase_macro_scopes(n2)
         };
         let binder = |what: &str, n: NameId, bi: crate::BinderInfo, n2: NameId, bi2: crate::BinderInfo| {
             if n != n2 && !hygienic(n, n2) {
@@ -52,7 +77,7 @@ pub fn first_difference(store: &Store, a: ExprId, b: ExprId) -> Option<String> {
                 None
             }
         };
-        match (store.node(a).view(), store.node(b).view()) {
+        let found = match (store.node(a).view(), store.node(b).view()) {
             (E::App(f, x), E::App(g, y)) => go(store, f, g, seen).or_else(|| go(store, x, y, seen)),
             (E::Lam(n, bi, t, body), E::Lam(n2, bi2, t2, body2)) => binder("fun", n, bi, n2, bi2)
                 .or_else(|| go(store, t, t2, seen))
@@ -87,8 +112,7 @@ pub fn first_difference(store: &Store, a: ExprId, b: ExprId) -> Option<String> {
                 store.levels.display(&store.names, u2)
             )),
             (x, y) => Some(format!("{} and {}", shape(&x), shape(&y))),
-        }
-    }
+        };
     fn shape(e: &E) -> &'static str {
         match e {
             E::BVar(_) => "a bound variable",
@@ -106,7 +130,7 @@ pub fn first_difference(store: &Store, a: ExprId, b: ExprId) -> Option<String> {
             E::Proj(..) => "a projection",
         }
     }
-    go(store, a, b, &mut FxHashSet::default())
+    found
 }
 
 /// A comparison of declarations whose terms live in one store.
@@ -117,11 +141,17 @@ pub struct Comparison<'a> {
     is_theorem: &'a dyn Fn(NameId) -> bool,
     /// The pairs compared so far, as types or as values, with the result.
     seen: FxHashMap<(ExprId, ExprId, bool), bool>,
+    /// A binder with a hygienic name on the left agrees with any binder
+    /// on the right ([`Comparison::reads_back`]).
+    hygienic_any: bool,
+    /// Binders agree whatever their names
+    /// ([`Comparison::reads_back_closed`]).
+    any_names: bool,
 }
 
 impl<'a> Comparison<'a> {
     pub fn new(store: &'a Store, is_theorem: &'a dyn Fn(NameId) -> bool) -> Self {
-        Self { store, is_theorem, seen: FxHashMap::default() }
+        Self { store, is_theorem, seen: FxHashMap::default(), hygienic_any: false, any_names: false }
     }
 
     /// Whether a term is recognizably a proof: an application of a theorem,
@@ -147,11 +177,13 @@ impl<'a> Comparison<'a> {
     /// every proof, number them differently (the official Lean and Leap do,
     /// premise V9).  Nothing a user writes can tell the numbers apart.
     fn binders_agree(&self, a: NameId, b: NameId) -> bool {
-        a == b || {
+        a == b || self.any_names || {
             let names = &self.store.names;
-            names.has_macro_scopes(a)
-                && names.has_macro_scopes(b)
-                && names.erase_macro_scopes(a) == names.erase_macro_scopes(b)
+            if self.hygienic_any {
+                // A name no text can write: one a macro made, or the placeholder itself.
+                return names.has_macro_scopes(a) || a == NameId::ANON || names.display(a) == "_";
+            }
+            names.has_macro_scopes(a) && names.has_macro_scopes(b) && names.erase_macro_scopes(a) == names.erase_macro_scopes(b)
         }
     }
 
@@ -214,6 +246,33 @@ impl<'a> Comparison<'a> {
     /// of hygienic binder names.
     pub fn types_agree(&mut self, a: ExprId, b: ExprId) -> bool {
         self.agree(a, b, false)
+    }
+
+    /// Whether `read`, a term made by reading a text, is the term
+    /// `original` the text was written from: the same term, but that a
+    /// binder of `original` with a hygienic name may have any name in
+    /// `read`.  No text can write a hygienic name, or refer to it.
+    /// Whether `read`, made by reading a text, is the closed statement
+    /// `original` the text was written from, up to the names of bound
+    /// variables: a statement written out on its own binds its variables
+    /// again, under whatever names the text could give them.
+    pub fn reads_back_closed(&mut self, original: ExprId, read: ExprId) -> bool {
+        let before = std::mem::replace(&mut self.any_names, true);
+        let seen = std::mem::take(&mut self.seen);
+        let result = self.agree(original, read, false);
+        self.seen = seen;
+        self.any_names = before;
+        result
+    }
+
+    pub fn reads_back(&mut self, original: ExprId, read: ExprId) -> bool {
+        let before = std::mem::replace(&mut self.hygienic_any, true);
+        // What was found under the other rule is not what holds under this one.
+        let seen = std::mem::take(&mut self.seen);
+        let result = self.agree(original, read, false);
+        self.seen = seen;
+        self.hygienic_any = before;
+        result
     }
 
     fn const_val(&mut self, a: &ConstVal, b: &ConstVal, out: &mut Vec<Mismatch>) {

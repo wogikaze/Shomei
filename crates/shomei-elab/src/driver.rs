@@ -58,6 +58,25 @@ pub struct Outcome {
     pub unsupported: Vec<String>,
 }
 
+/// A term written to read back ([`FileElab::written`]).
+#[derive(Clone, Debug, Default)]
+pub struct Written {
+    pub text: String,
+    /// What the text has `_` for, when the term has something no text can write.
+    pub unwritable: Option<&'static str>,
+    /// The text was cut short: it would be longer than it may be.
+    pub too_long: bool,
+}
+
+/// A point of a file's elaboration to come back to ([`FileElab::checkpoint`]).
+pub struct Saved {
+    environment: crate::meta::realize::Checkpoint,
+    kept: crate::elab::lean_meta::KeptMark,
+    namespaces: (crate::elab::PersistentSet<Name>, usize),
+    /// The instance answers kept for later declarations so far.
+    answers: u64,
+}
+
 /// The elaborator of one file.
 pub struct FileElab {
     e: Elab<Meta>,
@@ -287,6 +306,7 @@ impl FileElab {
         e.suppress_elab_errors = false;
         let top = stx.to_syntax();
         let before = e.m.environment_checkpoint();
+        let answers = e.m.xcache.stored;
         let kept = e.kept_mark();
         let namespaces = (e.file_namespaces.clone(), e.new_namespaces.len());
         let outer_levels = std::mem::replace(&mut e.level_names, levels.iter().map(|&n| Name::from(n)).collect());
@@ -315,7 +335,13 @@ impl FileElab {
         let _ = e.take_effects();
         e.leave_top_level_command();
         errors.extend(e.logged_errors());
+        let stored = e.m.xcache.stored;
         e.m.restore_environment(&before);
+        // Nothing of it stays: the instance answers it found are not kept for what is elaborated after it either
+        // (they would be found again equal, but with the names this term gave their binders, so that what a later
+        // term comes out as would depend on the terms elaborated before it).
+        e.m.xcache.keep_stored_by(answers);
+        e.m.xcache.stored = e.m.xcache.stored.max(stored);
         e.forget_kept_since(kept);
         e.file_namespaces = namespaces.0;
         e.new_namespaces.truncate(namespaces.1);
@@ -336,6 +362,92 @@ impl FileElab {
         let ty = e.m.instantiate_mvars(ty);
         let closed = !e.m.st.ex.has_fvar(ty) && !e.m.st.ex.has_any_mvar(ty);
         closed.then(|| e.m.st.persist(ty)).flatten().map(Into::into)
+    }
+
+    /// The environment as it is now, to come back to ([`FileElab::restore`]): what commands add after this can be
+    /// given up.  (The scope is not part of it: a command that changes the scope is not undone.)
+    pub fn checkpoint(&mut self) -> Saved {
+        // Between commands: what the command before left for its own use (auxiliary declarations) is gone, as it
+        // is when the next command begins.
+        self.e.reset();
+        let e = &self.e;
+        Saved { environment: e.m.environment_checkpoint(), kept: e.kept_mark(), namespaces: (e.file_namespaces.clone(), e.new_namespaces.len()), answers: e.m.xcache.stored }
+    }
+
+    /// Give up what was added to the environment since `saved` was taken.
+    pub fn restore(&mut self, saved: &Saved) {
+        let e = &mut self.e;
+        let stored = e.m.xcache.stored;
+        e.m.restore_environment(&saved.environment);
+        // (The answers an elaboration that added no constant left are not gone with the environment.  The count
+        // of answers only grows, so that "stored after" stays what it says.)
+        e.m.xcache.keep_stored_by(saved.answers);
+        e.m.xcache.stored = e.m.xcache.stored.max(stored);
+        e.forget_kept_since(saved.kept);
+        e.file_namespaces = saved.namespaces.0.clone();
+        e.new_namespaces.truncate(saved.namespaces.1);
+    }
+
+    /// Limit the elaboration of one command: `steps` thousands of the elaborator's steps (Lean's
+    /// `maxHeartbeats`; none: Lean's default).  A command that takes more ends in an error that says so.
+    pub fn set_step_budget(&mut self, steps: Option<u64>) {
+        let value = steps.map_or_else(|| "200000".to_string(), |s| s.to_string());
+        self.e.m.project_opts.set("maxHeartbeats", &value);
+        self.e.m.opts.set("maxHeartbeats", &value);
+    }
+
+    /// The constants as declarations for the kernel, their terms lasting terms of the store: a theorem, a
+    /// definition, an opaque constant or an axiom each on its own.  None for a constant that is a part of an
+    /// inductive type, or whose terms are not closed.
+    pub fn declarations(&mut self, consts: &[Const]) -> Vec<Option<shomei_store::Decl>> {
+        consts.iter().map(|c| crate::env::decl_of_const(&mut self.e.m.st, c)).collect()
+    }
+
+    /// What the file sees of the constant named `name`: its kind, its universe parameters, its type.
+    pub fn constant(&mut self, name: &str) -> Option<(&'static str, Vec<String>, shomei_store::ExprId)> {
+        let m = &mut self.e.m;
+        let n = crate::meta::discr::parse_name(&mut m.st.names, name);
+        if !m.sees_name_in_view(n) {
+            return None;
+        }
+        let constant = m.env.get_eager(n)?;
+        let kind = match constant.kind {
+            crate::env::Kind::Axiom => "axiom",
+            crate::env::Kind::Def { .. } => "definition",
+            crate::env::Kind::Thm { .. } => "theorem",
+            crate::env::Kind::Opaque { .. } => "opaque",
+            crate::env::Kind::Quot(_) => "quotient",
+            crate::env::Kind::Induct { .. } => "inductive",
+            crate::env::Kind::Ctor { .. } => "constructor",
+            crate::env::Kind::Rec { .. } => "recursor",
+        };
+        let (levels, ty) = (constant.lparams.clone(), constant.ty);
+        let levels = levels.iter().map(|l| m.st.names.display(*l).to_string()).collect();
+        let closed = !m.st.ex.has_fvar(ty) && !m.st.ex.has_any_mvar(ty);
+        Some((kind, levels, closed.then(|| m.st.persist(ty)).flatten()?.into()))
+    }
+
+    /// The constants the file sees whose names have `pattern` in them, at most `limit`: the file's own first, then
+    /// the imported ones in the order of the environment.  Private names and the ones made for internal use are
+    /// left out.
+    pub fn search(&self, pattern: &str, limit: usize) -> Vec<String> {
+        let m = &self.e.m;
+        let (all, imported) = (m.env.len(), m.env.imported_len());
+        let mut found: Vec<String> = Vec::new();
+        for i in (imported..all).chain(0..imported) {
+            if found.len() >= limit {
+                break;
+            }
+            let name = m.env.name_at(i);
+            if m.st.names.is_private(name) || m.st.names.is_internal(name) {
+                continue;
+            }
+            let text = m.st.names.display(name).to_string();
+            if text.contains(pattern) && m.sees_name_in_view(name) && !found.contains(&text) {
+                found.push(text);
+            }
+        }
+        found
     }
 
     /// The commands the command `stx` stands for when a macro expands it: one step of expansion, a sequence given
@@ -440,6 +552,33 @@ impl FileElab {
     /// The term as text that is meant to read back as the term (whether it does is for the caller to see).
     pub fn reparsable(&self, term: shomei_store::ExprId) -> String {
         crate::display::Display::new(&self.e.m.st).reparsable(term.into())
+    }
+
+    /// The term as text that is meant to read back, in the form `form` (whether it does is for the caller to
+    /// see).  `closed`: the text is read on its own, up to the names of its binders (a binder under another of
+    /// its name is named anew).  `escaped`: the binder names to write between `«` and `»`, the words that are
+    /// tokens where the text is read.  `limit`: the bytes the text may have.
+    pub fn written(&self, term: shomei_store::ExprId, form: crate::display::Form, notations: &rustc_hash::FxHashMap<Name, crate::display::Notation>, closed: bool, escaped: &rustc_hash::FxHashSet<String>, limit: usize) -> Written {
+        let m = &self.e.m;
+        // The binder kinds of a constant's arguments, from its type.
+        let kinds = move |c: Name| -> Vec<crate::expr::BI> {
+            let mut out = Vec::new();
+            let Some(constant) = m.env.get_eager(c) else { return out };
+            let mut ty = constant.ty;
+            while let crate::expr::E::Pi(_, bi, _, body) = m.st.get(ty) {
+                out.push(bi);
+                ty = body;
+            }
+            out
+        };
+        let follow = move |c: Name, applied: usize| -> bool { m.env.get_eager(c).is_some_and(|constant| crate::display::levels_follow(&m.st, &constant.lparams, constant.ty, applied)) };
+        let display = crate::display::Display::new(&m.st).escaping(escaped).limited(limit).with_notations(notations, &kinds).with_levels(&follow);
+        let display = if closed { display.renaming() } else { display };
+        let text = match form {
+            crate::display::Form::Short => display.short(term.into()),
+            crate::display::Form::Explicit => display.reparsable(term.into()),
+        };
+        Written { text, unwritable: display.unwritable(), too_long: display.too_long() }
     }
 
     /// The names of the session.

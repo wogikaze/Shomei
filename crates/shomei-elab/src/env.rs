@@ -900,6 +900,41 @@ pub fn const_of_decl(decl: &Decl, n: Name, hidden: bool) -> Option<Const> {
 }
 
 /// The constants the declaration `decl` declares, in the order the kernel takes them.
+/// The declaration of the kernel that a constant the elaborator made is, when it is one on its own (a theorem,
+/// a definition, an opaque constant, an axiom), with its terms made lasting.  None for a part of an inductive
+/// type, and for a constant whose terms are not closed (something in them was left for later).
+pub fn decl_of_const(st: &mut Store, c: &Const) -> Option<Decl> {
+    let mut lasting = |e: Expr| -> Option<shomei_store::ExprId> {
+        let closed = !st.ex.has_fvar(e) && !st.ex.has_any_mvar(e);
+        closed.then(|| st.persist(e)).flatten().map(Into::into)
+    };
+    let val = shomei_store::decl::ConstVal { name: c.name.id(), lparams: c.lparams.iter().map(|n| n.id()).collect(), ty: lasting(c.ty)? };
+    let all = |block: &[Name]| -> Vec<shomei_store::NameId> { block.iter().map(|n| n.id()).collect() };
+    Some(match &c.kind {
+        Kind::Axiom => Decl::Axiom { val, is_unsafe: c.unsafe_ },
+        Kind::Thm { value, .. } => Decl::Thm { val, value: Some(lasting(value.get_ready()?)?), all: all(c.all()) },
+        Kind::Def { value, hints, partial, .. } => Decl::Def {
+            val,
+            value: lasting(*value)?,
+            hints: match hints {
+                Hints::Opaque => StoreHints::Opaque,
+                Hints::Abbrev => StoreHints::Abbrev,
+                Hints::Regular(h) => StoreHints::Regular(*h),
+            },
+            safety: if c.unsafe_ {
+                Safety::Unsafe
+            } else if *partial {
+                Safety::Partial
+            } else {
+                Safety::Safe
+            },
+            all: all(c.all()),
+        },
+        Kind::Opaque { value, .. } => Decl::Opaque { val, value: lasting(*value)?, is_unsafe: c.unsafe_, all: all(c.all()) },
+        Kind::Quot(_) | Kind::Induct { .. } | Kind::Ctor { .. } | Kind::Rec { .. } => return None,
+    })
+}
+
 pub fn consts_of_decl(decl: &Decl) -> Vec<Const> {
     decl.consts().iter().filter_map(|c| const_of_decl(decl, c.name.into(), false)).collect()
 }

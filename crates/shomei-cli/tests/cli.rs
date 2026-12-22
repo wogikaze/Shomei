@@ -123,6 +123,38 @@ fn the_commands_check_export_and_report() {
     assert_eq!(code, 1, "{err}");
     assert!(out.lines().any(|l| l.starts_with("differs: ") && l.contains("type of")), "{out}");
 
+    // The server (M1.4): requests on standard input, a line each, on the pack the check made.  The requests
+    // about a session are answered in the order they come, so the snapshot is there for the checks after it.
+    let mut server = Command::new(env!("CARGO_BIN_EXE_shomei"))
+        .args(["serve", "--host", "lean", "--jobs", "2"])
+        .current_dir(&dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("run shomei serve");
+    {
+        use std::io::Write;
+        let mut input = server.stdin.take().unwrap();
+        for request in [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"env/open","params":{"imports":["Init"]}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"check","params":{"snapshot":1,"source":"theorem cli_t (a b : Nat) : a + b = b + a := Nat.add_comm a b"}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"check","params":{"snapshot":1,"source":"theorem cli_u : 1 = 2 := rfl"}}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"no/such"}"#,
+        ] {
+            writeln!(input, "{request}").unwrap();
+        }
+    }
+    let answered = server.wait_with_output().expect("the server ends with its input");
+    assert!(answered.status.success());
+    let answers = String::from_utf8_lossy(&answered.stdout).into_owned();
+    let answer = |id: u32| answers.lines().find(|l| l.contains(&format!("\"id\":{id},"))).unwrap_or_else(|| panic!("no answer to {id}: {answers}"));
+    assert!(answer(1).contains("\"lean\":\"4.36.0\"") && answer(1).contains("check/batch"), "{answers}");
+    assert!(answer(2).contains("\"snapshot\":1"), "{answers}");
+    assert!(answer(3).contains("\"status\":\"checked\"") && answer(3).contains("cli_t"), "{answers}");
+    assert!(answer(4).contains("\"status\":\"failed\""), "{answers}");
+    assert!(answer(5).contains("-32601"), "{answers}");
+
     // Another Lean version is refused before anything is done.
     std::fs::write(dir.join("lean-toolchain"), "leanprover/lean4:v4.35.0\n").unwrap();
     let (code, _, err) = shomei(&dir, &["check", "--host", "lean"]);
