@@ -386,9 +386,10 @@ pub fn partial_fixpoint_eqn_info<C: Core>(_e: &mut Elab<C>, _c: Name) -> Option<
     None
 }
 
+pub mod catalog;
 mod native;
 mod stubs;
-pub use native::{SyntaxView, set_syntax_view};
+pub use native::{SyntaxView, begin_file_macros, set_syntax_view};
 
 thread_local! {
     static UNSUPPORTED: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };

@@ -25,6 +25,29 @@ pub struct ImportOf {
     pub meta: bool,
 }
 
+/// A theorem's statement as the elaborator made it: its name, its universe parameters, and its type, a lasting
+/// term of the environment's store.
+#[derive(Clone, Debug)]
+pub struct Stated {
+    pub name: shomei_store::name::NameId,
+    pub lparams: Vec<shomei_store::name::NameId>,
+    pub ty: shomei_store::ExprId,
+}
+
+/// The view of syntax a command is elaborated with: the reader's.
+pub type Syntax = Option<Rc<dyn crate::elab::lean_meta::SyntaxView>>;
+
+/// The records of the host tool's `elab-meta` in `bytes` (one module's file).
+pub fn read_records(names: &mut crate::name::Names, bytes: &[u8]) -> Result<Vec<crate::record::Record>, String> {
+    let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+    let mut records = Vec::new();
+    for line in text.lines().filter(|l| !l.is_empty()) {
+        let v = crate::json::J::parse(line);
+        records.push(crate::record::Record::from_json(names, &v)?);
+    }
+    Ok(records)
+}
+
 /// What a command made.
 pub struct Outcome {
     /// The constants the command added to the environment, in order.
@@ -61,6 +84,14 @@ pub fn load_info(info: &mut Info, names: &mut crate::name::Names, dir: &std::pat
         info.load_bytes(names, &read(&file)?, index, &file);
     }
     Ok(found.len())
+}
+
+/// Take up the records of one module (the host tool's `elab-meta` file of it), which has the index `index` in the
+/// environment.
+pub fn add_module_records(info: &mut Info, names: &mut crate::name::Names, bytes: &[u8], index: u32, label: &str) {
+    if !bytes.is_empty() {
+        info.load_bytes(names, bytes, index, label);
+    }
 }
 
 /// The view of the environment's tables for what `visible` sees.
@@ -105,11 +136,77 @@ impl FileElab {
         e.file_text = src.clone();
         e.file_lines = std::iter::once(0).chain(src.match_indices('\n').map(|(i, _)| i as u32 + 1)).collect();
         crate::elab::lean_meta::set_file_source(src.clone());
+        crate::elab::lean_meta::begin_file_macros();
         Ok(FileElab { e, src })
     }
 
+    /// Elaborate the theorem command `stx` for its statement, keeping nothing of it in the environment: the
+    /// theorems it made, with what else it had to say.  The caller decides what stands for the command in the
+    /// environment (`adopt`).
+    pub fn statement(&mut self, stx: &Stx, syntax: Syntax) -> (Vec<Stated>, Outcome) {
+        crate::elab::lean_meta::set_syntax_view(syntax);
+        crate::elab::lean_meta::take_unsupported();
+        let e = &mut self.e;
+        e.enter_top_level_command(stx, &self.src);
+        e.suppress_elab_errors = false;
+        let top = stx.to_syntax();
+        let mut stated = Vec::new();
+        // What the command adds is given up once its statements are read.
+        let before = e.m.environment_checkpoint();
+        let result = e.run_handler_command(HandlerCommand::Elaborate(stx.clone()), None);
+        let made: Vec<Const> = e.made_consts().to_vec();
+        for c in &made {
+            if matches!(c.kind, crate::env::Kind::Thm { .. })
+                && let Some(ty) = e.m.st.persist(c.ty)
+            {
+                stated.push(Stated { name: c.name.id(), lparams: c.lparams.iter().map(|n| n.id()).collect(), ty: ty.into() });
+            }
+        }
+        let mut errors = Vec::new();
+        if let Err(x) = result {
+            let text = e.ex_text(&x);
+            if e.with_ref(&top, |e| e.log_command_exception(x)).is_err() {
+                errors.push(text);
+            }
+        }
+        let _ = e.take_effects();
+        e.leave_top_level_command();
+        errors.extend(e.logged_errors());
+        e.m.restore_environment(&before);
+        crate::elab::lean_meta::set_syntax_view(None);
+        (stated, Outcome { consts: made, errors, unsupported: crate::elab::lean_meta::take_unsupported() })
+    }
+
+    /// Take up what the host made of the command `stx`: its constants, each shown to importers as given, and the
+    /// records of what else the environment holds about them.
+    pub fn adopt(&mut self, stx: &Stx, consts: Vec<(Const, crate::modules::Exported)>, records: &[crate::record::Record]) -> Result<(), String> {
+        let e = &mut self.e;
+        e.enter_top_level_command(stx, &self.src);
+        let mut failure = None;
+        for (c, export) in consts {
+            if let Err(x) = e.adopt_const(c, export) {
+                failure.get_or_insert(e.ex_text(&x));
+            }
+        }
+        for record in records {
+            e.m.add_entry(record);
+        }
+        let effects = e.take_effects();
+        e.module_records.extend(effects.entries.into_records());
+        e.leave_top_level_command();
+        failure.map_or(Ok(()), Err)
+    }
+
+    /// Finish the macros a command of the file defines ([`crate::front::Command::defined`]): the identifiers of
+    /// their templates are resolved in the scope of the command, with the file's declarations so far.  The macros
+    /// as finished, for the file's interface.
+    pub fn finish_macros(&mut self, defs: &[Rc<crate::front::macros::MacroDef>]) -> Vec<crate::front::macros::MacroDef> {
+        self.e.finish_macros(defs)
+    }
+
     /// Elaborate the command `stx`.
-    pub fn command(&mut self, stx: &Stx) -> Outcome {
+    pub fn command(&mut self, stx: &Stx, syntax: Syntax) -> Outcome {
+        crate::elab::lean_meta::set_syntax_view(syntax);
         crate::elab::lean_meta::take_unsupported();
         let e = &mut self.e;
         e.enter_top_level_command(stx, &self.src);
@@ -127,6 +224,7 @@ impl FileElab {
         e.module_records.extend(effects.entries.into_records());
         e.leave_top_level_command();
         errors.extend(e.logged_errors());
+        crate::elab::lean_meta::set_syntax_view(None);
         Outcome { consts: effects.consts, errors, unsupported: crate::elab::lean_meta::take_unsupported() }
     }
 
@@ -142,5 +240,9 @@ impl FileElab {
 
     pub fn store(&mut self) -> &mut Store {
         &mut self.e.m.st
+    }
+
+    pub fn names(&self) -> &crate::name::Names {
+        &self.e.m.st.names
     }
 }

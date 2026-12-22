@@ -3,6 +3,7 @@
 //! strings, `throwError`), and the builtin macros of `structInst`, `show`, `fun`, `@fun`, `∀`, parentheses, tuples, type
 //! ascriptions and a `do` block's `if`. Each macro's try takes one fresh macro scope, as `expandMacroImpl?` does.
 use super::Elab;
+use super::stx_tmpl::Bind::One;
 use crate::core::Core;
 use crate::meta::R;
 use crate::name::Name;
@@ -189,7 +190,7 @@ impl<C: Core> Elab<C> {
             "term#[_,]" => Self::array_literal_macro,
             "Lean.termThrowError__" => Self::throw_error_macro,
             "Lean.termThrowErrorAt___" => Self::throw_error_macro,
-            _ => return None,
+            _ => return self.binder_macro(stx, &kind),
         };
         let sc = self.fresh_macro_scope();
         Some(Ok(Some(expand(self, stx, sc))))
@@ -610,5 +611,75 @@ impl<C: Core> Elab<C> {
             r#"(Lean.Parser.Term.let "let" (Lean.Parser.Term.letConfig (null)) (Lean.Parser.Term.letDecl (Lean.Parser.Term.letIdDecl (Lean.Parser.Term.letId $y) (null) (null) ":=" $v)) ";" $b)"#,
             &[("y", super::stx_tmpl::Bind::One(y)), ("v", super::stx_tmpl::Bind::One(inner)), ("b", super::stx_tmpl::Bind::One(outer))],
         )
+    }
+}
+
+// Shomei's additions: macros of Lean's own libraries whose definitions are code (`Init/NotationExtra.lean`), which
+// leap-elab leaves to interpreted Lean.
+impl<C: Core> Elab<C> {
+    /// `∃ xs, b`, `exists xs, b`, `Σ xs, b`, `Σ' xs, b`, `(xs : α) × b` and `(xs : α) ×' b`: `expandExplicitBinders`
+    /// and `expandBracketedBinders` with `Exists`, `Sigma` and `PSigma`.
+    fn binder_macro(&mut self, stx: &Syntax, kind: &str) -> Option<R<Option<Syntax>>> {
+        let (combinator, bracketed) = match kind {
+            "term∃_,_" | "termExists_,_" => ("Exists", false),
+            "termΣ_,_" => ("Sigma", false),
+            "termΣ'_,_" => ("PSigma", false),
+            "term_×__1" => ("Sigma", true),
+            "term_×'__1" => ("PSigma", true),
+            _ => return None,
+        };
+        let sc = self.fresh_macro_scope();
+        if bracketed {
+            // xs:bracketedExplicitBinders " × " b
+            let (binders, body) = (stx.arg(0), stx.arg(2));
+            return Some(Ok(Some(self.bracketed_binders(sc, combinator, &[binders], body))));
+        }
+        // "∃" xs:explicitBinders ", " b
+        let (binders, body) = (stx.arg(1).arg(0), stx.arg(3));
+        let names = &self.m.st_ref().names;
+        let kind_of = |s: &Syntax| names.display(s.kind()).to_string();
+        if kind_of(&binders) == "Lean.unbracketedExplicitBinders" {
+            let idents: Vec<Syntax> = binders.arg(0).args().to_vec();
+            let ty = (!binders.arg(1).args().is_empty()).then(|| binders.arg(1).arg(1));
+            return Some(Ok(Some(self.explicit_binders(sc, combinator, &idents, ty.as_ref(), body))));
+        }
+        let all: Vec<Syntax> = binders.args().to_vec();
+        if all.iter().all(|b| kind_of(b) == "Lean.bracketedExplicitBinders") {
+            return Some(Ok(Some(self.bracketed_binders(sc, combinator, &all, body))));
+        }
+        Some(crate::meta::err("unexpected explicit binder"))
+    }
+
+    /// `expandExplicitBindersAux`: `combinator fun x : type => …` for each identifier, the last innermost.
+    fn explicit_binders(&mut self, sc: u64, combinator: &str, idents: &[Syntax], ty: Option<&Syntax>, body: Syntax) -> Syntax {
+        let mut acc = body;
+        for ident in idents.iter().rev() {
+            // A `binderIdent`: an identifier or a hole.
+            let ident = ident.arg(0);
+            let binder = if ident.ident_name().is_some() { ident } else { self.ds_hole() };
+            let ty = match ty {
+                Some(ty) => self.stx(r#"(null (Lean.Parser.Term.typeSpec ":" $t))"#, &[("t", One(ty.clone()))]),
+                None => Syntax::node(self.k.null, Vec::new()),
+            };
+            let fun = self.stx(
+                r#"(Lean.Parser.Term.fun "fun" (Lean.Parser.Term.basicFun (null $x) $ty "=>" $b))"#,
+                &[("x", One(binder)), ("ty", One(ty)), ("b", One(acc))],
+            );
+            let combinator = self.core_macro_global(sc, combinator);
+            acc = self.core_macro_app(combinator, vec![fun]);
+        }
+        acc
+    }
+
+    /// `expandBracketedBindersAux`: each `(xs : type)` group, the last innermost.
+    fn bracketed_binders(&mut self, sc: u64, combinator: &str, binders: &[Syntax], body: Syntax) -> Syntax {
+        let mut acc = body;
+        for binder in binders.iter().rev() {
+            // "(" binderIdent+ " : " type ")"
+            let idents: Vec<Syntax> = binder.arg(1).args().to_vec();
+            let ty = binder.arg(3);
+            acc = self.explicit_binders(sc, combinator, &idents, Some(&ty), acc);
+        }
+        acc
     }
 }

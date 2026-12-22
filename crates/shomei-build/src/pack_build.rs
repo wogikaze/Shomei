@@ -353,6 +353,7 @@ pub fn is_current(info: &PackInfo) -> bool {
         && manifest_field(info, "hostTool").as_deref() == Some(tool::version_id().as_str())
         && manifest_field(info, "packFormat").as_deref() == Some(pack::FORMAT_VERSION.to_string().as_str())
         && manifest_field(info, "syntaxVersion").as_deref() == Some(shomei_elab::front::SYNTAX_VERSION.to_string().as_str())
+        && manifest_field(info, "elabData").is_some()
 }
 
 /// Make the pack of the import closure of `roots` (modules of `workspace`
@@ -459,6 +460,15 @@ pub fn build_pack(
         mark("parser.ok", &parser_version)?;
         meter.lap("host: parser state");
     }
+    let elab_meta = exports.join("elab-meta");
+    let elab_meta_version = tool::elab_meta_version_id();
+    if !current("elab-meta.ok", &elab_meta_version) || !elab_meta.join("modules.txt").is_file() {
+        let _ = std::fs::remove_file(exports.join("elab-meta.ok"));
+        let _ = std::fs::remove_dir_all(&elab_meta);
+        host.export_elab_meta(workspace, &request, &elab_meta, options.timeout)?;
+        mark("elab-meta.ok", &elab_meta_version)?;
+        meter.lap("host: elaboration data");
+    }
 
     // The kernel's verdict on every declaration.
     if options.check && !checked_before {
@@ -480,7 +490,7 @@ pub fn build_pack(
     }
 
     // The environment, from the statements.
-    let env = Env::new();
+    let env = std::sync::Arc::new(Env::new());
     let store = &env.store;
     let mut decls: Vec<(u32, Decl)> = Vec::new();
     let modules = read_decls(store, &statements, |module, decl| {
@@ -606,6 +616,15 @@ pub fn build_pack(
     }
     meter.lap("build: tables");
 
+    // The data elaboration reads, beside the pack: the names it mentions enter the environment's table before the
+    // pack is written.
+    if let Some(parent) = out.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| HostError(format!("{}: {e}", parent.display())))?;
+    }
+    let elab_stamp = crate::elab_data::stamp_of(&elab_meta)?;
+    crate::elab_data::build(&env, &elab_meta, &crate::elab_data::dir_of(out), elab_stamp)?;
+    meter.lap("build: elaboration data");
+
     let module_names: Vec<NameId> = modules.iter().map(|m| m.info.name).collect();
     let (syntax, syntax_entries, modules_without_source) =
         syntax_table(store, &module_names, &source_roots(workspace, host));
@@ -657,6 +676,7 @@ pub fn build_pack(
     field("auxExported", &hex(&file_hash(&aux_exported)?), &mut manifest);
     field("parser", &hex(&file_hash(&parser)?), &mut manifest);
     field("macros", &hex(&Sha256::digest(&macros)), &mut manifest);
+    field("elabData", &format!("{elab_stamp:016x}"), &mut manifest);
     field("checked", if options.check { "true" } else { "false" }, &mut manifest);
     let checked_decls = if options.check { std::fs::read_to_string(exports.join("decls.sha256")).ok() } else { None };
     field("decls", checked_decls.as_deref().unwrap_or("unchecked"), &mut manifest);

@@ -26,6 +26,35 @@ pub struct MacroDef {
     pub decl: Name,
     /// Its alternatives, when they are templates.
     pub native: Option<NativeMacro>,
+    /// Whether one of Lean's own libraries (`Init`, `Std`, `Lean`) declares it.  Known when a module's macros are
+    /// taken up, not written with them.
+    #[serde(skip)]
+    pub toolchain: bool,
+}
+
+/// The macros and elaborators in force at one point of a file: what the elaborator sees of the reader's tables.
+#[derive(Clone, Default)]
+pub struct Snapshot {
+    macros: im::HashMap<Name, im::Vector<Rc<MacroDef>>>,
+    elabs: im::HashSet<Name>,
+}
+
+impl std::fmt::Debug for Snapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Snapshot").field("kinds", &self.macros.len()).field("elabs", &self.elabs.len()).finish()
+    }
+}
+
+impl crate::elab::lean_meta::SyntaxView for Snapshot {
+    fn macros(&self, kind: Name) -> Vec<Rc<MacroDef>> {
+        self.macros.get(&kind).map(|v| v.iter().rev().cloned().collect()).unwrap_or_default()
+    }
+    fn outside_toolchain(&self, kind: Name) -> bool {
+        self.macros.get(&kind).is_some_and(|v| v.iter().any(|m| !m.toolchain))
+    }
+    fn has_elab(&self, kind: Name) -> bool {
+        self.elabs.contains(&kind)
+    }
 }
 
 /// What is registered for a kind at one level, oldest first.
@@ -136,12 +165,20 @@ impl Macros {
         }
     }
 
-    pub fn add_macro(&mut self, how: Kind, def: MacroDef) {
-        self.add(how, Item::Macro(Rc::new(def)));
+    pub fn add_macro(&mut self, how: Kind, def: MacroDef) -> Rc<MacroDef> {
+        let def = Rc::new(def);
+        self.add(how, Item::Macro(def.clone()));
+        def
     }
 
     pub fn add_elab(&mut self, how: Kind, kind: Name) {
         self.add(how, Item::Elab(kind));
+    }
+
+    /// What is in force now.
+    pub fn snapshot(&self) -> Snapshot {
+        let top = self.levels.last().expect("a level");
+        Snapshot { macros: top.macros.clone(), elabs: top.elabs.clone() }
     }
 
     /// Whether an elaborator that is code is registered for `kind`.

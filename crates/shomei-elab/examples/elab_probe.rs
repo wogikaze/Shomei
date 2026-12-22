@@ -24,6 +24,20 @@ fn main() {
     let loaded = load_info(&mut info, &mut names, Path::new(&args[1]), |module| names_of.get(module).copied(), true).expect("elaboration data");
     info.view(&names, |_, _| true);
     eprintln!("elaboration data of {loaded} modules loaded in {:.2} s", started.elapsed().as_secs_f64());
+    // The same data from the files a pack keeps it in.
+    let info = if std::env::var_os("SHOMEI_PROBE_FLAT").is_some() {
+        let dir = std::env::temp_dir().join("shomei-probe-flat");
+        std::fs::create_dir_all(&dir).expect("directory");
+        let started = Instant::now();
+        info.save(&dir, 1).expect("save");
+        eprintln!("saved in {:.2} s", started.elapsed().as_secs_f64());
+        let started = Instant::now();
+        let read = shomei_elab::info::Info::read(&dir, 1);
+        eprintln!("read back in {:.3} s", started.elapsed().as_secs_f64());
+        read
+    } else {
+        info
+    };
 
     let text = std::fs::read_to_string(&args[2]).expect("file");
     let module = args.get(3).cloned().unwrap_or_else(|| "Probe".to_string());
@@ -45,7 +59,8 @@ fn main() {
         let source = text[command.start as usize..command.end as usize].trim();
         let first = source.lines().next().unwrap_or("");
         let started = Instant::now();
-        let outcome = elab.command(&command.stx);
+        let syntax: shomei_elab::driver::Syntax = Some(std::rc::Rc::new(command.syntax.clone()));
+        let outcome = elab.command(&command.stx, syntax);
         println!("-- {first}   [{:.1} ms]", started.elapsed().as_secs_f64() * 1e3);
         for c in &outcome.consts {
             println!("   {} : {}", elab.display(c.name), elab.show(c.ty));

@@ -316,6 +316,8 @@ pub fn template_rhs<H: Host>(q: &mut Q<'_, H>, rhs: &Stx) -> Option<Stx> {
         rhs = match kind.as_str() {
             "Lean.Parser.Term.paren" => arg(&rhs, 1),
             "Lean.Parser.Term.termReturn" => arg(&rhs, 1),
+            // ``(e): a quotation whose identifiers are checked where it is written.
+            "Lean.Parser.Term.precheckedQuot" => arg(&rhs, 1),
             "Lean.Parser.Term.app" => {
                 // `pure e`.
                 let f = ident(&arg(&rhs, 0)).map(|f| q.h.st_ref().names.display(f))?;

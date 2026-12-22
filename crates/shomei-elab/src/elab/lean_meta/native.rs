@@ -20,6 +20,18 @@ pub trait SyntaxView {
 
 thread_local! {
     static SYNTAX_VIEW: std::cell::RefCell<Option<Rc<dyn SyntaxView>>> = const { std::cell::RefCell::new(None) };
+    /// The macros of the file being elaborated as the elaborator finished them (`Elab::finish_macros`), by the
+    /// declaration Lean makes for each.
+    static FINISHED: std::cell::RefCell<rustc_hash::FxHashMap<Name, Rc<MacroDef>>> = std::cell::RefCell::new(Default::default());
+}
+
+/// Forget the macros finished for the file elaborated before.
+pub fn begin_file_macros() {
+    FINISHED.with(|f| f.borrow_mut().clear());
+}
+
+fn finished(def: &Rc<MacroDef>) -> Rc<MacroDef> {
+    FINISHED.with(|f| f.borrow().get(&def.decl).cloned()).unwrap_or_else(|| def.clone())
 }
 
 /// Set the view of syntax for the commands this thread elaborates next.
@@ -32,11 +44,30 @@ pub(in crate::elab) fn syntax_view() -> Option<Rc<dyn SyntaxView>> {
 }
 
 impl<C: Core> Elab<C> {
+    // What a driver outside the elaborator needs of it.
+
+    /// The constants the command has added so far.
+    pub fn made_consts(&self) -> &[crate::env::Const] {
+        &self.effects.consts
+    }
+
+    /// Run `f` and give up what it adds to the environment.
+    pub fn giving_up_environment<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        self.with_discarded_environment(f)
+    }
+
+    /// Take up a constant something other than this elaborator made (the host's): it is in the environment from
+    /// here on, shown to importers as `export` says.
+    pub fn adopt_const(&mut self, c: crate::env::Const, export: crate::modules::Exported) -> R<()> {
+        self.publish_lean_const(c, export, Default::default())
+    }
+
     // Messages.
 
-    /// The texts of the errors the command logged.
-    pub fn logged_errors(&self) -> Vec<String> {
-        self.messages.iter().filter(|m| m.severity == Severity::Error).map(|m| m.text.get().cloned().unwrap_or_default()).collect()
+    /// The texts of the errors logged since the last call: the log is taken.
+    pub fn logged_errors(&mut self) -> Vec<String> {
+        let log = std::mem::take(&mut self.messages);
+        log.iter().filter(|m| m.severity == Severity::Error).map(|m| m.text.get().cloned().unwrap_or_default()).collect()
     }
 
     /// The current message count in the enclosing command log.
@@ -254,6 +285,7 @@ impl<C: Core> Elab<C> {
         let defs = syntax_view()?.macros(*kind);
         let null = self.m.st().names.of("null");
         for def in &defs {
+            let def = &finished(def);
             let Some(native) = &def.native else {
                 let kind = self.m.st_ref().names.display(*kind);
                 return Some(Err(unsupported(format!("a macro for `{kind}` whose definition is code"))));
@@ -292,6 +324,60 @@ impl<C: Core> Elab<C> {
             }
         }
         None
+    }
+
+    /// The macros `defs` a command of the file defines, with the identifiers of their templates resolved here: in
+    /// the scope of the command and the environment before it, as Lean resolves the identifiers of a quotation
+    /// where the quotation is written (`getPreresolved`).  The reader, which made `defs`, resolved them without the
+    /// file's own declarations.  The macros as finished are the ones the commands after this one expand with.
+    pub fn finish_macros(&mut self, defs: &[Rc<MacroDef>]) -> Vec<MacroDef> {
+        use crate::elab::syntax_cmds::native_macro::Tmpl;
+        fn walk<C: Core>(e: &mut Elab<C>, t: &mut Tmpl) {
+            match t {
+                Tmpl::Ident(name, pre, _) => {
+                    let resolved = e.preresolve_here(*name);
+                    if !resolved.is_empty() {
+                        *pre = resolved;
+                    }
+                }
+                Tmpl::Node(_, ts) | Tmpl::OptScope(ts, _) => ts.iter_mut().for_each(|t| walk(e, t)),
+                Tmpl::ManyScope { each, .. } => walk(e, each),
+                Tmpl::Atom(_) | Tmpl::AtomAt(..) | Tmpl::Var(..) | Tmpl::Many(_) | Tmpl::Sep(..) | Tmpl::Opt(_) => {}
+            }
+        }
+        let mut out = Vec::with_capacity(defs.len());
+        for def in defs {
+            let mut def: MacroDef = (**def).clone();
+            if let Some(native) = &mut def.native {
+                for (_, template) in &mut native.alts {
+                    walk(self, template);
+                }
+            }
+            FINISHED.with(|f| f.borrow_mut().insert(def.decl, Rc::new(def.clone())));
+            out.push(def);
+        }
+        out
+    }
+
+    /// What a quotation written here preresolves the identifier `val` to: the constants it resolves to with their
+    /// fields, a section variable by its unique name, the namespaces it names.
+    fn preresolve_here(&mut self, val: Name) -> Vec<crate::syntax::Pre> {
+        use crate::syntax::Pre;
+        let ns = self.scope.ns;
+        let mut pre: Vec<Pre> = crate::elab::resolve::resolve_global_name(self, ns, val)
+            .into_iter()
+            .map(|(c, fields)| {
+                let fields: Vec<Rc<str>> = fields.iter().map(|f| Rc::from(self.m.st_ref().names.display(*f).to_string())).collect();
+                Pre::Decl(c, fields)
+            })
+            .collect();
+        if let Some(var) = self.scope.vars.iter().rev().find(|v| !v.anonymous && v.name == val) {
+            pre.push(Pre::Decl(var.uid, Vec::new()));
+        }
+        if let Ok(namespaces) = self.resolve_namespace(val) {
+            pre.extend(namespaces.into_iter().map(Pre::Namespace));
+        }
+        pre
     }
 
     // Options of equations.

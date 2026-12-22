@@ -78,6 +78,11 @@ pub struct Command {
     /// The parser entries the command added for importers, as followed
     /// here.
     pub added: Vec<(Option<Name>, Entry)>,
+    /// The macros and elaborators in force when the command begins.
+    pub syntax: macros::Snapshot,
+    /// The macros the command defines, as read: the identifiers of their templates are resolved against the
+    /// environment the reader has, which holds none of the file's own declarations.
+    pub defined: Vec<Rc<macros::MacroDef>>,
 }
 
 /// What a file gives its importers to parse with.
@@ -332,6 +337,8 @@ pub struct FileState<'a> {
     /// What the command being followed adds is taken from the host's
     /// record, not from the command.
     suppress: bool,
+    /// The macros the command being read has defined so far.
+    defined: Vec<Rc<MacroDef>>,
     notes: Vec<Note>,
     interface: Interface,
     /// The parser declarations the file made, to forget after it.
@@ -648,6 +655,11 @@ impl Session {
     pub fn add_module(&mut self, name: &str, interface: &Interface) {
         let module = self.st.names.of(name);
         let mut interface = interface.clone();
+        // Lean's own libraries: their macros give way to a native port where there is one.
+        let toolchain = matches!(name.split('.').next(), Some("Init" | "Std" | "Lean"));
+        for (_, def) in &mut interface.macros {
+            def.toolchain = toolchain;
+        }
         // Lean's table of aliases is one for the process, whichever module registered an alias.
         for (alias, info) in &interface.aliases {
             self.ps.add_alias(*alias, *info);
@@ -816,6 +828,7 @@ impl Session {
                 exporting: false,
                 command_pos: 0,
                 suppress: false,
+                defined: Vec::new(),
                 notes,
                 interface: Interface { imports: imports.clone(), ..Interface::default() },
                 made: Vec::new(),
@@ -862,17 +875,19 @@ impl Session {
                 }
             }
             let namespace = reading.fs.frame().ns;
+            let syntax = reading.fs.macros.snapshot();
             let first_entry = reading.fs.interface.entries.len();
             reading.fs.suppress = plan.suppress.contains(&start);
             reading.command(&stx, 0);
             reading.fs.suppress = false;
             let added = reading.fs.interface.entries[first_entry..].to_vec();
+            let defined = std::mem::take(&mut reading.fs.defined);
             if let Some(entries) = plan.after.get(&start) {
                 reading.take_recorded(entries);
             }
             let end = reading.fe.file.pos;
             let terminal = Frontend::is_terminal(reading.ps, &stx);
-            commands.push(Command { stx, start, end, namespace, notes: first_note..reading.fs.notes.len(), added });
+            commands.push(Command { stx, start, end, namespace, notes: first_note..reading.fs.notes.len(), added, syntax, defined });
             if terminal {
                 break;
             }
@@ -1354,13 +1369,14 @@ impl Reading<'_, '_> {
         let mut native: FxHashMap<Name, syntax_cmds::native_macro::NativeMacro> =
             native_macros.into_iter().map(|(_, m)| (m.decl, m)).collect();
         for (kind, decl, how) in macros {
-            let def = MacroDef { kind, decl, native: native.remove(&decl) };
+            let def = MacroDef { kind, decl, native: native.remove(&decl), toolchain: false };
             match how {
                 Kind::Global => self.fs.interface.macros.push((None, def.clone())),
                 Kind::Scoped(ns) => self.fs.interface.macros.push((Some(ns), def.clone())),
                 Kind::Local => {}
             }
-            self.fs.macros.add_macro(how, def);
+            let def = self.fs.macros.add_macro(how, def);
+            self.fs.defined.push(def);
         }
         for (kind, how) in elabs {
             match how {
@@ -1391,7 +1407,7 @@ pub fn last_component(names: &crate::name::Names, n: Name) -> Option<String> {
 
 /// The version of what [`DependencySyntax`] holds and of the reading that
 /// makes it.  A pack made by another version is made again.
-pub const SYNTAX_VERSION: u32 = 4;
+pub const SYNTAX_VERSION: u32 = 5;
 
 /// What reading the sources of an environment's modules gives beyond the
 /// host's record of them: the macros that expand without running code, the
@@ -1402,7 +1418,7 @@ pub const SYNTAX_VERSION: u32 = 4;
 pub struct DependencySyntax {
     /// By module, in import order, each as [`Interface::to_bytes`] makes it;
     /// the modules that add nothing are left out.
-    modules: Vec<(String, Vec<u8>)>,
+    pub modules: Vec<(String, Vec<u8>)>,
 }
 
 /// The totals of reading the sources of an environment's modules.

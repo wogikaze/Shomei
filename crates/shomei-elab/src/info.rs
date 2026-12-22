@@ -711,6 +711,11 @@ pub const CONSTS_FORMAT: u32 = 0xC057_0002;
 /// elaborator whose types differ is refused rather than misread.
 const SCHEMA: u64 = fnv(include_bytes!("info.rs")) ^ fnv(include_bytes!("meta/discr.rs")).rotate_left(1) ^ fnv(include_bytes!("name_set.rs")).rotate_left(2) ^ fnv(include_bytes!("info/flat.rs")).rotate_left(3);
 
+/// The layout of the files [`Info::save`] writes, as a number that changes when the layout does.
+pub fn schema() -> u64 {
+    SCHEMA
+}
+
 const fn fnv(b: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut i = 0;

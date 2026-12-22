@@ -784,113 +784,121 @@ impl Env {
 
     /// The constant of a row; with `hidden`, as a view sees it that does not see its body.
     fn decode(&self, row: &shomei_store::env::ConstRow, hidden: bool) -> Option<Const> {
-        let n: Name = row.name.into();
-        let decl = self.env.decl(row.unit);
-        let axiom = |val: &shomei_store::decl::ConstVal, unsafe_: bool| Const {
+        const_of_decl(&self.env.decl(row.unit), row.name.into(), hidden)
+    }
+}
+
+/// The constant `n` of the declaration `decl`; with `hidden`, as a view sees it that does not see its body.
+pub fn const_of_decl(decl: &Decl, n: Name, hidden: bool) -> Option<Const> {
+    let axiom = |val: &shomei_store::decl::ConstVal, unsafe_: bool| Const {
+        name: val.name.into(),
+        lparams: names(&val.lparams),
+        ty: val.ty.into(),
+        kind: Kind::Axiom,
+        unsafe_,
+    };
+    Some(match decl {
+        Decl::Axiom { val, is_unsafe } => axiom(val, *is_unsafe),
+        // A definition whose body the view does not see is an axiom to it.
+        Decl::Def { val, safety, .. } if hidden => axiom(val, matches!(safety, Safety::Unsafe | Safety::Partial)),
+        Decl::Opaque { val, is_unsafe, .. } if hidden => axiom(val, *is_unsafe),
+        Decl::Thm { val, .. } if hidden => axiom(val, false),
+        Decl::Def { val, value, hints, safety, all } => Const {
             name: val.name.into(),
             lparams: names(&val.lparams),
             ty: val.ty.into(),
-            kind: Kind::Axiom,
-            unsafe_,
-        };
-        Some(match &decl {
-            Decl::Axiom { val, is_unsafe } => axiom(val, *is_unsafe),
-            // A definition whose body the view does not see is an axiom to it.
-            Decl::Def { val, safety, .. } if hidden => axiom(val, matches!(safety, Safety::Unsafe | Safety::Partial)),
-            Decl::Opaque { val, is_unsafe, .. } if hidden => axiom(val, *is_unsafe),
-            Decl::Thm { val, .. } if hidden => axiom(val, false),
-            Decl::Def { val, value, hints, safety, all } => Const {
-                name: val.name.into(),
-                lparams: names(&val.lparams),
-                ty: val.ty.into(),
-                kind: Kind::Def {
-                    value: (*value).into(),
-                    hints: match hints {
-                        StoreHints::Opaque => Hints::Opaque,
-                        StoreHints::Abbrev => Hints::Abbrev,
-                        StoreHints::Regular(h) => Hints::Regular(*h),
-                    },
-                    all: block(val.name, all),
-                    partial: *safety == Safety::Partial,
+            kind: Kind::Def {
+                value: (*value).into(),
+                hints: match hints {
+                    StoreHints::Opaque => Hints::Opaque,
+                    StoreHints::Abbrev => Hints::Abbrev,
+                    StoreHints::Regular(h) => Hints::Regular(*h),
                 },
-                unsafe_: *safety == Safety::Unsafe,
+                all: block(val.name, all),
+                partial: *safety == Safety::Partial,
             },
-            Decl::Thm { val, value, all } => Const {
-                name: val.name.into(),
-                lparams: names(&val.lparams),
-                ty: val.ty.into(),
-                kind: Kind::Thm { value: value.map_or(LazyExpr::absent(), |v| LazyExpr::ready(Expr::from(v))), all: block(val.name, all) },
-                unsafe_: false,
-            },
-            Decl::Opaque { val, value, is_unsafe, all } => Const {
-                name: val.name.into(),
-                lparams: names(&val.lparams),
-                ty: val.ty.into(),
-                kind: Kind::Opaque { value: (*value).into(), all: block(val.name, all) },
-                unsafe_: *is_unsafe,
-            },
-            Decl::Quot { val, kind } => Const {
-                name: val.name.into(),
-                lparams: names(&val.lparams),
-                ty: val.ty.into(),
-                kind: Kind::Quot(match kind {
-                    QuotKind::Type => 0,
-                    QuotKind::Ctor => 1,
-                    QuotKind::Lift => 2,
-                    QuotKind::Ind => 3,
-                }),
-                unsafe_: false,
-            },
-            Decl::Inductive { types, ctors, recs } => {
-                if let Some(t) = types.iter().find(|t| t.val.name == n.id()) {
-                    Const {
-                        name: n,
-                        lparams: names(&t.val.lparams),
-                        ty: t.val.ty.into(),
-                        kind: Kind::Induct {
-                            nparams: t.num_params,
-                            nindices: t.num_indices,
-                            all: names(&t.all),
-                            ctors: names(&t.ctors),
-                            is_rec: t.is_rec,
-                            reflexive: t.is_reflexive,
-                            nnested: t.num_nested,
-                        },
-                        unsafe_: t.is_unsafe,
-                    }
-                } else if let Some(c) = ctors.iter().find(|c| c.val.name == n.id()) {
-                    Const {
-                        name: n,
-                        lparams: names(&c.val.lparams),
-                        ty: c.val.ty.into(),
-                        kind: Kind::Ctor { induct: c.induct.into(), cidx: c.cidx, nparams: c.num_params, nfields: c.num_fields },
-                        unsafe_: c.is_unsafe,
-                    }
-                } else {
-                    let r = recs.iter().find(|r| r.val.name == n.id())?;
-                    Const {
-                        name: n,
-                        lparams: names(&r.val.lparams),
-                        ty: r.val.ty.into(),
-                        kind: Kind::Rec {
-                            all: names(&r.all),
-                            nparams: r.num_params,
-                            nindices: r.num_indices,
-                            nmotives: r.num_motives,
-                            nminors: r.num_minors,
-                            rules: r
-                                .rules
-                                .iter()
-                                .map(|rule| RecRule { ctor: rule.ctor.into(), nfields: rule.nfields, rhs: rule.rhs.into() })
-                                .collect(),
-                            k: r.k,
-                        },
-                        unsafe_: r.is_unsafe,
-                    }
+            unsafe_: *safety == Safety::Unsafe,
+        },
+        Decl::Thm { val, value, all } => Const {
+            name: val.name.into(),
+            lparams: names(&val.lparams),
+            ty: val.ty.into(),
+            kind: Kind::Thm { value: value.map_or(LazyExpr::absent(), |v| LazyExpr::ready(Expr::from(v))), all: block(val.name, all) },
+            unsafe_: false,
+        },
+        Decl::Opaque { val, value, is_unsafe, all } => Const {
+            name: val.name.into(),
+            lparams: names(&val.lparams),
+            ty: val.ty.into(),
+            kind: Kind::Opaque { value: (*value).into(), all: block(val.name, all) },
+            unsafe_: *is_unsafe,
+        },
+        Decl::Quot { val, kind } => Const {
+            name: val.name.into(),
+            lparams: names(&val.lparams),
+            ty: val.ty.into(),
+            kind: Kind::Quot(match kind {
+                QuotKind::Type => 0,
+                QuotKind::Ctor => 1,
+                QuotKind::Lift => 2,
+                QuotKind::Ind => 3,
+            }),
+            unsafe_: false,
+        },
+        Decl::Inductive { types, ctors, recs } => {
+            if let Some(t) = types.iter().find(|t| t.val.name == n.id()) {
+                Const {
+                    name: n,
+                    lparams: names(&t.val.lparams),
+                    ty: t.val.ty.into(),
+                    kind: Kind::Induct {
+                        nparams: t.num_params,
+                        nindices: t.num_indices,
+                        all: names(&t.all),
+                        ctors: names(&t.ctors),
+                        is_rec: t.is_rec,
+                        reflexive: t.is_reflexive,
+                        nnested: t.num_nested,
+                    },
+                    unsafe_: t.is_unsafe,
+                }
+            } else if let Some(c) = ctors.iter().find(|c| c.val.name == n.id()) {
+                Const {
+                    name: n,
+                    lparams: names(&c.val.lparams),
+                    ty: c.val.ty.into(),
+                    kind: Kind::Ctor { induct: c.induct.into(), cidx: c.cidx, nparams: c.num_params, nfields: c.num_fields },
+                    unsafe_: c.is_unsafe,
+                }
+            } else {
+                let r = recs.iter().find(|r| r.val.name == n.id())?;
+                Const {
+                    name: n,
+                    lparams: names(&r.val.lparams),
+                    ty: r.val.ty.into(),
+                    kind: Kind::Rec {
+                        all: names(&r.all),
+                        nparams: r.num_params,
+                        nindices: r.num_indices,
+                        nmotives: r.num_motives,
+                        nminors: r.num_minors,
+                        rules: r
+                            .rules
+                            .iter()
+                            .map(|rule| RecRule { ctor: rule.ctor.into(), nfields: rule.nfields, rhs: rule.rhs.into() })
+                            .collect(),
+                        k: r.k,
+                    },
+                    unsafe_: r.is_unsafe,
                 }
             }
-        })
-    }
+        }
+    })
+}
+
+/// The constants the declaration `decl` declares, in the order the kernel takes them.
+pub fn consts_of_decl(decl: &Decl) -> Vec<Const> {
+    decl.consts().iter().filter_map(|c| const_of_decl(decl, c.name.into(), false)).collect()
 }
 
 /// Names, levels and terms together (leap-elab's `Store`), with what the

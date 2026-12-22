@@ -15,3 +15,4 @@ memchr.workspace = true
 rustc-hash.workspace = true
 susz.workspace = true
 sha2.workspace = true
+serde_json = "1"

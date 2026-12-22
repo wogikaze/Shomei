@@ -254,10 +254,6 @@ impl<C: Core> Elab<C> {
         AttrTime::AfterTypeChecking
     }
 
-    /// Like `lean_builtin_command`, converting `Syntax` through the cached top-level command syntax so the subsequent frontend linter pass reuses the same Lean syntax .
-    pub(in crate::elab) fn lean_builtin_command_syntax(&mut self, decl: &str, label: &str, _core_tactic: bool, _stx: &crate::syntax::Syntax) -> R<()> {
-        Err(unsupported(format!("the command elaborator `{decl}` ({label})")))
-    }
 
     /// Run an interpreted builtin command on the native environment and retain its extension entries.
     pub(in crate::elab) fn lean_builtin_command(&mut self, decl: &str, label: &str, _core_tactic: bool, _stx: &crate::parse::stx::Stx) -> R<()> {
@@ -312,10 +308,6 @@ impl<C: Core> Elab<C> {
         None
     }
 
-    /// Lean's `elabCommand` on a command whose kind has macros or command elaborators that dependencies declare, else Lean's own for a kind the native elaborator does .
-    pub(in crate::elab) fn lean_meta_command(&mut self, _stx: &crate::parse::stx::Stx) -> Option<R<()>> {
-        None
-    }
 
     /// Lean's `compileDecls` on the definitions the command compiles (`compile_queue`), now in the environment: in a file build, which runs their code; a corpus run ga.
     pub(in crate::elab) fn lean_meta_compile(&mut self) -> R<()> {
