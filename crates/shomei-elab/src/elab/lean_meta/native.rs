@@ -610,7 +610,11 @@ impl<C: Core> Elab<C> {
             Ok(TacticMacros::Failed(first)) => Err(first.raise()),
             Ok(TacticMacros::None) => {
                 let kind = self.m.st_ref().names.display(stx.kind()).to_string();
-                Err(unsupported(format!("the tactic `{kind}`")))
+                // The tactics of libraries that Shomei has its own version of.
+                match kind.as_str() {
+                    "Mathlib.Tactic.tacticSimp_rw___" => self.tac_simp_rw(stx, goals),
+                    _ => Err(unsupported(format!("the tactic `{kind}`"))),
+                }
             }
             Err(e) => Err(e),
         })
@@ -632,6 +636,12 @@ impl<C: Core> Elab<C> {
         let crate::syntax::Node::Node(kind, _) = &*stx.0 else { return Ok(TacticMacros::None) };
         let kind = *kind;
         let defs = syntax_view().map(|view| view.macros(kind)).unwrap_or_default();
+        // A macro of a library whose definition is code, which Shomei has its own version of: taken when the
+        // macro is the only one of its kind (a project that adds its own rules has changed the tactic).
+        if defs.len() == 1 && finished(&defs[0]).native.is_none() && self.m.st_ref().names.display(kind) == "Batteries.Tactic.byContra" {
+            self.tac_by_contra(stx, goals)?;
+            return Ok(TacticMacros::Done);
+        }
         let null = self.m.st().names.of("null");
         let mut first: Option<crate::meta::Caught> = None;
         let mut tried = false;

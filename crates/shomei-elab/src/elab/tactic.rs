@@ -2473,6 +2473,57 @@ impl<C: Core> Elab<C> {
         self.with_rw_rules(stx, rules, goals, |me, rule, symm, gs| me.rewrite_at(rule, symm, loc, cfg, gs))
     }
 
+    /// Mathlib's `simp_rw cfg [rules] (at loc)?` (`Mathlib/Tactic/SimpRw.lean`): on the main goal alone, `simp cfg
+    /// (failIfUnchanged := false) only loc`, then for each rule `simp cfg only [rule] loc`.  The syntax of each
+    /// `simp` is the one the elaborator's quotations make: the token at the place of `simp_rw`, then of the rule.
+    pub(in crate::elab) fn tac_simp_rw(&mut self, stx: &Syntax, goals: &mut Goals) -> R<()> {
+        let g = self.main_goal(goals)?;
+        let mut main = vec![g];
+        let (token, cfg, rules, loc) = (stx.arg(0), stx.arg(1), stx.arg(2), stx.arg(3));
+        let null = self.k.null;
+        let simp_kind = self.k.tactic_simp;
+        let none = || Syntax::node(null, vec![]);
+        // `tk%$ref`: the token at the place of `ref`, which counts as its own (`canonical := true`).
+        let token_at = |text: &str, of: &Syntax| match (of.head_pos(), of.tail_end()) {
+            (Some(pos), Some(end)) => Syntax(Syntax::atom(text).0, crate::syntax::Info::Synth { pos, end, canonical: true }),
+            _ => Syntax::atom(text),
+        };
+        let quoted = stx.synth_info();
+        let only = Syntax::node(null, vec![Syntax::atom("only").quoted_at(quoted)]);
+        // `simp%$s $[$(getConfigItems cfg)]* (failIfUnchanged := false) only $(g)?`
+        let first = {
+            let mut items: Vec<Syntax> = if cfg.kind() == self.k.opt_config { cfg.arg(0).args().to_vec() } else { Vec::new() };
+            let field = Syntax::ident(self.m.n("failIfUnchanged")).quoted_at(quoted);
+            items.push(Syntax::node(self.k.neg_config_item, vec![Syntax::atom("-").quoted_at(quoted), field]).quoted_at(quoted));
+            let cfg = Syntax::node(self.k.opt_config, vec![Syntax::node(null, items)]).quoted_at(quoted);
+            Syntax::node(simp_kind, vec![token_at("simp", &token), cfg, none(), only.clone(), none(), loc.clone()]).quoted_at(quoted)
+        };
+        self.eval_tactic(&first, &mut main)?;
+        // `withSimpRWRulesSeq`: the state at `[`, then each rule with its separator.
+        let kind = stx.kind();
+        self.with_tactic_info(&rules.arg(0), kind, &mut main, |_, _| Ok(()))?;
+        for pair in rules.arg(1).args().chunks(2) {
+            let rule = &pair[0];
+            let sep = pair.get(1).cloned().unwrap_or_else(Syntax::missing);
+            let span = Syntax::node(null, vec![rule.clone(), sep]);
+            self.with_tactic_info(&span, kind, &mut main, |me, gs| {
+                me.with_ref(rule, |me| {
+                    let term = rule.arg(1);
+                    // Quoted under `withRef rule`.
+                    let quoted = rule.synth_info();
+                    let only = Syntax::node(null, vec![Syntax::atom("only").quoted_at(quoted)]);
+                    let backwards = if rule.arg(0).nargs() > 0 { Syntax::node(null, vec![Syntax::atom("←").quoted_at(quoted)]) } else { Syntax::node(null, vec![]) };
+                    let lemma = Syntax::node(me.k.simp_lemma, vec![Syntax::node(null, vec![]), backwards, term.clone()]).quoted_at(quoted);
+                    let args = Syntax::node(null, vec![Syntax::atom("[").quoted_at(quoted), Syntax::node(null, vec![lemma]), Syntax::atom("]").quoted_at(quoted)]);
+                    let simp = Syntax::node(simp_kind, vec![token_at("simp", &term), cfg.clone(), Syntax::node(null, vec![]), only.clone(), args, loc.clone()]).quoted_at(quoted);
+                    me.eval_tactic(&simp, gs)
+                })
+            })?;
+        }
+        goals.splice(0..1, main);
+        Ok(())
+    }
+
     /// Lean's `withRWRulesSeq`: `one` on each rule of `rules` in turn, a definition's name by the
     /// first of its equation lemmas that succeeds.
     pub(super) fn with_rw_rules(&mut self, tactic: &Syntax, rules: &Syntax, goals: &mut Goals, mut one: impl FnMut(&mut Self, &Syntax, bool, &mut Goals) -> R<()>) -> R<()> {

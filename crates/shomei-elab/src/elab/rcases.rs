@@ -420,6 +420,48 @@ impl<C: Core> Elab<C> {
         Ok(())
     }
 
+    /// Batteries' `by_contra pat? (: ty)?` (`Batteries/Tactic/Init.lean`): `by_contra_core`, then `rintro (pat) : ty`
+    /// with `this` for a pattern left out.  `by_contra_core` is `first | guard_target = Not _; change _ → False |
+    /// refine @Decidable.byContradiction _ _ ?_ | refine @Classical.byContradiction _ ?_`: a negation `¬q` becomes
+    /// `q → False`, another target `p` becomes `¬p → False`, by the instance of `Decidable p` when there is one.
+    pub(in crate::elab) fn tac_by_contra(&mut self, stx: &Syntax, goals: &mut Goals) -> R<()> {
+        let g = self.main_goal_pub(goals)?;
+        let target = self.goal_type(g);
+        let fls = self.mk_const_app("False", &[], &[]);
+        // `guard_target = Not _`: the target is a negation at reducible transparency.
+        let saved = self.m.save();
+        let prop = self.m.st().sort(crate::level::LevelStore::ZERO);
+        let q = self.m.new_mvar(prop, MKind::Natural);
+        let negation = self.mk_const_app("Not", &[], &[q]);
+        let negated = self.m.with_transparency(crate::meta::Transparency::Reducible, |m| m.is_def_eq(target, negation))?;
+        let ng = if negated {
+            let q = self.m.instantiate_mvars(q);
+            let arrow = self.mk_arrow(q, fls)?;
+            self.replace_target_def_eq(g, arrow)?
+        } else {
+            self.m.restore(saved);
+            let not_target = self.mk_const_app("Not", &[], &[target]);
+            let hyp = self.mk_arrow(not_target, fls)?;
+            let new = self.new_goal_of(g, hyp);
+            let decidable = self.mk_const_app("Decidable", &[], &[target]);
+            let value = match self.m.synth_instance(decidable)? {
+                Some(inst) => self.mk_const_app("Decidable.byContradiction", &[], &[target, inst, new]),
+                None => self.mk_const_app("Classical.byContradiction", &[], &[target, new]),
+            };
+            self.m.assign(g, value);
+            self.mvar_id(new)
+        };
+        let pat = match stx.arg(1).nargs() {
+            0 => Pat::One(self.m.n("this")),
+            _ => self.parse_pat(&stx.arg(1).arg(0))?,
+        };
+        let pat = Pat::Paren(Box::new(pat));
+        let pat = if stx.arg(2).nargs() > 0 { Pat::Typed(Box::new(pat), stx.arg(2).arg(1), None) } else { pat };
+        let gs = self.rintro(ng, &[pat])?;
+        goals.splice(0..1, gs);
+        Ok(())
+    }
+
     /// Lean's `RCases.rintro`: the patterns introduced in turn on each goal, in one `withSynthesize`, whose final
     /// synthesis also settles the postponed universe constraints.
     pub(super) fn rintro(&mut self, g: u32, pats: &[Pat]) -> R<Goals> {

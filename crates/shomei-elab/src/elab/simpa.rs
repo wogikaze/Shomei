@@ -43,7 +43,10 @@ impl<C: Core> Elab<C> {
     fn simpa_goal(&mut self, stx: &Syntax, initial: &ElabSaved<C>, ctx: &mut SimpCtx, g: u32, using: Option<&(Syntax, Syntax)>, reducible: bool, goals: &mut Goals) -> R<SimpStats> {
         // The nested tactic spans the keyword through `using`, and displays just the target simplification.
         let info = using.filter(|_| self.info.enabled).map(|(using_tk, _)| {
-            let span = Syntax::node(self.k.null, vec![stx.arg(0), using_tk.clone()]);
+            // `simpa … using! e` runs as `simpa … using e`, whose `using` the elaborator's quotation makes: it has
+            // the place of the whole tactic and none of its own.
+            let using_tk = if stx.kind() == self.k.tactic_simpa_using_bang { Syntax::atom("using").quoted_at(stx.synth_info()) } else { using_tk.clone() };
+            let span = Syntax::node(self.k.null, vec![stx.arg(0), using_tk]);
             let before = crate::tactic_dump::selected(&span).then(|| crate::tactic_dump::goals(self, &[g]));
             let state = super::info_tree::TacticState::capture(&mut self.m, vec![g]);
             (span, state, before)
