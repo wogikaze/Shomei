@@ -52,7 +52,12 @@ Options:
                         modules of the dependencies are taken from the host
   --fuel N              The kernel's budget for one declaration
   --timeout SECONDS     The limit for one run of the host
-  --no-reuse            Ask the host again even when its files are current
+  --no-reuse            Ask the host again even when its files are current, and
+                        process every module again
+  --module-stage        Take every module whole from the host (what a host that
+                        writes no elaboration data, such as Leap, gives anyway)
+  --optimistic          Elaborate each file once before the host's part of it
+                        is taken up, and keep what stands
   --no-check            (env build) Do not check the dependencies with the kernel
   --format FORMAT       (export) ndjson or susz (default: by the file name)
   --verify              (export) Check the written file with the kernel as a whole
@@ -93,6 +98,8 @@ struct Args {
     fuel: Option<usize>,
     timeout: Option<Duration>,
     no_reuse: bool,
+    module_stage: bool,
+    optimistic: bool,
     no_check: bool,
     jobs: Option<usize>,
     verify: bool,
@@ -171,6 +178,8 @@ fn parse(raw: &[String]) -> Result<Args, Failure> {
                 args.timeout = Some(Duration::from_secs(seconds));
             }
             "--no-reuse" => args.no_reuse = true,
+            "--module-stage" => args.module_stage = true,
+            "--optimistic" => args.optimistic = true,
             "--no-check" => args.no_check = true,
             "--verify" => args.verify = true,
             "--json" => args.json = true,
@@ -206,6 +215,9 @@ fn project_options(args: &Args, targets: &[String]) -> ProjectOptions {
         pack_roots: args.pack_roots.clone(),
         pack: args.pack.clone(),
         reuse_exports: !args.no_reuse,
+        reuse_modules: !args.no_reuse,
+        stages: !args.module_stage,
+        optimistic: args.optimistic,
         kernel: args.kernel.unwrap_or_default(),
         fuel: args.fuel,
         ..ProjectOptions::default()

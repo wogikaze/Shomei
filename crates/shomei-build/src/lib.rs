@@ -3,6 +3,7 @@
 //! environment out, comparing environments, and measuring all of it.
 
 pub mod diff;
+pub mod display;
 pub mod export;
 pub mod kernel;
 pub mod measure;
@@ -12,6 +13,7 @@ pub mod elab_data;
 pub mod read;
 pub mod rejections;
 pub mod statements;
+pub mod stub;
 
 pub use pack_build::{PackOptions, PackReport, build_pack};
 pub use project::{ProjectOptions, ProjectReport, check_project};

@@ -225,6 +225,7 @@ impl crate::parse::eval::NsScope for NsView<'_> {
             .collect()
     }
     fn is_namespace(&self, n: Name) -> bool {
+        crate::reads::namespace(n);
         self.namespaces.contains(&n) || self.file.contains(&n)
     }
 }
@@ -3540,6 +3541,7 @@ impl<C: Core> Elab<C> {
 
     /// Lean's `isNamespace`: a namespace of the imports, or one this file registered.
     pub fn is_namespace(&self, n: Name) -> bool {
+        crate::reads::namespace(n);
         self.m.info().namespaces.contains(&n) || self.file_namespaces.contains(&n)
     }
 

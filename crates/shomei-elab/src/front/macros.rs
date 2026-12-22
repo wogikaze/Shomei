@@ -46,6 +46,13 @@ impl std::fmt::Debug for Snapshot {
     }
 }
 
+impl Snapshot {
+    /// The macro in force for each kind that has one: the newest.
+    pub fn newest(&self) -> impl Iterator<Item = &Rc<MacroDef>> {
+        self.macros.values().filter_map(|defs| defs.last())
+    }
+}
+
 impl crate::elab::lean_meta::SyntaxView for Snapshot {
     fn macros(&self, kind: Name) -> Vec<Rc<MacroDef>> {
         self.macros.get(&kind).map(|v| v.iter().rev().cloned().collect()).unwrap_or_default()

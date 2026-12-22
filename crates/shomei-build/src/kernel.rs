@@ -397,6 +397,16 @@ impl Checker {
         self.held.clear();
     }
 
+    /// The module being processed was added to the environment's tables
+    /// without any of it being checked here (an earlier run checked it):
+    /// its declarations are units like the dependencies', registered when
+    /// something mentions them.
+    pub fn module_reused(&mut self) {
+        self.pending.clear();
+        self.pending_names.clear();
+        self.held.clear();
+    }
+
     /// The bundles the session holds, and the units and pending
     /// declarations this checker takes it to hold.
     pub fn sizes(&self) -> (usize, usize, usize) {

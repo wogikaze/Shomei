@@ -1,0 +1,143 @@
+//! M1.4 gate (`roadmap/milestones.md`): terms written out read back as
+//! the terms they are.
+//!
+//! The statements of theorems and parts of them are written in the form
+//! that is meant to read back, read back, and marked when what comes out
+//! is the term.  A marked text is read by a second reader, which must find
+//! the same term.  What is measured is the share of texts that are marked
+//! (premise V12).
+//!
+//! The official Lean toolchain is required: it builds the projects.
+
+use shomei_build::{
+    ProjectOptions, check_project,
+    display::{DisplayReport, check_display},
+    project::KernelPolicy,
+    statements::StatementOptions,
+};
+use shomei_host::{Host, HostKind, Workspace};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+const TIMEOUT: Duration = Duration::from_secs(4 * 3600);
+
+fn required() -> bool {
+    std::env::var_os("SHOMEI_REQUIRE_GATES").is_some()
+}
+
+fn host() -> Option<Host> {
+    match Host::discover(Some(HostKind::Lean)) {
+        Ok(host) => Some(host),
+        Err(e) => {
+            assert!(!required(), "the official Lean toolchain is required: {e}");
+            eprintln!("[display] NOT RUN: {e}");
+            None
+        }
+    }
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).unwrap();
+        }
+    }
+}
+
+fn show(what: &str, report: &DisplayReport) {
+    println!("[display] {what}: {}", report.summary());
+    let mut reasons: Vec<(&String, &usize)> = report.reasons.iter().collect();
+    reasons.sort_by(|a, b| b.1.cmp(a.1));
+    for (reason, count) in reasons.iter().take(12) {
+        println!("[display] {what}: {count:6} × not marked: {reason}");
+    }
+    for violation in report.violations.iter().take(10) {
+        println!("[display] {what}: VIOLATION {violation}");
+    }
+}
+
+/// The statements of a small project and their parts read back.
+#[test]
+fn statements_written_out_read_back() {
+    let Some(host) = host() else { return };
+    let dir = std::env::temp_dir().join(format!("shomei-m14-display-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/statements"), &dir);
+    let ws = Workspace::resolve(&dir, &host.lean).unwrap();
+    check_project(&host, &ws, &ProjectOptions { kernel: KernelPolicy::Skip, ..ProjectOptions::default() }).unwrap();
+    let report = check_display(&host, &ws, &StatementOptions { timeout: TIMEOUT, ..StatementOptions::default() }, 6).unwrap();
+    show("fixture", &report);
+    assert!(report.violations.is_empty(), "a marked text did not read back as its term");
+    assert!(report.statements >= 45, "{}", report.statements);
+    assert!(report.statements_marked * 10 >= report.statements * 8, "{} of {} statements read back", report.statements_marked, report.statements);
+    assert!(report.parts_marked * 10 >= report.parts * 8, "{} of {} parts read back", report.parts_marked, report.parts);
+    // For a reader: declared notations are written as notations, implicit arguments are left out.
+    let readable = |name: &str| report.readable.iter().find(|(n, _)| n == name).map(|(_, text)| text.as_str()).unwrap_or_else(|| panic!("no statement {name}"));
+    for name in ["add_comm'", "Stm.Point.add_x", "Stm.oplus_x", "and_swap'", "Stm.weight_later"] {
+        println!("[display] fixture: {name} : {}", readable(name));
+    }
+    assert_eq!(readable("add_comm'"), "∀ (a : Nat), ∀ (b : Nat), a + b = b + a");
+    assert_eq!(readable("and_swap'"), "∀ {p : Prop}, ∀ {q : Prop}, p ∧ q → q ∧ p");
+    assert!(readable("Stm.oplus_x").contains("p ⊕ₚ q"), "{}", readable("Stm.oplus_x"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn corpora_dir() -> PathBuf {
+    match std::env::var_os("SHOMEI_CORPORA") {
+        Some(dir) => PathBuf::from(dir),
+        None => PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cache/shomei/corpora"),
+    }
+}
+
+fn corpora() -> Vec<String> {
+    match std::env::var("SHOMEI_CORPUS") {
+        Ok(list) => list.split(',').map(str::to_string).collect(),
+        Err(_) => ["cedar", "con-nf", "pfr", "flt", "pnt"].map(str::to_string).to_vec(),
+    }
+}
+
+fn pack_roots(dir: &Path) -> Option<Vec<String>> {
+    let manifest = std::fs::read_to_string(dir.join("lake-manifest.json")).ok()?;
+    manifest.contains("\"mathlib\"").then(|| vec!["Lean".to_string(), "Mathlib".to_string(), "Std".to_string()])
+}
+
+/// The same over the corpora: no marked text reads back as another term, and the share of marked texts is
+/// reported.
+#[test]
+#[ignore = "writes out and reads back the statements of whole projects; run by scripts/gate.sh M1.4"]
+fn the_statements_of_the_corpora_read_back() {
+    let Some(host) = host() else { return };
+    let (mut statements, mut marked, mut parts, mut parts_marked, mut violations) = (0, 0, 0, 0, 0);
+    for name in corpora() {
+        let dir = corpora_dir().join(&name);
+        if !dir.is_dir() {
+            assert!(!required(), "the corpus {name} is not at {}", dir.display());
+            println!("[display] {name}: NOT RUN: no checkout at {}", dir.display());
+            continue;
+        }
+        let ws = Workspace::resolve(&dir, &host.lean).unwrap();
+        let roots = pack_roots(&dir);
+        check_project(&host, &ws, &ProjectOptions { kernel: KernelPolicy::Skip, stages: false, reuse_modules: false, pack_roots: roots.clone(), timeout: TIMEOUT, ..ProjectOptions::default() }).unwrap();
+        let only = std::env::var("SHOMEI_ONLY").map(|v| v.split(',').map(str::to_string).collect()).unwrap_or_default();
+        let report = check_display(&host, &ws, &StatementOptions { pack_roots: roots, only, timeout: TIMEOUT, ..StatementOptions::default() }, 6).unwrap();
+        show(&name, &report);
+        statements += report.statements;
+        marked += report.statements_marked;
+        parts += report.parts;
+        parts_marked += report.parts_marked;
+        violations += report.violations.len();
+    }
+    println!(
+        "[display] all: {statements} statements, {marked} read back ({:.1} %); {parts} parts, {parts_marked} read back ({:.1} %); {violations} violations",
+        100.0 * marked as f64 / statements.max(1) as f64,
+        100.0 * parts_marked as f64 / parts.max(1) as f64
+    );
+    assert_eq!(violations, 0, "a marked text did not read back as its term");
+}

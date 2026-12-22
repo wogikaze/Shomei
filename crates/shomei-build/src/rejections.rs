@@ -16,8 +16,8 @@
 //!
 //! In both, what is not allowed is a statement that the host has an error for and that Shomei made without one.
 use crate::statements::{
-    HostModule, ModuleWork, Prepared, StatementOptions, StatementReport, Verdict, declared_ident, elaborate_module, first_line, innermost, is_example,
-    is_theorem, kind_name, lean_options, names_it, prepare,
+    HostModule, ModuleWork, Prepared, StatementOptions, StatementReport, Verdict, declared_ident, elaborate_module, first_line, first_pos, innermost,
+    is_example, is_theorem, kind_name, last_end, lean_options, names_it, prepare, span,
 };
 use rustc_hash::FxHashMap;
 use shomei_elab::name::Names;
@@ -158,27 +158,6 @@ impl Draw {
             items.swap(i, j);
         }
     }
-}
-
-/// Where the first token of a tree begins and where its last token ends, in the file.
-fn first_pos(stx: &Stx) -> Option<usize> {
-    match stx {
-        Stx::Missing => None,
-        Stx::Atom(info, _) | Stx::Ident(info, ..) => info.pos().map(|p| p as usize),
-        Stx::Node(_, _, args) => args.iter().find_map(first_pos),
-    }
-}
-
-fn last_end(stx: &Stx) -> Option<usize> {
-    match stx {
-        Stx::Missing => None,
-        Stx::Atom(info, _) | Stx::Ident(info, ..) => info.end().map(|p| p as usize),
-        Stx::Node(_, _, args) => args.iter().rev().find_map(last_end),
-    }
-}
-
-fn span(stx: &Stx) -> Option<(usize, usize)> {
-    Some((first_pos(stx)?, last_end(stx)?))
 }
 
 /// A change to the text of a statement: the bytes `start..end` of the file replaced.
@@ -469,8 +448,10 @@ pub fn check_mutants(host: &Host, workspace: &Workspace, options: &StatementOpti
                         judge: false,
                         marked: Some(MARK),
                         native: false,
+                        holes: false,
+                        optimistic: None,
                     };
-                    elaborate_module(&work, &mut prepared.names, &mut aside)?
+                    elaborate_module(&work, &mut prepared.names, &mut aside)?.macros
                 }
                 None => {
                     let work = ModuleWork {
@@ -484,8 +465,10 @@ pub fn check_mutants(host: &Host, workspace: &Workspace, options: &StatementOpti
                         judge: false,
                         marked: None,
                         native: false,
+                        holes: false,
+                        optimistic: None,
                     };
-                    elaborate_module(&work, &mut prepared.names, &mut aside)?
+                    elaborate_module(&work, &mut prepared.names, &mut aside)?.macros
                 }
             };
             if let Some((mutated, _, placed)) = with_mutants {
@@ -685,7 +668,7 @@ fn official_file(prepared: &mut Prepared, shown: &str, text: &str, messages: &[M
     }
     let name = prepared.names.of(MODULE).id();
     let module = HostModule::empty(name, MODULE.to_string(), parsed.is_module, imports);
-    let work = ModuleWork { env: &prepared.env, info: &prepared.info, module: &module, text, parsed: &parsed, records_bytes: &[], options: &[], judge: true, marked: None, native: true };
+    let work = ModuleWork { env: &prepared.env, info: &prepared.info, module: &module, text, parsed: &parsed, records_bytes: &[], options: &[], judge: true, marked: None, native: true, holes: false, optimistic: None };
     let mut report = StatementReport::default();
     elaborate_module(&work, &mut prepared.names, &mut report)?;
     // Where a line begins, to turn a message's line and column into a place in the file.

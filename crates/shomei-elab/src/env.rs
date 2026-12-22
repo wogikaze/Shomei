@@ -422,6 +422,7 @@ impl Env {
     /// The index of the constant `n` stands for.
     #[inline]
     pub fn index_of(&self, n: Name) -> Option<usize> {
+        crate::reads::name(n);
         if let Some(&i) = self.index.borrow().get(&n) {
             return (i != u32::MAX).then_some(i as usize);
         }
@@ -505,6 +506,7 @@ impl Env {
 
     /// The constant `n`: with a view, as the view sees it.
     pub fn get_eager(&self, n: Name) -> Option<&Const> {
+        crate::reads::name(n);
         if let Some(&i) = self.index.borrow().get(&n) {
             return (i != u32::MAX).then(|| self.at_eager(i as usize));
         }
@@ -533,6 +535,7 @@ impl Env {
     }
 
     pub fn contains(&self, n: Name) -> bool {
+        crate::reads::name(n);
         if let Some(&i) = self.index.borrow().get(&n) {
             return i != u32::MAX;
         }

@@ -83,6 +83,9 @@ pub struct Command {
     /// The macros the command defines, as read: the identifiers of their templates are resolved against the
     /// environment the reader has, which holds none of the file's own declarations.
     pub defined: Vec<Rc<macros::MacroDef>>,
+    /// What is open after the command, as the reader took the `open`s so far (from the text alone): the
+    /// elaborator, which knows every namespace, says whether it took them the same way.
+    pub opens: Rc<Vec<OpenDecl>>,
 }
 
 /// What a file gives its importers to parse with.
@@ -914,7 +917,8 @@ impl Session {
             }
             let end = reading.fe.file.pos;
             let terminal = Frontend::is_terminal(reading.ps, &stx);
-            commands.push(Command { stx, start, end, namespace, notes: first_note..reading.fs.notes.len(), added, syntax, defined });
+            let opens = reading.fs.frame().opens.clone();
+            commands.push(Command { stx, start, end, namespace, notes: first_note..reading.fs.notes.len(), added, syntax, defined, opens });
             if terminal {
                 break;
             }

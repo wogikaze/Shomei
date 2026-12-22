@@ -125,6 +125,19 @@ impl Meter {
         (self.wall, self.cpu, self.instructions) = (wall, cpu, instructions);
     }
 
+    /// End the stage that began at the last call as several: `parts`, each with the time measured for it inside
+    /// the stage, and `rest` with what is left.  (The processor time of a part is taken as its time: the parts
+    /// run on this thread.)
+    pub fn split(&mut self, parts: &[(&'static str, Duration)], rest: &'static str) {
+        self.lap(rest);
+        let whole = self.stages.pop().expect("the stage just ended");
+        let taken: Duration = parts.iter().map(|(_, time)| *time).sum();
+        for &(name, time) in parts {
+            self.stages.push(Stage { name, wall: time, cpu: time.min(whole.cpu), instructions: None });
+        }
+        self.stages.push(Stage { name: rest, wall: whole.wall.saturating_sub(taken), cpu: whole.cpu.saturating_sub(taken), instructions: whole.instructions });
+    }
+
     /// The sum of the stages.
     pub fn total(&self) -> Stage {
         Stage {

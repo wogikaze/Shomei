@@ -1,11 +1,28 @@
 //! Checking a project (`architecture/pipeline.md`, `fallback.md`).
 //!
-//! At this stage of the roadmap Shomei elaborates nothing itself: every
-//! module goes through the module stage of the fallback.  The host builds
-//! the project and writes each module's declarations and auxiliary
-//! information; Shomei checks every declaration with the bundled kernel on
-//! top of the dependencies' pack and adds the module to its environment,
-//! so that the modules downstream see it like a dependency.
+//! The host builds the project and writes each module's declarations and
+//! auxiliary information.  The modules are processed in import order.  Of
+//! each, Shomei elaborates what it can itself, which at this stage of the
+//! roadmap is the statements of theorems: a theorem whose statement Shomei
+//! made takes its proof from the host (the proof-body stage), every other
+//! declaration is the host's (the declaration stage).  With Leap as the
+//! host, which writes no elaboration data, a module is the host's whole
+//! (the module stage).  The bundled kernel checks every declaration on top
+//! of the dependencies' pack, and the module joins the environment, so
+//! that the modules downstream see it like a dependency.
+//!
+//! A theorem's statement that Shomei made is the host's term for term
+//! (`shomei_store::s2`, up to the numbering of hygienic binder names, which
+//! the kernel does not see), so the kernel's check of the host's
+//! declaration is the check of the host's proof against Shomei's
+//! statement.  A statement that is not the host's is recorded as a
+//! discrepancy (a candidate violation of S2), and the declaration is the
+//! host's.
+//!
+//! What was found of a module is kept by the key of what it was processed
+//! from (`toolchain/build-and-cache.md`): its source and what the modules
+//! it imports show.  A module whose key is the same is not elaborated or
+//! checked again.
 
 use crate::{
     kernel::{Checker, Outcome, Refusal, mentioned},
@@ -103,6 +120,16 @@ pub struct ProjectOptions {
     /// Accept proofs that depend on an axiom that trusts the compiler
     /// (`native_decide`, `bv_decide`), recording the dependency (D21).
     pub allow_compiler_trust: bool,
+    /// Take the modules through the stages below the module's (Shomei
+    /// elaborates what it can).  Without it, or with a host that writes no
+    /// elaboration data, every module is the host's whole.
+    pub stages: bool,
+    /// Elaborate each module once before anything of the host's is there
+    /// for it, and keep what stands when the host's part arrives.
+    pub optimistic: bool,
+    /// Keep what is found of each module, and do not process again a
+    /// module whose source and upstream interfaces are the same.
+    pub reuse_modules: bool,
 }
 
 impl Default for ProjectOptions {
@@ -119,6 +146,9 @@ impl Default for ProjectOptions {
             fuel: None,
             allowed_axioms: Vec::new(),
             allow_compiler_trust: false,
+            stages: true,
+            optimistic: false,
+            reuse_modules: true,
         }
     }
 }
@@ -129,6 +159,10 @@ impl Default for ProjectOptions {
 pub enum Origin {
     /// Elaborated by Shomei.
     Own,
+    /// A theorem whose statement Shomei elaborated, with the host's proof.
+    ProofFallback,
+    /// Taken from the host, the declaration alone.
+    DeclFallback,
     /// Taken from the host with its whole module.
     ModuleFallback,
 }
@@ -137,8 +171,14 @@ impl Origin {
     pub fn name(self) -> &'static str {
         match self {
             Origin::Own => "own",
+            Origin::ProofFallback => "proofBody",
+            Origin::DeclFallback => "declaration",
             Origin::ModuleFallback => "module",
         }
+    }
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        [Origin::Own, Origin::ProofFallback, Origin::DeclFallback, Origin::ModuleFallback].into_iter().find(|o| o.name() == name)
     }
 }
 
@@ -180,12 +220,17 @@ pub struct DeclRecord {
     pub name: String,
     pub kind: &'static str,
     pub origin: Origin,
+    /// Why a theorem is the host's whole: what Shomei met in its
+    /// statement.
+    pub reason: Option<String>,
     pub status: Status,
     /// The axioms the declaration depends on, sorted.
     pub axioms: Vec<String>,
     /// Depends on an axiom that trusts the compiler.
     pub compiler_trust: bool,
     pub kernel_time: Duration,
+    /// The time Shomei took to elaborate what it made of the declaration.
+    pub elab_time: Duration,
 }
 
 /// One module of the project.
@@ -197,6 +242,9 @@ pub struct ModuleRecord {
     /// not the project's, and do not count in its totals.
     pub dependency: bool,
     pub uses_module_system: bool,
+    /// What an earlier run found of the module was taken: its source and
+    /// what its imports show are the same.
+    pub reused: bool,
     pub decls: Vec<DeclRecord>,
     /// The time the host reported for building the module, when it built it.
     pub host_time: Option<Duration>,
@@ -212,7 +260,12 @@ pub struct ProjectReport {
     /// Where the host's files the pack is made from are kept.
     pub pack_exports: PathBuf,
     pub kernel: KernelPolicy,
+    /// The modules went through the stages below the module's.
+    pub staged: bool,
     pub modules: Vec<ModuleRecord>,
+    /// Statements Shomei made that are not the host's (candidates for a
+    /// violation of S2): the declarations are the host's.
+    pub discrepancies: Vec<String>,
     /// The stages and what each cost.
     pub stages: Vec<Stage>,
     /// The host's files of an earlier run were used.
@@ -236,6 +289,10 @@ pub struct Totals {
     pub undecided: usize,
     pub unverified: usize,
     pub own: usize,
+    /// By the stage of the fallback each came through.
+    pub proof_body: usize,
+    pub declaration: usize,
+    pub module: usize,
 }
 
 fn quote(s: &str) -> String {
@@ -257,7 +314,12 @@ impl ProjectReport {
                 Status::Undecided(_) => t.undecided += 1,
                 Status::Unverified => t.unverified += 1,
             }
-            t.own += (decl.origin == Origin::Own) as usize;
+            match decl.origin {
+                Origin::Own => t.own += 1,
+                Origin::ProofFallback => t.proof_body += 1,
+                Origin::DeclFallback => t.declaration += 1,
+                Origin::ModuleFallback => t.module += 1,
+            }
         }
         t
     }
@@ -335,10 +397,23 @@ impl ProjectReport {
         let by_time = if t.own == 0 { "0.000000" } else { "null" };
         out.push_str(&format!("\"selfRate\":{{\"byCount\":{rate:.6},\"byTime\":{by_time}}},"));
         out.push_str(&format!(
-            "\"fallback\":{{\"module\":{},\"declaration\":0,\"proofBody\":0,\"partialProof\":0}},",
-            t.decls - t.own
+            "\"fallback\":{{\"module\":{},\"declaration\":{},\"proofBody\":{},\"partialProof\":0}},",
+            t.module, t.declaration, t.proof_body
         ));
-        out.push_str("\"unsupported\":{},\"adoptionMismatches\":0,");
+        // Why theorems are the host's whole, by what Shomei met in their statements.
+        let mut reasons: BTreeMap<&str, usize> = BTreeMap::new();
+        for decl in self.modules.iter().filter(|m| !m.dependency).flat_map(|m| &m.decls) {
+            if let Some(reason) = &decl.reason {
+                *reasons.entry(reason.as_str()).or_default() += 1;
+            }
+        }
+        let reasons: Vec<String> = reasons.iter().map(|(reason, count)| format!("{}:{count}", quote(reason))).collect();
+        out.push_str(&format!("\"unsupported\":{{{}}},\"adoptionMismatches\":{},", reasons.join(","), self.discrepancies.len()));
+        out.push_str(&format!(
+            "\"staged\":{},\"reusedModules\":{},",
+            self.staged,
+            self.modules.iter().filter(|m| m.reused).count()
+        ));
         out.push_str(&format!(
             "\"reusedExports\":{},\"dependencyUnits\":{},\"peakMemoryBytes\":{},",
             self.reused_exports,
@@ -351,10 +426,11 @@ impl ProjectReport {
                 out.push(',');
             }
             out.push_str(&format!(
-                "{{\"name\":{},\"dependency\":{},\"usesModuleSystem\":{},",
+                "{{\"name\":{},\"dependency\":{},\"usesModuleSystem\":{},\"reused\":{},",
                 quote(&module.name),
                 module.dependency,
-                module.uses_module_system
+                module.uses_module_system,
+                module.reused
             ));
             match module.host_time {
                 Some(time) => out.push_str(&format!("\"hostSeconds\":{:.3},", time.as_secs_f64())),
@@ -375,6 +451,10 @@ impl ProjectReport {
                 if let Status::Failed(message) | Status::Disallowed(message) | Status::Undecided(message) = &decl.status {
                     out.push_str(&format!(",\"message\":{}", quote(message)));
                 }
+                if let Some(reason) = &decl.reason {
+                    out.push_str(&format!(",\"reason\":{}", quote(reason)));
+                }
+                out.push_str(&format!(",\"elabSeconds\":{:.6}", decl.elab_time.as_secs_f64()));
                 let axioms: Vec<String> = decl.axioms.iter().map(|a| quote(a)).collect();
                 out.push_str(&format!(
                     ",\"axioms\":[{}],\"compilerTrust\":{},\"kernelSeconds\":{:.6}}}",
@@ -413,9 +493,16 @@ impl ProjectReport {
         let rate = if t.decls == 0 { 0.0 } else { 100.0 * t.own as f64 / t.decls as f64 };
         out.push_str(&format!("self rate: {rate:.1}% of declarations ({} of {})\n", t.own, t.decls));
         out.push_str(&format!(
-            "fallback: module {}, declaration 0, proof body 0, partial proof 0\n",
-            t.decls - t.own
+            "fallback: module {}, declaration {}, proof body {}, partial proof 0\n",
+            t.module, t.declaration, t.proof_body
         ));
+        let reused = self.modules.iter().filter(|m| m.reused).count();
+        if reused > 0 {
+            out.push_str(&format!("{reused} modules as an earlier run found them (same source, same interfaces upstream)\n"));
+        }
+        for discrepancy in &self.discrepancies {
+            out.push_str(&format!("discrepancy: {discrepancy}\n"));
+        }
         let outside: Vec<&ModuleRecord> = self.modules.iter().filter(|m| m.dependency).collect();
         if !outside.is_empty() {
             out.push_str(&format!(
@@ -771,7 +858,15 @@ fn check_on_this_thread(host: &Host, workspace: &Workspace, options: &ProjectOpt
         std::fs::write(&note, &fingerprint).map_err(|e| HostError(format!("{}: {e}", note.display())))?;
         meter.lap("host: export");
     }
-    let Pack { env, info: pack_info, .. } = pack;
+    let pack_path = options.pack.clone().unwrap_or_else(|| location.pack.clone());
+    // With the official Lean as the host, and a pack that carries what elaboration needs, a module goes through
+    // the stages below the module's: Shomei elaborates what it can itself.
+    let staged = options.stages && host.kind == shomei_host::HostKind::Lean && crate::elab_data::is_present(&pack_path, &pack.info);
+    let base_info = match staged {
+        true => Some(crate::elab_data::open(&pack_path, &pack.info)?),
+        false => None,
+    };
+    let Pack { env, info: pack_info, parser, macros, .. } = pack;
     let env = Arc::new(env);
     let store = &env.store;
 
@@ -789,16 +884,16 @@ fn check_on_this_thread(host: &Host, workspace: &Workspace, options: &ProjectOpt
     };
     meter.lap("read: project");
 
-    // The modules that go through the module stage, in import order, each
-    // with the constants the host lists for it.
+    // The modules that are processed, in import order, each with the
+    // constants the host lists for it.
     struct Stage<'l> {
         module: &'l shomei_host::read::ModuleDecls,
         display: String,
         is_dependency: bool,
         entries: Vec<Entry>,
         lists: FxHashSet<NameId>,
-        /// The declarations that become the module's units (indices into the stream).
-        decls: Vec<usize>,
+        /// The declarations that are the module's units (indices into the stream), in the host's order.
+        planned: Vec<usize>,
     }
     let mut stages: Vec<Stage> = Vec::new();
     let mut stage_of_block: FxHashMap<u32, usize> = FxHashMap::default();
@@ -823,18 +918,72 @@ fn check_on_this_thread(host: &Host, workspace: &Workspace, options: &ProjectOpt
             display,
             entries,
             lists,
-            decls: Vec::new(),
+            planned: Vec::new(),
         });
     }
 
-    // The kernel checks every declaration in that order, with the whole
-    // environment in view.  Not with the view of the declaration's module:
-    // Lean lets two modules declare a theorem of the same name and type
-    // with proofs of their own, and of the two the host hands over one,
-    // which need not be the one of the module it is first listed in.  What
-    // the kernel accepts this way is an environment that holds together as
-    // a whole, which is what is claimed of declarations the host made.
-    let everything = View::everything(env.module_count());
+    // The module each declaration is a unit of: where the host wrote it,
+    // unless something it mentions is a unit of a later module, or that
+    // module does not list it.  (Lean lets two modules declare a theorem of
+    // the same name and type with proofs of their own, and of the two the
+    // host hands over one, which need not be the one of the module it is
+    // first listed in.)
+    let mut mentions: Vec<Vec<NameId>> = Vec::with_capacity(stream.len());
+    let mut home_of: FxHashMap<NameId, usize> = FxHashMap::default();
+    for (index, (block, decl)) in stream.iter().enumerate() {
+        let (mut seen, mut names) = (FxHashSet::default(), Vec::new());
+        for e in decl.exprs() {
+            mentioned(&env, e, &mut seen, &mut names);
+        }
+        let mut home = stage_of_block.get(block).copied().unwrap_or(0);
+        for name in &names {
+            if let Some(&other) = home_of.get(name) {
+                home = home.max(other);
+            }
+        }
+        let main = decl.main_name();
+        if !stages.is_empty()
+            && !stages[home].lists.contains(&main)
+            && let Some(lists_it) = (home..stages.len()).find(|&s| stages[s].lists.contains(&main))
+        {
+            home = lists_it;
+        }
+        for constant in decl.consts() {
+            home_of.insert(constant.name, home);
+        }
+        if let Some(stage) = stages.get_mut(home) {
+            stage.planned.push(index);
+        }
+        mentions.push(names);
+    }
+    meter.lap("plan: project declarations");
+
+    // What elaborating the modules needs, when they go through the stages.
+    let mut staging = match base_info {
+        Some(info) => {
+            let loaded = crate::statements::Loaded {
+                env: env.clone(),
+                parser: parser.as_slice(),
+                macros: macros.as_slice(),
+                info,
+                listed: &listed,
+                stream: &stream,
+                private: &private,
+                exported: &exported,
+                exports: &exports,
+            };
+            let prepared = crate::statements::prepare_with(host, workspace, loaded, project.clone(), modules.clone(), options.timeout)?;
+            meter.lap("host: elaboration data");
+            Some(prepared)
+        }
+        None => None,
+    };
+
+    // The kernel checks every declaration with the whole environment in
+    // view, not with the view of the declaration's module (see above: the
+    // proof the host hands over may be another module's).  What the kernel
+    // accepts this way is an environment that holds together as a whole,
+    // which is what is claimed of declarations the host made.
     let mut checker = match options.kernel {
         KernelPolicy::Skip => None,
         _ => {
@@ -849,109 +998,193 @@ fn check_on_this_thread(host: &Host, workspace: &Workspace, options: &ProjectOpt
     let mut failed: FxHashSet<NameId> = FxHashSet::default();
     // The axioms behind the constants declared so far.
     let mut own_axioms: FxHashMap<NameId, Vec<NameId>> = FxHashMap::default();
-    // The module each constant declared so far is a unit of.
-    let mut home_of: FxHashMap<NameId, usize> = FxHashMap::default();
-    let mut verdicts: Vec<(Status, Vec<NameId>, Duration)> = Vec::with_capacity(stream.len());
-    for (index, (block, decl)) in stream.iter().enumerate() {
-        let (mut seen, mut names) = (FxHashSet::default(), Vec::new());
-        for e in decl.exprs() {
-            mentioned(&env, e, &mut seen, &mut names);
-        }
-        // The module the declaration is a unit of: where the host wrote
-        // it, unless something it mentions is a unit of a later module, or
-        // that module does not list it.
-        let mut home = stage_of_block.get(block).copied().unwrap_or(0);
-        for name in &names {
-            if let Some(&other) = home_of.get(name) {
-                home = home.max(other);
-            }
-        }
-        let main = decl.main_name();
-        if !stages[home].lists.contains(&main)
-            && let Some(lists_it) = (home..stages.len()).find(|&s| stages[s].lists.contains(&main))
-        {
-            home = lists_it;
-        }
-        let is_dependency = stages[home].is_dependency;
+    // What each module processed so far shows the modules after it, as a hash.
+    let mut interface_of: FxHashMap<NameId, String> = FxHashMap::default();
+    // The names a module holds whose unit is in a module after it: held once that module is there.
+    let mut holders_waiting: FxHashMap<usize, Vec<(usize, NameId)>> = FxHashMap::default();
+    let artifacts = exports.join("modules");
+    let mut records = Vec::new();
+    let mut module_indices: Vec<u32> = Vec::new();
+    let mut shown_kinds: Vec<Option<FxHashMap<NameId, ConstKind>>> = Vec::new();
+    let mut discrepancies: Vec<String> = Vec::new();
+    let (mut elaboration, mut kernel_work) = (Duration::ZERO, Duration::ZERO);
+    // What Shomei made of the statements of the theorems so far, by name.  (A declaration is a unit of the
+    // module its theorem is written in, or of a later one: see above.)
+    let mut statements: FxHashMap<String, crate::statements::TheoremRecord> = FxHashMap::default();
 
-        let started = Instant::now();
-        // A declaration that builds on one in error is in error, and the
-        // kernel is not asked: it never saw what is missing.
-        let outcome = match names.iter().find(|n| failed.contains(n)) {
-            Some(&broken) => Some(Err(broken)),
-            None => checker.as_mut().map(|checker| Ok(checker.check(&everything, decl))),
+    for position in 0..stages.len() {
+        let stage = &stages[position];
+        let info = &stage.module.info;
+        let text = modules.get(&stage.display).and_then(|path| std::fs::read_to_string(path).ok());
+        let lean = if stage.is_dependency { Vec::new() } else { crate::statements::lean_options(workspace, &stage.display) };
+
+        // What the host registered about the module's declarations, for elaborating it and the modules after it.
+        let records_bytes = match &staging {
+            Some(prepared) => prepared.module(&stage.display).map(|m| prepared.records_bytes(&prepared.modules[m])).unwrap_or_default(),
+            None => Vec::new(),
         };
-        let kernel_time = started.elapsed();
-        let axioms = axioms_of(&env, &everything, decl, &names, &own_axioms);
-        let status = match outcome {
-            None => Status::Unverified,
-            Some(Err(broken)) => {
-                Status::Failed(format!("depends on {}, which is in error", store.names.display(broken)))
+        // The same source and the same declarations of the host over the same interfaces were processed before:
+        // what was found then stands.  (The declarations are in the key whole, proofs too: a verdict of the
+        // kernel is about a term, and is not taken for another.)
+        let key = {
+            let upstream: Vec<(String, String)> = info
+                .imports
+                .iter()
+                .map(|i| (store.names.display(i.module), interface_of.get(&i.module).cloned().unwrap_or_else(|| "pack".into())))
+                .collect();
+            let mut hasher = Sha256::new();
+            let mut writer = shomei_store::ndjson::Writer::new(store);
+            let mut bytes = Vec::new();
+            for &index in &stage.planned {
+                bytes.clear();
+                writer.decl(&stream[index].1, &mut bytes);
+                hasher.update(&bytes);
             }
-            Some(Ok(Outcome::Rejected(message))) => {
-                Status::Failed(format!("the kernel rejects the declaration: {message}"))
-            }
-            Some(Ok(Outcome::Undecided(message))) => Status::Undecided(message),
-            Some(Ok(Outcome::Refused(Refusal::NotVisible(constant)))) => Status::Failed(format!(
-                "the declaration mentions {}, which is not in the environment",
-                store.names.display(constant)
-            )),
-            // A module of the dependencies is held to what the pack's
-            // are: the kernel's verdict.
-            Some(Ok(Outcome::Accepted)) if is_dependency => Status::Checked,
-            Some(Ok(Outcome::Accepted)) => {
-                let is_sorry = |a: &NameId| store.names.display(*a) == "sorryAx";
-                let forbidden = axioms.iter().find(|a| {
-                    let name = store.names.display(**a);
-                    name != "sorryAx"
-                        && !allowed.contains(name.as_str())
-                        && !(options.allow_compiler_trust && is_compiler_trust(&name))
-                });
-                if axioms.iter().any(is_sorry) {
-                    Status::Incomplete
-                } else if let Some(axiom) = forbidden {
-                    Status::Disallowed(format!(
-                        "depends on the axiom {}, which is not allowed",
-                        store.names.display(*axiom)
-                    ))
-                } else {
-                    Status::Checked
+            hasher.update(&records_bytes);
+            module_key(host, &pack_info, options, staged, &lean, text.as_deref(), &hex(hasher.finalize()), &upstream)
+        };
+        let known = match options.reuse_modules {
+            true => Artifact::read(&artifacts, &stage.display, &key),
+            false => None,
+        };
+        let known = known.filter(|a| stage.planned.iter().all(|&i| a.decls.contains_key(&store.names.display(stream[i].1.main_name()))));
+
+        // What Shomei makes of the module itself: the statements of its theorems.
+        let started = Instant::now();
+        let mut reader_interface: Option<Vec<u8>> = None;
+        if let (Some(prepared), Some(text)) = (staging.as_mut(), text.as_deref())
+            && let Some(m) = prepared.module(&stage.display)
+        {
+            let parsed = prepared.session.read(&stage.display, text);
+            let mut interface = parsed.interface.clone();
+            match &known {
+                Some(artifact) => {
+                    // The macros as the elaborator finished them then.
+                    if let Some(bytes) = &artifact.reader_interface {
+                        let then = shomei_elab::front::Interface::from_bytes(&prepared.names, bytes).map_err(HostError)?;
+                        interface.macros = then.macros;
+                    }
+                }
+                None => {
+                    let host_module = &prepared.modules[m];
+                    let judge = !stage.is_dependency;
+                    let before = match options.optimistic && judge {
+                        true => Some(crate::statements::elaborate_with_holes(prepared, host_module, text, &parsed, &lean)?),
+                        false => None,
+                    };
+                    let work = crate::statements::ModuleWork {
+                        env: &prepared.env,
+                        info: &prepared.info,
+                        module: host_module,
+                        text,
+                        parsed: &parsed,
+                        records_bytes: &records_bytes,
+                        options: &lean,
+                        judge,
+                        marked: None,
+                        native: false,
+                        holes: false,
+                        optimistic: before.as_deref(),
+                    };
+                    let mut report = crate::statements::StatementReport::default();
+                    let finished = crate::statements::elaborate_module(&work, &mut prepared.names, &mut report)?.macros;
+                    for (_, def) in &mut interface.macros {
+                        if let Some(done) = finished.get(&def.decl) {
+                            *def = done.clone();
+                        }
+                    }
+                    statements.extend(report.theorems.into_iter().map(|t| (t.name.clone(), t)));
                 }
             }
-        };
-        if matches!(status, Status::Failed(_) | Status::Undecided(_)) {
-            failed.extend(decl.consts().iter().map(|c| c.name));
-        } else {
-            for constant in decl.consts() {
-                own_axioms.insert(constant.name, axioms.clone());
-                home_of.insert(constant.name, home);
-            }
-            stages[home].decls.push(index);
+            reader_interface = Some(interface.to_bytes(&prepared.names, false));
+            prepared.session.add_module(&stage.display, &interface);
         }
-        verdicts.push((status, axioms, kernel_time));
-        // The record goes with the module too, whatever the verdict.
-        if matches!(verdicts[index].0, Status::Failed(_) | Status::Undecided(_)) {
-            stages[home].decls.push(index);
-        }
-    }
-    let dependency_units = checker.as_ref().map_or(0, |c| c.units_loaded);
-    drop(checker);
+        elaboration += started.elapsed();
 
-    // The modules join the environment in import order, each with the
-    // declarations the kernel did not turn down.
-    let mut records = Vec::new();
-    let mut module_indices = Vec::new();
-    let mut shown_kinds: Vec<Option<FxHashMap<NameId, ConstKind>>> = Vec::new();
-    for stage in &stages {
-        let info = &stage.module.info;
-        let mut decl_records = Vec::with_capacity(stage.decls.len());
+        // The kernel, on each declaration that is a unit of the module, in the host's order.
+        let started = Instant::now();
+        let everything = View::everything(env.module_count());
+        let mut decl_records = Vec::with_capacity(stage.planned.len());
         let mut accepted: Vec<Decl> = Vec::new();
         let mut aux_entries = stage.entries.clone();
-        for &index in &stage.decls {
+        let mut written: Vec<(String, Origin, Verdict, Duration, Duration, Option<String>)> = Vec::new();
+        for &index in &stage.planned {
             let decl = &stream[index].1;
-            let (status, axioms, kernel_time) = &verdicts[index];
-            let axiom_names: Vec<String> = axioms.iter().map(|&a| store.names.display(a)).collect();
-            if !matches!(status, Status::Failed(_) | Status::Undecided(_)) {
+            let names = &mentions[index];
+            let name = store.names.display(decl.main_name());
+            let then = known.as_ref().and_then(|a| a.decls.get(&name));
+
+            // Where the declaration comes from: Shomei made the statement of a theorem and the host its proof,
+            // or the host made all of it.
+            let statement = statements.get(&name).filter(|_| matches!(decl, Decl::Thm { .. }));
+            let (origin, elab_time, reason) = match (then, &staging, stage.is_dependency || text.is_none()) {
+                (Some(then), ..) => (then.origin, then.elab_time, then.reason.clone()),
+                (None, None, _) | (None, Some(_), true) => (Origin::ModuleFallback, Duration::ZERO, None),
+                (None, Some(_), false) => match statement.map(|s| (&s.verdict, s.seconds)) {
+                    Some((crate::statements::Verdict::Agrees, seconds)) => (Origin::ProofFallback, Duration::from_secs_f64(seconds), None),
+                    Some((verdict, seconds)) => {
+                        let reason = match verdict {
+                            crate::statements::Verdict::Unsupported(why) => format!("unsupported: {}", crate::statements::first_line(why)),
+                            crate::statements::Verdict::Failed(why) => format!("failed: {}", crate::statements::first_line(why)),
+                            crate::statements::Verdict::Differs(how) => {
+                                discrepancies.push(format!("{}: {name}: the statement Shomei made is not the host's: {}", stage.display, crate::statements::first_line(how)));
+                                "the statement Shomei made is not the host's".to_string()
+                            }
+                            crate::statements::Verdict::NotInHost | crate::statements::Verdict::Agrees => String::new(),
+                        };
+                        (Origin::DeclFallback, Duration::from_secs_f64(seconds), Some(reason))
+                    }
+                    None => (Origin::DeclFallback, Duration::ZERO, None),
+                },
+            };
+
+            let clock = Instant::now();
+            // A declaration that builds on one in error is in error, and the
+            // kernel is not asked: it never saw what is missing.
+            let verdict = match (names.iter().find(|n| failed.contains(n)), then) {
+                (Some(&broken), _) => Verdict::Broken(broken),
+                (None, Some(then)) => then.verdict.clone(),
+                (None, None) => match checker.as_mut().map(|checker| checker.check(&everything, decl)) {
+                    None => Verdict::Unverified,
+                    Some(Outcome::Accepted) => Verdict::Accepted,
+                    Some(Outcome::Rejected(message)) => Verdict::Failed(format!("the kernel rejects the declaration: {message}")),
+                    Some(Outcome::Undecided(message)) => Verdict::Undecided(message),
+                    Some(Outcome::Refused(Refusal::NotVisible(constant))) => {
+                        Verdict::Failed(format!("the declaration mentions {}, which is not in the environment", store.names.display(constant)))
+                    }
+                },
+            };
+            let kernel_time = then.map_or_else(|| clock.elapsed(), |then| then.kernel_time);
+            let axioms = axioms_of(&env, &everything, decl, names, &own_axioms);
+            let status = match &verdict {
+                Verdict::Unverified => Status::Unverified,
+                Verdict::Broken(broken) => Status::Failed(format!("depends on {}, which is in error", store.names.display(*broken))),
+                Verdict::Failed(message) => Status::Failed(message.clone()),
+                Verdict::Undecided(message) => Status::Undecided(message.clone()),
+                // A module of the dependencies is held to what the pack's
+                // are: the kernel's verdict.
+                Verdict::Accepted if stage.is_dependency => Status::Checked,
+                Verdict::Accepted => {
+                    let is_sorry = |a: &NameId| store.names.display(*a) == "sorryAx";
+                    let forbidden = axioms.iter().find(|a| {
+                        let name = store.names.display(**a);
+                        name != "sorryAx" && !allowed.contains(name.as_str()) && !(options.allow_compiler_trust && is_compiler_trust(&name))
+                    });
+                    if axioms.iter().any(is_sorry) {
+                        Status::Incomplete
+                    } else if let Some(axiom) = forbidden {
+                        Status::Disallowed(format!("depends on the axiom {}, which is not allowed", store.names.display(*axiom)))
+                    } else {
+                        Status::Checked
+                    }
+                }
+            };
+            if matches!(status, Status::Failed(_) | Status::Undecided(_)) {
+                failed.extend(decl.consts().iter().map(|c| c.name));
+            } else {
+                for constant in decl.consts() {
+                    own_axioms.insert(constant.name, axioms.clone());
+                }
                 accepted.push(decl.clone());
                 if !axioms.is_empty() {
                     for constant in decl.consts() {
@@ -959,40 +1192,82 @@ fn check_on_this_thread(host: &Host, workspace: &Workspace, options: &ProjectOpt
                     }
                 }
             }
+            let axiom_names: Vec<String> = axioms.iter().map(|&a| store.names.display(a)).collect();
+            // A verdict that is another declaration's doing is found again each time.
+            if !matches!(verdict, Verdict::Broken(_)) {
+                written.push((name.clone(), origin, verdict, kernel_time, elab_time, reason.clone()));
+            }
             decl_records.push(DeclRecord {
-                name: store.names.display(decl.main_name()),
+                name,
                 kind: decl.kind(),
-                origin: Origin::ModuleFallback,
-                status: status.clone(),
+                origin,
+                reason,
+                status,
                 compiler_trust: axiom_names.iter().any(|a| is_compiler_trust(a)),
                 axioms: axiom_names,
-                kernel_time: *kernel_time,
+                kernel_time,
+                elab_time,
             });
         }
+        kernel_work += started.elapsed();
+
+        // The module joins the environment with the declarations the
+        // kernel did not turn down.
         let shown = info.is_module.then(|| entries_of(&exported, info.name));
         let aux = module_aux(info.is_module, aux_entries, shown);
-        shown_kinds.push(aux.exported.clone());
         let added = env.add_module(info.name, info.is_module, &info.imports, &accepted, &aux).map_err(HostError)?;
+        match (&mut checker, &known) {
+            // What the kernel checked just now is in its session.
+            (Some(checker), None) => checker.module_added(added),
+            // What it checked in an earlier run is registered when something mentions it.
+            (Some(checker), Some(_)) => checker.module_reused(),
+            (None, _) => {}
+        }
+        // A module also holds the constants the host lists for it that are
+        // units of another module: the ones Lean makes again wherever they
+        // are referred to, and theorems that several modules declare.
+        for &name in &stage.lists {
+            match home_of.get(&name) {
+                Some(&home) if home < position => env.add_holder(added, name, aux.exported.as_ref()),
+                Some(&home) if home > position => holders_waiting.entry(home).or_default().push((position, name)),
+                _ => {}
+            }
+        }
+        for (holder, name) in holders_waiting.remove(&position).unwrap_or_default() {
+            env.add_holder(module_indices[holder], name, shown_kinds[holder].as_ref());
+        }
+        if let Some(prepared) = staging.as_mut() {
+            shomei_elab::driver::add_module_records(&mut prepared.info, &mut prepared.names, &records_bytes, added, &stage.display);
+        }
+
+        // What the modules after this one see of it, and what was found, for the next run.
+        let interface = {
+            let upstream: Vec<(String, String)> = info
+                .imports
+                .iter()
+                .map(|i| (store.names.display(i.module), interface_of.get(&i.module).cloned().unwrap_or_else(|| "pack".into())))
+                .collect();
+            let lists: BTreeSet<String> = stage.lists.iter().map(|&n| store.names.display(n)).collect();
+            interface_hash(store, info.is_module, &upstream, &accepted, &lists, &stage.entries, &records_bytes, reader_interface.as_deref())
+        };
+        interface_of.insert(info.name, interface.clone());
+        if known.is_none() && options.reuse_modules {
+            Artifact::write(&artifacts, &stage.display, &key, &interface, &written, reader_interface.as_deref())?;
+        }
+        shown_kinds.push(aux.exported.clone());
         module_indices.push(added);
         records.push(ModuleRecord {
             name: stage.display.clone(),
             dependency: stage.is_dependency,
             uses_module_system: info.is_module,
+            reused: known.is_some(),
             decls: decl_records,
             host_time: host_time.get(&stage.display).copied(),
         });
     }
-    // A module also holds the constants the host lists for it that are
-    // units of another module: the ones Lean makes again wherever they are
-    // referred to, and theorems that several modules declare.
-    for (position, stage) in stages.iter().enumerate() {
-        for &name in &stage.lists {
-            if home_of.get(&name) != Some(&position) {
-                env.add_holder(module_indices[position], name, shown_kinds[position].as_ref());
-            }
-        }
-    }
-    meter.lap("kernel: project declarations");
+    let dependency_units = checker.as_ref().map_or(0, |c| c.units_loaded);
+    drop(checker);
+    meter.split(&[("elaborate: statements", elaboration), ("kernel: project declarations", kernel_work)], "project: the rest");
 
     Ok(ProjectReport {
         project: workspace.package.clone(),
@@ -1001,13 +1276,225 @@ fn check_on_this_thread(host: &Host, workspace: &Workspace, options: &ProjectOpt
         roots,
         pack_exports: options.pack_options.exports.clone().unwrap_or(location.exports),
         kernel: options.kernel,
+        staged,
         modules: records,
+        discrepancies,
         stages: meter.stages,
         reused_exports,
         dependency_units,
         env: env.clone(),
         module_indices,
     })
+}
+
+/// What the kernel said of a declaration, apart from what its axioms make of it.
+#[derive(Clone, Debug, PartialEq)]
+enum Verdict {
+    Accepted,
+    Failed(String),
+    Undecided(String),
+    Unverified,
+    /// It mentions a declaration that is in error.
+    Broken(NameId),
+}
+
+/// What was found of a declaration in an earlier run.
+struct Known {
+    origin: Origin,
+    reason: Option<String>,
+    verdict: Verdict,
+    kernel_time: Duration,
+    elab_time: Duration,
+}
+
+/// What an earlier run found of a module (`toolchain/build-and-cache.md`, the module's artifact): kept by the
+/// key of what the module was processed from, so that the same source over the same interfaces is not
+/// processed again.
+struct Artifact {
+    decls: FxHashMap<String, Known>,
+    /// What the module gives its importers to read with, the macros as the elaborator finished them.
+    reader_interface: Option<Vec<u8>>,
+}
+
+impl Artifact {
+    fn paths(dir: &Path, module: &str) -> (PathBuf, PathBuf) {
+        (dir.join(format!("{module}.json")), dir.join(format!("{module}.syntax")))
+    }
+
+    fn read(dir: &Path, module: &str, key: &str) -> Option<Artifact> {
+        let (record, syntax) = Self::paths(dir, module);
+        let value: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(record).ok()?).ok()?;
+        if value.get("key")?.as_str()? != key {
+            return None;
+        }
+        let mut decls = FxHashMap::default();
+        for decl in value.get("declarations")?.as_array()? {
+            let text = |field: &str| decl.get(field).and_then(serde_json::Value::as_str);
+            let seconds = |field: &str| Duration::from_secs_f64(decl.get(field).and_then(serde_json::Value::as_f64).unwrap_or(0.0));
+            let message = || text("message").unwrap_or_default().to_string();
+            let verdict = match text("verdict")? {
+                "accepted" => Verdict::Accepted,
+                "failed" => Verdict::Failed(message()),
+                "undecided" => Verdict::Undecided(message()),
+                "unverified" => Verdict::Unverified,
+                _ => return None,
+            };
+            let origin = Origin::from_name(text("origin")?)?;
+            let known = Known { origin, reason: text("reason").map(str::to_string), verdict, kernel_time: seconds("kernelSeconds"), elab_time: seconds("elabSeconds") };
+            decls.insert(text("name")?.to_string(), known);
+        }
+        let reader_interface = match value.get("syntax")?.as_bool()? {
+            true => Some(std::fs::read(syntax).ok()?),
+            false => None,
+        };
+        Some(Artifact { decls, reader_interface })
+    }
+
+    fn write(
+        dir: &Path,
+        module: &str,
+        key: &str,
+        interface: &str,
+        decls: &[(String, Origin, Verdict, Duration, Duration, Option<String>)],
+        reader_interface: Option<&[u8]>,
+    ) -> Result<()> {
+        let io = |e: std::io::Error| HostError(format!("{}: {e}", dir.display()));
+        std::fs::create_dir_all(dir).map_err(io)?;
+        let (record, syntax) = Self::paths(dir, module);
+        let declarations: Vec<serde_json::Value> = decls
+            .iter()
+            .map(|(name, origin, verdict, kernel_time, elab_time, reason)| {
+                let (verdict, message) = match verdict {
+                    Verdict::Accepted => ("accepted", None),
+                    Verdict::Failed(message) => ("failed", Some(message.as_str())),
+                    Verdict::Undecided(message) => ("undecided", Some(message.as_str())),
+                    Verdict::Unverified | Verdict::Broken(_) => ("unverified", None),
+                };
+                serde_json::json!({
+                    "name": name,
+                    "origin": origin.name(),
+                    "reason": reason,
+                    "verdict": verdict,
+                    "message": message,
+                    "kernelSeconds": kernel_time.as_secs_f64(),
+                    "elabSeconds": elab_time.as_secs_f64(),
+                })
+            })
+            .collect();
+        if let Some(bytes) = reader_interface {
+            std::fs::write(&syntax, bytes).map_err(io)?;
+        }
+        let value = serde_json::json!({ "key": key, "interface": interface, "syntax": reader_interface.is_some(), "declarations": declarations });
+        std::fs::write(&record, value.to_string()).map_err(io)
+    }
+}
+
+fn hex(digest: impl AsRef<[u8]>) -> String {
+    digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The key of what a module is processed from: its source, what the host made of it (`made`, a hash of its
+/// declarations and of what is registered about them), what the modules it imports show (each as the hash of its
+/// interface; `pack` for one of the pack, whose identity is in the key), and what else decides the outcome.
+#[allow(clippy::too_many_arguments)]
+fn module_key(
+    host: &Host,
+    pack: &PackInfo,
+    options: &ProjectOptions,
+    staged: bool,
+    lean: &[(String, String)],
+    text: Option<&str>,
+    made: &str,
+    upstream: &[(String, String)],
+) -> String {
+    let mut hasher = Sha256::new();
+    let mut put = |part: &str| {
+        hasher.update((part.len() as u64).to_le_bytes());
+        hasher.update(part.as_bytes());
+    };
+    put(env!("CARGO_PKG_VERSION"));
+    put(&tool::version_id());
+    put(&tool::elab_meta_version_id());
+    put(host.kind.name());
+    put(&pack.identity_hex());
+    put(options.kernel.name());
+    put(&format!("{:?} {staged}", options.fuel));
+    for (name, value) in lean {
+        put(name);
+        put(value);
+    }
+    put(text.unwrap_or("\0no source"));
+    put(made);
+    for (module, interface) in upstream {
+        put(module);
+        put(interface);
+    }
+    hex(hasher.finalize())
+}
+
+/// What the modules that import a module can tell of it (`toolchain/build-and-cache.md`), as a hash: the names,
+/// kinds and types of its declarations and the values of those that are no theorems (a proof is not seen from
+/// outside), what it registers about them, what it gives to read with, and the same of the modules it imports.
+#[allow(clippy::too_many_arguments)]
+fn interface_hash(
+    store: &Store,
+    uses_module_system: bool,
+    upstream: &[(String, String)],
+    accepted: &[Decl],
+    lists: &BTreeSet<String>,
+    entries: &[Entry],
+    records: &[u8],
+    reader_interface: Option<&[u8]>,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update([uses_module_system as u8]);
+    for (module, interface) in upstream {
+        hasher.update(module.as_bytes());
+        hasher.update(interface.as_bytes());
+    }
+    // The declarations as they are written out, a theorem without its proof.
+    let mut writer = shomei_store::ndjson::Writer::new(store);
+    let mut bytes = Vec::new();
+    for decl in accepted {
+        bytes.clear();
+        hasher.update(decl.kind().as_bytes());
+        match decl {
+            Decl::Thm { val, .. } => writer.decl(&Decl::Axiom { val: val.clone(), is_unsafe: false }, &mut bytes),
+            other => writer.decl(other, &mut bytes),
+        }
+        hasher.update(&bytes);
+    }
+    for name in lists {
+        hasher.update(name.as_bytes());
+        hasher.update([0]);
+    }
+    // What the module shows of its constants to importers, and what is for metaprograms only.
+    for entry in entries {
+        match entry {
+            Entry::Consts { names, kinds } => {
+                for (name, kind) in names.iter().zip(kinds) {
+                    hasher.update(store.names.display(*name).as_bytes());
+                    hasher.update(format!("{kind:?}").as_bytes());
+                }
+            }
+            Entry::Meta(names) => {
+                for name in names {
+                    hasher.update(b"meta ");
+                    hasher.update(store.names.display(*name).as_bytes());
+                }
+            }
+            _ => {}
+        }
+    }
+    // What the host registered about them, but where they are in the file.
+    for line in records.split(|&b| b == b'\n').filter(|line| !line.starts_with(b"{\"declRanges\"")) {
+        hasher.update(line);
+        hasher.update(b"\n");
+    }
+    if let Some(bytes) = reader_interface {
+        hasher.update(bytes);
+    }
+    hex(hasher.finalize())
 }
 
 /// Split a module's entries into what it shows to everyone and to importers.

@@ -60,12 +60,15 @@ pub struct StatementOptions {
     pub exports: Option<PathBuf>,
     /// Only the modules whose names start with one of these are elaborated; the others are taken from the host.
     pub only: Vec<String>,
+    /// Elaborate each file once before anything of the host's is there for it, recording what each command reads,
+    /// and keep what stands when the host's part arrives (`architecture/fallback.md`, the declaration stage).
+    pub optimistic: bool,
     pub timeout: Duration,
 }
 
 impl Default for StatementOptions {
     fn default() -> Self {
-        Self { targets: Vec::new(), pack_roots: None, pack_options: PackOptions::default(), exports: None, only: Vec::new(), timeout: Duration::from_secs(3600) }
+        Self { targets: Vec::new(), pack_roots: None, pack_options: PackOptions::default(), exports: None, only: Vec::new(), optimistic: false, timeout: Duration::from_secs(3600) }
     }
 }
 
@@ -115,6 +118,10 @@ pub struct StatementReport {
     pub taints: Vec<String>,
     /// `local` attributes that only tactics read and that could not be applied.
     pub tactic_attribute_errors: usize,
+    /// With [`StatementOptions::optimistic`]: the theorems whose statements, made before the host's part of the
+    /// file was there, stood when it arrived, and the ones that were made again.
+    pub kept: Vec<String>,
+    pub remade: Vec<String>,
     pub seconds: f64,
 }
 
@@ -293,6 +300,27 @@ fn map_innermost(names: &Names, stx: &Stx, f: &mut dyn FnMut(&Stx) -> Option<Stx
     }
 }
 
+/// Where the first token of a tree begins and where its last token ends, in the file.
+pub(crate) fn first_pos(stx: &Stx) -> Option<usize> {
+    match stx {
+        Stx::Missing => None,
+        Stx::Atom(info, _) | Stx::Ident(info, ..) => info.pos().map(|p| p as usize),
+        Stx::Node(_, _, args) => args.iter().find_map(first_pos),
+    }
+}
+
+pub(crate) fn last_end(stx: &Stx) -> Option<usize> {
+    match stx {
+        Stx::Missing => None,
+        Stx::Atom(info, _) | Stx::Ident(info, ..) => info.end().map(|p| p as usize),
+        Stx::Node(_, _, args) => args.iter().rev().find_map(last_end),
+    }
+}
+
+pub(crate) fn span(stx: &Stx) -> Option<(usize, usize)> {
+    Some((first_pos(stx)?, last_end(stx)?))
+}
+
 /// Whether the command (with nothing around it) declares a theorem.
 pub(crate) fn is_theorem(names: &Names, inner: &Stx) -> bool {
     match kind_name(names, inner).as_str() {
@@ -441,6 +469,11 @@ pub(crate) struct HostModule {
 }
 
 impl HostModule {
+    /// The theorems the host made of the module.
+    pub(crate) fn theorems(&self) -> impl Iterator<Item = &Decl> {
+        self.decls.iter().filter(|d| matches!(d, Decl::Thm { .. }))
+    }
+
     /// A module the host made nothing of: a file that is elaborated with nothing to take up.
     pub(crate) fn empty(name: NameId, display: String, is_module: bool, imports: Vec<shomei_store::aux::Import>) -> Self {
         HostModule { name, display, is_module, imports, decls: Vec::new(), elab_decls: Vec::new(), private: Vec::new(), exported: Vec::new() }
@@ -496,6 +529,13 @@ pub(crate) struct Prepared {
     meta_file: FxHashMap<String, usize>,
 }
 
+impl Prepared {
+    /// The module of that name, among the modules outside the pack.
+    pub(crate) fn module(&self, display: &str) -> Option<usize> {
+        self.modules.iter().position(|m| m.display == display)
+    }
+}
+
 pub(crate) fn prepare(host: &Host, workspace: &Workspace, options: &StatementOptions) -> Result<Prepared> {
     let project = project_modules(workspace, &options.targets)?;
     if project.is_empty() {
@@ -539,6 +579,46 @@ pub(crate) fn prepare(host: &Host, workspace: &Workspace, options: &StatementOpt
     })?;
     let private = read_aux(store, &aux_private)?;
     let exported = read_aux(store, &aux_exported)?;
+    let loaded = Loaded {
+        env: env.clone(),
+        parser: parser.as_slice(),
+        macros: macros.as_slice(),
+        info: base_info,
+        listed: &listed,
+        stream: &stream,
+        private: &private,
+        exported: &exported,
+        exports: &exports,
+    };
+    prepare_with(host, workspace, loaded, project, sources, options.timeout)
+}
+
+/// What a project check has in hand when the statements of its modules are to be elaborated: the pack's
+/// environment with what the pack carries for reading and for elaborating, and the host's files for the modules
+/// outside the pack, as read.
+pub(crate) struct Loaded<'a> {
+    pub(crate) env: Arc<shomei_store::env::Env>,
+    pub(crate) parser: &'a [u8],
+    pub(crate) macros: &'a [u8],
+    pub(crate) info: shomei_elab::info::Info,
+    pub(crate) listed: &'a [shomei_host::read::ModuleDecls],
+    pub(crate) stream: &'a [(u32, Decl)],
+    pub(crate) private: &'a shomei_store::aux::AuxInfo,
+    pub(crate) exported: &'a shomei_store::aux::AuxInfo,
+    /// Where the host's files are: its elaboration data goes there too.
+    pub(crate) exports: &'a std::path::Path,
+}
+
+pub(crate) fn prepare_with(
+    host: &Host,
+    workspace: &Workspace,
+    loaded: Loaded,
+    project: std::collections::BTreeMap<String, PathBuf>,
+    sources: std::collections::BTreeMap<String, PathBuf>,
+    timeout: Duration,
+) -> Result<Prepared> {
+    let Loaded { env, parser, macros, info: base_info, listed, stream, private, exported, exports } = loaded;
+    let store = &env.store;
     let entries_of = |aux: &shomei_store::aux::AuxInfo, name: NameId| -> Vec<Entry> {
         aux.module_index(name).map(|i| aux.entries_of(i).cloned().collect()).unwrap_or_default()
     };
@@ -556,13 +636,13 @@ pub(crate) fn prepare(host: &Host, workspace: &Workspace, options: &StatementOpt
             imports: module.info.imports.clone(),
             decls: Vec::new(),
             elab_decls: Vec::new(),
-            private: entries_of(&private, module.info.name),
-            exported: entries_of(&exported, module.info.name),
+            private: entries_of(private, module.info.name),
+            exported: entries_of(exported, module.info.name),
         });
     }
     for (block, decl) in stream {
-        if let Some(&index) = module_of_block.get(&block) {
-            modules[index].decls.push(decl);
+        if let Some(&index) = module_of_block.get(block) {
+            modules[index].decls.push(decl.clone());
         }
     }
     // What a module lists and another module's block holds.
@@ -604,13 +684,13 @@ pub(crate) fn prepare(host: &Host, workspace: &Workspace, options: &StatementOpt
         let _ = std::fs::remove_dir_all(&meta_dir);
         let names: Vec<String> = modules.iter().map(|m| m.display.clone()).collect();
         let request = ExportRequest { roots: names.clone(), only: Some(names), ..ExportRequest::default() };
-        host.export_elab_meta(workspace, &request, &meta_dir, options.timeout)?;
+        host.export_elab_meta(workspace, &request, &meta_dir, timeout)?;
         std::fs::write(exports.join("elab-meta.ok"), &wanted).map_err(|e| HostError(format!("{}: {e}", exports.display())))?;
     }
     let listed_meta = std::fs::read_to_string(meta_dir.join("modules.txt")).map_err(|e| HostError(format!("{}: {e}", meta_dir.display())))?;
     let meta_file: FxHashMap<String, usize> = listed_meta.lines().enumerate().map(|(i, m)| (m.to_string(), i)).collect();
 
-    let session = Session::of_pack(env.clone(), parser.as_slice(), macros.as_slice()).map_err(HostError)?;
+    let session = Session::of_pack(env.clone(), parser, macros).map_err(HostError)?;
     let names = Names::new(env.clone());
     Ok(Prepared { env, info: base_info, session, names, modules, project, sources, meta_dir, meta_file })
 }
@@ -660,12 +740,30 @@ pub fn check_statements(host: &Host, workspace: &Workspace, options: &StatementO
         if let Some(text) = prepared.sources.get(&module.display).and_then(|path| std::fs::read_to_string(path).ok()) {
             let parsed = prepared.session.read(&module.display, &text);
             let mut interface = parsed.interface.clone();
-            let options = if own { lean_options(workspace, &module.display) } else { Vec::new() };
-            let work = ModuleWork { env: &prepared.env, info: &prepared.info, module, text: &text, parsed: &parsed, records_bytes: &records_bytes, options: &options, judge, marked: None, native: false };
+            let lean = if own { lean_options(workspace, &module.display) } else { Vec::new() };
+            // First with nothing of the host's for the file, when asked: what stands of that is kept.
+            let before = match options.optimistic && judge {
+                true => Some(elaborate_with_holes(&prepared, module, &text, &parsed, &lean)?),
+                false => None,
+            };
+            let work = ModuleWork {
+                env: &prepared.env,
+                info: &prepared.info,
+                module,
+                text: &text,
+                parsed: &parsed,
+                records_bytes: &records_bytes,
+                options: &lean,
+                judge,
+                marked: None,
+                native: false,
+                holes: false,
+                optimistic: before.as_deref(),
+            };
             // A module whose statements are not asked for is elaborated all the same for its scopes: the macros it
             // defines are finished where they are defined.
             let mut aside = StatementReport::default();
-            let finished = elaborate_module(&work, &mut prepared.names, if judge { &mut report } else { &mut aside })?;
+            let finished = elaborate_module(&work, &mut prepared.names, if judge { &mut report } else { &mut aside })?.macros;
             // The modules after this one expand with its macros as the elaborator finished them.
             for (_, def) in &mut interface.macros {
                 if let Some(done) = finished.get(&def.decl) {
@@ -682,6 +780,36 @@ pub fn check_statements(host: &Host, workspace: &Workspace, options: &StatementO
     }
     report.seconds = started.elapsed().as_secs_f64();
     Ok(report)
+}
+
+/// Elaborate a module's file before anything of the host's is there for it: the theorems' statements as far as
+/// they can be made, the declarations of other kinds left as holes.  What each command came to, with what it read.
+pub(crate) fn elaborate_with_holes(
+    prepared: &Prepared,
+    module: &HostModule,
+    text: &str,
+    parsed: &shomei_elab::front::ParsedFile,
+    options: &[(String, String)],
+) -> Result<Vec<Option<Optimistic>>> {
+    let empty = HostModule::empty(module.name, module.display.clone(), module.is_module, module.imports.clone());
+    let work = ModuleWork {
+        env: &prepared.env,
+        info: &prepared.info,
+        module: &empty,
+        text,
+        parsed,
+        records_bytes: &[],
+        options,
+        judge: true,
+        marked: None,
+        native: true,
+        holes: true,
+        optimistic: None,
+    };
+    let mut aside = StatementReport::default();
+    // The names the elaboration makes are the session's: a copy of the table would name them apart.
+    let mut names = Names::new(prepared.env.clone());
+    Ok(elaborate_module(&work, &mut names, &mut aside)?.optimistic)
 }
 
 /// The Lean options the module is built with: those of the library of the project it belongs to.
@@ -718,6 +846,31 @@ pub(crate) struct ModuleWork<'a> {
     /// Nothing of the host's is there to take up: the theorems Shomei makes stay, a declaration of another kind
     /// ends what is Shomei's in the file, and the statement of an `example` is elaborated as a theorem's.
     pub(crate) native: bool,
+    /// With `native`: the declarations of other kinds are holes the host fills later, not the end of what is
+    /// Shomei's; what each command reads is recorded.
+    pub(crate) holes: bool,
+    /// What the commands came to in an elaboration with holes (by command): a statement made there stands here
+    /// when what it read is not among what has arrived since.
+    pub(crate) optimistic: Option<&'a [Option<Optimistic>]>,
+}
+
+/// What a command came to when the file was elaborated before the host's part of it was there.
+#[derive(Clone, Debug)]
+pub(crate) struct Optimistic {
+    reads: shomei_elab::reads::ReadSet,
+    /// It went as it would with everything there, as far as it can tell: no error in a command that changes the
+    /// scope, nothing left out.
+    clean: bool,
+    /// Of a theorem command: the statements made, the errors, what was unsupported, the time taken.
+    theorem: Option<(Vec<Stated>, Vec<String>, Vec<String>, f64)>,
+}
+
+/// What elaborating a module gives besides its report.
+pub(crate) struct Elaborated {
+    /// The macros the module defines, as finished.
+    pub(crate) macros: FxHashMap<Name, shomei_elab::front::macros::MacroDef>,
+    /// With [`ModuleWork::holes`]: what each command came to.
+    pub(crate) optimistic: Vec<Option<Optimistic>>,
 }
 
 /// Where the host's constants and records of a module belong among the module's commands.
@@ -1015,15 +1168,77 @@ struct Run<'a> {
     /// elaborated in (the scope, an attribute in force for the section, the file's syntax), and it was not
     /// followed here.  Such a statement could come out differently without anything going wrong in it (S2).
     tainted: Option<String>,
+    /// With holes: what each command came to.
+    made: Vec<Option<Optimistic>>,
+    /// With holes: the command being worked on left something out (a `local` attribute of a declaration that is
+    /// a hole).
+    left_out: bool,
+    /// What has arrived from the host so far that an elaboration with holes did not have.
+    arrived: shomei_elab::reads::Arrived,
+    /// A command that changes what the commands after it are elaborated in did not go, with holes, as it goes
+    /// now: nothing made with holes after it stands.
+    diverged: bool,
 }
 
 impl<'a> Run<'a> {
     /// Take up what the host made of the command `k` (`None`: of what no command was found for).
     fn adopt(&mut self, stx: &Stx, k: Option<usize>, line: usize) {
+        self.adopt_but(stx, k, line, None)
+    }
+
+    /// [`Run::adopt`]; `same`: a constant that was there with holes just as it arrives now (a theorem whose
+    /// statement was made then), so that what read it then read what is there now.
+    fn adopt_but(&mut self, stx: &Stx, k: Option<usize>, line: usize, same: Option<NameId>) {
+        if self.work.optimistic.is_some() {
+            self.note_arrival(k, same);
+        }
         if let Err(error) = adopt_host(&mut self.elab, self.work, self.placement, k, stx) {
             let error = first_line(&error).to_string();
             self.report.adoption_errors.push(format!("{}: {error}", self.work.module.display));
             self.taint(line, format!("what the host made could not be taken up: {error}"));
+        }
+    }
+
+    /// What the host made of the command `k` joins what has arrived: its constants, the namespaces their names
+    /// make, the classes it registers instances of.
+    fn note_arrival(&mut self, k: Option<usize>, same: Option<NameId>) {
+        let (decls, records) = match k {
+            Some(k) => (&self.placement.decls_of[k], &self.placement.records_of[k]),
+            None => (&self.placement.early_decls, &self.placement.early_records),
+        };
+        let names = self.elab.names();
+        let arrived = &mut self.arrived;
+        let class = |arrived: &mut shomei_elab::reads::Arrived, class: Name| {
+            if arrived.classes.insert(class) {
+                arrived.class_bits.push(shomei_elab::reads::class_bits_of(names.lean_hash(class)));
+            }
+        };
+        for &i in decls {
+            for constant in self.work.module.elab_decls[i].consts() {
+                let name = Name::from(constant.name);
+                if same != Some(constant.name) {
+                    arrived.names.insert(name);
+                }
+                let mut prefix = names.prefix(name);
+                while prefix != Name::ANON {
+                    arrived.namespaces.insert(prefix);
+                    prefix = names.prefix(prefix);
+                }
+            }
+        }
+        for &i in records {
+            let record = &self.placement.records[i];
+            match record {
+                Record::Instance { class: Some(c), .. } | Record::DefaultInstance { class: c, .. } => class(arrived, *c),
+                Record::Instance { class: None, .. } | Record::UnificationHint { .. } => arrived.everything = true,
+                // What only tactics read, and what says of a constant what its declaration says too.
+                Record::SimpThm { .. } | Record::SimpUnfold { .. } | Record::SimpUnfoldThms { .. } | Record::DeclRanges { .. } => continue,
+                Record::Tag(shomei_elab::record::Tag::Defeq | shomei_elab::record::Tag::BackwardDefeq | shomei_elab::record::Tag::Protected, _) => continue,
+                _ => {}
+            }
+            if let Some(about) = subject(record) {
+                arrived.names.insert(about);
+            }
         }
     }
 
@@ -1082,6 +1297,11 @@ impl<'a> Run<'a> {
         } else if let Some((command, attributes)) = unrecorded {
             let tactics_only = attributes.iter().all(|a| TACTIC_ATTRIBUTES.contains(&a.as_str()));
             self.native(&command, line, syntax, &format!("attribute [{}]", attributes.join(", ")), tactics_only);
+        } else if self.work.holes && ADOPTED_COMMANDS.contains(&kind.as_str()) {
+            // A hole: the host fills it.  Its `local` attributes are left out until then.
+            let names = self.elab.names();
+            let in_mutual = inner.args().get(1).is_some_and(|list| list.args().iter().any(|d| is_local_instance(names, d) || !local_attributes_of(names, d).is_empty()));
+            self.left_out |= is_local_instance(names, &inner) || !local_attributes_of(names, &inner).is_empty() || in_mutual;
         } else if self.work.native && ADOPTED_COMMANDS.contains(&kind.as_str()) && !NOTHING_COMMANDS.contains(&kind.as_str()) {
             self.taint(line, format!("the command `{kind}`, which only the host elaborates"));
         } else if ADOPTED_COMMANDS.contains(&kind.as_str()) {
@@ -1190,11 +1410,31 @@ impl<'a> Run<'a> {
             self.report.theorems.push(TheoremRecord { module: module.display.clone(), name, command: k, line, verdict, seconds: 0.0 });
             return;
         };
-        let started = Instant::now();
-        // With nothing of the host's to take up, a theorem stays as Shomei made it (an example makes none).
-        let keep = self.work.native && declared.is_some();
-        let (stated, outcome) = self.elab.statement(&stubbed, syntax.clone(), keep);
-        let seconds = started.elapsed().as_secs_f64();
+        // What the command came to with holes stands when nothing it read has arrived since.
+        let before = self.work.optimistic.and_then(|made| made.get(k)).and_then(Option::as_ref);
+        let stands = before.filter(|made| !self.diverged && !made.reads.meets(&self.arrived)).and_then(|made| made.theorem.clone());
+        if self.work.optimistic.is_some() {
+            let name = host_name(self);
+            if stands.is_some() { self.report.kept.push(name) } else { self.report.remade.push(name) }
+        }
+        let (stated, outcome, seconds) = match stands {
+            Some((stated, errors, unsupported, seconds)) => (stated, shomei_elab::driver::Outcome { consts: Vec::new(), errors, unsupported }, seconds),
+            None => {
+                let started = Instant::now();
+                // With nothing of the host's to take up, a theorem stays as Shomei made it (an example makes none).
+                let keep = self.work.native && declared.is_some();
+                if self.work.holes {
+                    shomei_elab::reads::begin();
+                }
+                let (stated, outcome) = self.elab.statement(&stubbed, syntax.clone(), keep);
+                let seconds = started.elapsed().as_secs_f64();
+                if self.work.holes {
+                    let reads = shomei_elab::reads::take();
+                    self.made[k] = Some(Optimistic { reads, clean: true, theorem: Some((stated.clone(), outcome.errors.clone(), outcome.unsupported.clone(), seconds)) });
+                }
+                (stated, outcome, seconds)
+            }
+        };
         if let Ok(wanted) = std::env::var("SHOMEI_DEBUG_THEOREM")
             && declared.as_deref().is_some_and(|d| d.ends_with(&wanted))
         {
@@ -1237,7 +1477,7 @@ impl<'a> Run<'a> {
 
 /// Elaborate the commands of a module: the statements of its theorems when `work.judge`, and what changes the
 /// scope of the commands after; the rest is the host's.  The macros the module defines, as finished.
-pub(crate) fn elaborate_module(work: &ModuleWork, names: &mut Names, report: &mut StatementReport) -> Result<FxHashMap<Name, shomei_elab::front::macros::MacroDef>> {
+pub(crate) fn elaborate_module(work: &ModuleWork, names: &mut Names, report: &mut StatementReport) -> Result<Elaborated> {
     let (env, module, text, parsed) = (work.env, work.module, work.text, work.parsed);
     let store = &env.store;
     let mut finished: FxHashMap<Name, shomei_elab::front::macros::MacroDef> = FxHashMap::default();
@@ -1258,7 +1498,18 @@ pub(crate) fn elaborate_module(work: &ModuleWork, names: &mut Names, report: &mu
             _ => None,
         })
         .collect();
-    let mut run = Run { elab, work, placement: &placement, host_theorems, report, tainted: None };
+    let mut run = Run {
+        elab,
+        work,
+        placement: &placement,
+        host_theorems,
+        report,
+        tainted: None,
+        made: if work.holes { vec![None; parsed.commands.len()] } else { Vec::new() },
+        left_out: false,
+        arrived: Default::default(),
+        diverged: false,
+    };
     if let Some(Note::Import { module }) = parsed.notes.iter().find(|n| matches!(n, Note::Import { .. })) {
         run.taint(1, format!("the import of {module}, which is not there"));
     }
@@ -1269,6 +1520,7 @@ pub(crate) fn elaborate_module(work: &ModuleWork, names: &mut Names, report: &mu
             run.adopt(&command.stx, None, line);
         }
         let syntax: Syntax = Some(Rc::new(command.syntax.clone()));
+        let was_tainted = run.tainted.is_some();
         // What the reader could not follow of the command.
         for note in &parsed.notes[command.notes.clone()] {
             let why = match note {
@@ -1279,30 +1531,84 @@ pub(crate) fn elaborate_module(work: &ModuleWork, names: &mut Names, report: &mu
             };
             run.taint(line, why);
         }
-        let (inner, theorem, marked) = {
+        let (inner, theorem, marked, local) = {
             let names = run.elab.names();
             let inner = innermost(names, &command.stx);
-            let theorem = is_theorem(names, inner) || (work.native && is_example(names, inner));
+            let theorem = is_theorem(names, inner) || (work.native && !work.holes && is_example(names, inner));
             let marked = work.marked.is_some_and(|mark| declared_ident(names, inner).is_some_and(|d| names.display(d).contains(mark)));
-            (inner.clone(), theorem, marked)
+            (inner.clone(), theorem, marked, !local_attributes_of(names, inner).is_empty())
         };
+        // What the command came to with holes: whether the commands after it were elaborated then in what they
+        // are elaborated in now.
+        let before = work.optimistic.and_then(|made| made.get(k)).and_then(Option::as_ref);
+        let diverges = before.is_some_and(|made| !made.clean || (!theorem && made.reads.meets(&run.arrived)));
         if theorem {
             if work.judge || marked {
                 run.theorem(command, k, line, &syntax);
             }
-            run.adopt(&command.stx, Some(k), line);
-            run.local_parts(&inner, k, line, &syntax);
+            if work.holes {
+                // The `local` attributes of the theorem wait for the host's part.
+                if local {
+                    match &mut run.made[k] {
+                        Some(made) => made.clean = false,
+                        none => *none = Some(Optimistic { reads: Default::default(), clean: false, theorem: None }),
+                    }
+                }
+            } else {
+                // A statement made with holes that is the host's was there then as it arrives now.
+                let same = before.and_then(|made| made.theorem.as_ref()).and_then(|(stated, errors, unsupported, _)| {
+                    let one = stated.first().filter(|_| errors.is_empty() && unsupported.is_empty() && stated.len() == 1)?;
+                    (run.judge(one) == Verdict::Agrees).then_some(one.name)
+                });
+                run.adopt_but(&command.stx, Some(k), line, same);
+                run.local_parts(&inner, k, line, &syntax);
+            }
         } else {
+            if work.holes {
+                shomei_elab::reads::begin();
+                run.left_out = false;
+            }
             // What the host made of the command first: a macro's template may name it.
             run.adopt(&command.stx, Some(k), line);
             if !command.defined.is_empty() {
                 for def in run.elab.finish_macros(&command.defined) {
                     finished.insert(def.decl, def);
                 }
-                continue;
+            } else {
+                run.follow(&command.stx, k, line, &syntax, 0);
             }
-            run.follow(&command.stx, k, line, &syntax, 0);
+            if work.holes {
+                let reads = shomei_elab::reads::take();
+                let clean = !run.left_out && run.tainted.is_none();
+                run.made[k] = (!was_tainted).then_some(Optimistic { reads, clean, theorem: None });
+            }
         }
+        // What the reader decided from the text alone (`language/syntax-extension.md`), seen again with the
+        // environment in hand: the namespaces its `open`s meant, and the declarations it named the syntax by.
+        if run.tainted.is_none() {
+            // The same things open, however often and in whatever order each was opened.
+            let same = |a: &[shomei_elab::elab::OpenDecl], b: &[shomei_elab::elab::OpenDecl]| a.iter().all(|o| b.contains(o)) && b.iter().all(|o| a.contains(o));
+            if !same(run.elab.opens(), &command.opens) {
+                run.taint(line, "an `open` that the reader took to mean other namespaces than it does".into());
+            } else if !work.native {
+                let unknown = command.added.iter().find_map(|(_, entry)| match entry {
+                    shomei_elab::parse::state::Entry::Parser { decl, .. } | shomei_elab::parse::state::Entry::Category { decl, .. } => (!run.elab.sees(decl.id())).then_some(*decl),
+                    _ => None,
+                });
+                if let Some(decl) = unknown {
+                    let name = run.elab.display(decl);
+                    run.taint(line, format!("syntax that the reader named `{name}`, which the host did not declare"));
+                }
+            }
+        }
+        if work.holes && run.tainted.is_some() && !was_tainted {
+            // What ended Shomei's part of the file may be a hole's doing: nothing after it is said to stand.
+            match &mut run.made[k] {
+                Some(made) => made.clean = false,
+                none => *none = Some(Optimistic { reads: Default::default(), clean: false, theorem: None }),
+            }
+        }
+        run.diverged |= diverges;
     }
-    Ok(finished)
+    Ok(Elaborated { macros: finished, optimistic: run.made })
 }

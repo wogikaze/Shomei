@@ -430,6 +430,7 @@ impl Meta {
         }
         let a = a.clone();
         let subtree_classes = *subtree_classes;
+        crate::reads::class_bits(subtree_classes);
         self.xcache.hits += 1;
         Some((
             a.map(|a| {

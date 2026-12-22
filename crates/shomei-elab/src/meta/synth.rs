@@ -326,6 +326,16 @@ impl Meta {
         self.synth.searches += 1;
         let ty = self.instantiate_mvars(ty);
         let (ty, key_ty, has_outs) = self.tc_preprocess(ty)?;
+        // The read set: the class asked for, whether the answer is searched for or taken from an earlier search.
+        {
+            let mut head = key_ty;
+            while let E::Pi(_, _, _, b) | E::Let(_, _, _, b, _) | E::MData(_, b) = self.st.get(head) {
+                head = b;
+            }
+            if let Some(class) = self.st.const_name(self.st.app_fn(head)) {
+                crate::reads::class(class);
+            }
+        }
         let insts = self.ctx_insts(self.lctx);
         // The local instances by FVarId, the same for each declaration a context gives one (`cleanupAnnotations`).
         let (key_insts, own_insts) = if self.st.fvar_alias.is_empty() {
@@ -344,6 +354,7 @@ impl Meta {
         if subgoal_eligible
             && let Some(sc) = self.synth.subgoal_cache.get(&(key.0, key.1.clone(), key_ty, key.3, key.4)).cloned()
         {
+            crate::reads::class_bits(sc.subtree_classes);
             match sc.ans {
                 None => {
                     self.synth.cache.insert(key, None);
@@ -1126,6 +1137,7 @@ impl Meta {
             let Some(class) = self.is_class(body)? else {
                 return Err(Ex::error("type class instance expected"));
             };
+            crate::reads::class(class);
             let reducible_class_field = self.opts.reducible_class_field;
             let cands = match self.star_key(body).map(|key| (key, reducible_class_field)) {
                 Some(k) => match self.synth.scope(self.exporting).star_insts.get(&k) {

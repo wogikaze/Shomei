@@ -276,6 +276,68 @@ impl FileElab {
         Outcome { consts: effects.consts, errors, unsupported }
     }
 
+    /// Elaborate the term `stx` in the scope the next command is elaborated in, with the universe parameters
+    /// `levels` and nothing in the local context: the term (a type, when `as_type`), as a lasting term of the
+    /// environment's store, and what else there was to say.  Nothing of it stays in the environment.
+    pub fn term(&mut self, stx: &Stx, levels: &[shomei_store::name::NameId], as_type: bool, syntax: Syntax) -> (Option<shomei_store::ExprId>, Outcome) {
+        crate::elab::lean_meta::set_syntax_view(syntax);
+        crate::elab::lean_meta::take_unsupported();
+        let e = &mut self.e;
+        e.enter_top_level_command(stx, &self.src);
+        e.suppress_elab_errors = false;
+        let top = stx.to_syntax();
+        let before = e.m.environment_checkpoint();
+        let kept = e.kept_mark();
+        let namespaces = (e.file_namespaces.clone(), e.new_namespaces.len());
+        let outer_levels = std::mem::replace(&mut e.level_names, levels.iter().map(|&n| Name::from(n)).collect());
+        let result = e.with_ref(&top, |e| {
+            let term = e.with_synthesize(|e| if as_type { e.elab_type(&top) } else { e.elab_term(&top, None, true, true) })?;
+            Ok(e.m.instantiate_mvars(term))
+        });
+        e.level_names = outer_levels;
+        let mut errors = Vec::new();
+        let mut made = None;
+        match result {
+            Ok(term) => {
+                let closed = !e.m.st.ex.has_fvar(term) && !e.m.st.ex.has_any_mvar(term);
+                match closed.then(|| e.m.st.persist(term)).flatten() {
+                    Some(term) => made = Some(term.into()),
+                    None => errors.push("the term is not closed: something in it was left for later".to_string()),
+                }
+            }
+            Err(x) => {
+                let text = e.ex_text(&x);
+                if e.with_ref(&top, |e| e.log_command_exception(x)).is_err() {
+                    errors.push(text);
+                }
+            }
+        }
+        let _ = e.take_effects();
+        e.leave_top_level_command();
+        errors.extend(e.logged_errors());
+        e.m.restore_environment(&before);
+        e.forget_kept_since(kept);
+        e.file_namespaces = namespaces.0;
+        e.new_namespaces.truncate(namespaces.1);
+        crate::elab::lean_meta::set_syntax_view(None);
+        let mut unsupported = crate::elab::lean_meta::take_unsupported();
+        unsupported.extend(self.always.iter().cloned());
+        if !errors.is_empty() || !unsupported.is_empty() {
+            made = None;
+        }
+        (made, Outcome { consts: Vec::new(), errors, unsupported })
+    }
+
+    /// The type of the closed term `term`, as a lasting term of the store; none when it has none (it is not
+    /// well typed here).
+    pub fn type_of(&mut self, term: shomei_store::ExprId) -> Option<shomei_store::ExprId> {
+        let e = &mut self.e;
+        let ty = e.m.infer(term.into()).ok()?;
+        let ty = e.m.instantiate_mvars(ty);
+        let closed = !e.m.st.ex.has_fvar(ty) && !e.m.st.ex.has_any_mvar(ty);
+        closed.then(|| e.m.st.persist(ty)).flatten().map(Into::into)
+    }
+
     /// The commands the command `stx` stands for when a macro expands it: one step of expansion, a sequence given
     /// as its commands.  `None` when no macro applies; an error when the macro in force is code.
     pub fn expand_command(&mut self, stx: &Stx, syntax: Syntax) -> Result<Option<Vec<Stx>>, String> {
@@ -334,6 +396,50 @@ impl FileElab {
         let mut unsupported = crate::elab::lean_meta::take_unsupported();
         unsupported.extend(self.always.iter().cloned());
         Outcome { consts: effects.consts, errors, unsupported }
+    }
+
+    /// What is open in the scope the next command is elaborated in.
+    pub fn opens(&self) -> &[crate::elab::OpenDecl] {
+        &self.e.scope.opens
+    }
+
+    /// The notations in force with `syntax` (the reader's macros at a command), turned around for display: for
+    /// each constant that a notation's template applies to the notation's terms, the notation.
+    pub fn notations(&mut self, syntax: &crate::front::macros::Snapshot) -> rustc_hash::FxHashMap<Name, crate::display::Notation> {
+        let mut out = rustc_hash::FxHashMap::default();
+        for def in syntax.newest() {
+            // The parser of a notation is declared under the name of its kind.
+            let Some(value) = self.e.m.env.get_eager(def.kind).and_then(|c| c.value_if_ready()) else { continue };
+            let Some(shape) = crate::display::parser_shape(&self.e.m.st, value) else { continue };
+            if let Some((constant, notation)) = crate::display::notation_of(def, &shape) {
+                out.insert(constant, notation);
+            }
+        }
+        out
+    }
+
+    /// The term as text for a reader: notations for the constants that have one, implicit arguments left out.
+    pub fn readable(&mut self, term: shomei_store::ExprId, notations: &rustc_hash::FxHashMap<Name, crate::display::Notation>) -> String {
+        // The binder kinds of a constant's arguments, from its type.
+        let kinds = {
+            let m = &self.e.m;
+            move |c: Name| -> Vec<crate::expr::BI> {
+                let mut out = Vec::new();
+                let Some(constant) = m.env.get_eager(c) else { return out };
+                let mut ty = constant.ty;
+                while let crate::expr::E::Pi(_, bi, _, body) = m.st.get(ty) {
+                    out.push(bi);
+                    ty = body;
+                }
+                out
+            }
+        };
+        crate::display::Display::new(&self.e.m.st).with_notations(notations, &kinds).readable(term.into())
+    }
+
+    /// The term as text that is meant to read back as the term (whether it does is for the caller to see).
+    pub fn reparsable(&self, term: shomei_store::ExprId) -> String {
+        crate::display::Display::new(&self.e.m.st).reparsable(term.into())
     }
 
     /// The names of the session.

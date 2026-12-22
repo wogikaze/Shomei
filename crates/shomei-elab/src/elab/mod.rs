@@ -100,7 +100,7 @@ use module_list::{ListKind, ModuleList, ModuleMarks, TaskEntryMark};
 use crate::record::RecordLayer;
 use rustc_hash::FxHashSet;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OpenDecl {
     Simple(Name, Vec<Name>),
     Explicit(Name, Name),

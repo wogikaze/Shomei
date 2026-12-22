@@ -90,8 +90,19 @@ M1.2)
     # The same over the corpora, and Lean's own tests of errors.
     cargo test --release -p shomei-build --test statement_gate -- --include-ignored --nocapture --test-threads 1
     ;;
+M1.3)
+    cargo test --workspace
+    # The stages of the fallback on a small project: what Shomei makes
+    # before the host's part of a file is there and what of it stands, the
+    # proof-body and declaration stages, what an edit makes run again, and
+    # proofs left out of what the host is given.
+    scripts/corpus.sh
+    # The same over the corpora (each is built once more without its
+    # proofs), and what one fallback costs the host at least.
+    cargo test --release -p shomei-build --test stage_gate -- --include-ignored --nocapture --test-threads 1
+    ;;
 *)
-    echo "usage: scripts/gate.sh <sub-goal>, one of: M0.1 M0.2 M0.3 M0.4 M1.1 M1.2" >&2
+    echo "usage: scripts/gate.sh <sub-goal>, one of: M0.1 M0.2 M0.3 M0.4 M1.1 M1.2 M1.3" >&2
     exit 64
     ;;
 esac
