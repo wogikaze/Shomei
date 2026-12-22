@@ -561,7 +561,7 @@ pub fn dependency_roots(workspace: &Workspace, host: &Host, modules: &BTreeMap<S
 /// The modules of the dependencies that the project needs and the pack
 /// does not hold, with their sources: what the project imports from
 /// outside the pack, and what those import, down to the pack.
-fn outside_pack(
+pub(crate) fn outside_pack(
     workspace: &Workspace,
     host: &Host,
     env: &Env,

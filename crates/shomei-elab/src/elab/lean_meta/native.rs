@@ -72,6 +72,23 @@ impl<C: Core> Elab<C> {
         self.publish_lean_const(c, export, Default::default())
     }
 
+    /// The `local instance` command `command` (a declaration whose constants were taken up, `name` its instance):
+    /// the instance is registered for the rest of the section, as the command does besides declaring it.  The
+    /// host's records hold no local registration.
+    pub fn adopt_local_instance(&mut self, name: Name, command: &crate::syntax::Syntax) -> R<()> {
+        // declaration: modifiers, `instance`: attrKind "instance" optNamedPrio (declId)? declSig declVal
+        let instance = command.arg(1);
+        let prio = instance.arg(2);
+        let priority: u32 = if prio.nargs() == 0 {
+            1000
+        } else {
+            // "(" "priority" ":=" prio ")"
+            let n: num_bigint::BigUint = self.priority(&prio.arg(0).arg(3))?;
+            u32::try_from(&n).unwrap_or(u32::MAX)
+        };
+        self.register_instance(name, crate::elab::instances::AttrKind::Local, priority)
+    }
+
     /// What the elaborator keeps of a command's declarations beside the environment (the matchers and auxiliary
     /// lemmas it may use again, the names it marked): how much of it there is now.
     pub fn kept_mark(&self) -> KeptMark {
@@ -196,6 +213,26 @@ impl<C: Core> Elab<C> {
             cursor += 1;
         }
         Ok(())
+    }
+
+    /// What kind of attribute `n` names: a simp set's (`mkSimpAttr`), or another.  The table of the attributes
+    /// that exist is Lean's; here a name that is no simp set's is taken as another attribute's, and what is asked of
+    /// an attribute that has no native handler is reported as unsupported where it is asked.
+    pub fn dependency_attribute(&mut self, n: Name) -> Option<super::AttrKind> {
+        let text = self.m.st_ref().names.display(n).to_string();
+        if matches!(text.as_str(), "simp" | "seval") || self.m.simp_set(n).is_some() {
+            Some(super::AttrKind::Simp)
+        } else {
+            Some(super::AttrKind::Other)
+        }
+    }
+
+    /// The text of the file being elaborated: the parser's when a view of it is set, the driver's otherwise.
+    pub(crate) fn source(&self) -> std::rc::Rc<str> {
+        match &self.parser_view {
+            Some(view) => view.src.clone(),
+            None => self.file_text.clone(),
+        }
     }
 
     /// A message at `start`, ending at `stop` when it has an end position, about `reference`.
@@ -488,20 +525,33 @@ impl<C: Core> Elab<C> {
 
     /// The term elaborator's fallback for a syntax kind it does not support.  In leap-elab that is a term elaborator
     /// written in Lean; here the kind is unsupported.
-    pub(in crate::elab) fn lean_meta_term(&mut self, stx: &Stx, _expected: Option<Expr>) -> Option<R<Expr>> {
+    pub(in crate::elab) fn lean_meta_term(&mut self, stx: &Stx, expected: Option<Expr>) -> Option<R<Expr>> {
+        if let Some(result) = self.catalog_term(stx, expected) {
+            return Some(result);
+        }
         let kind = self.m.st_ref().names.display(stx.kind()).to_string();
         Some(Err(unsupported(format!("the term syntax `{kind}`"))))
     }
 
     /// A term elaborator of `stx`'s kind declared outside Lean's own libraries runs before the elaborator's own: it
     /// is code, so the term is unsupported.
-    pub(in crate::elab) fn lean_meta_term_first(&mut self, stx: &Stx, _expected: Option<Expr>) -> Option<R<Expr>> {
+    pub(in crate::elab) fn lean_meta_term_first(&mut self, stx: &Stx, expected: Option<Expr>) -> Option<R<Expr>> {
+        if let Some(result) = self.catalog_term(stx, expected) {
+            return Some(result);
+        }
         let crate::syntax::Node::Node(kind, _) = &*stx.0 else { return None };
         if !syntax_view().is_some_and(|view| view.has_elab(*kind)) {
             return None;
         }
         let kind = self.m.st_ref().names.display(*kind).to_string();
         Some(Err(unsupported(format!("a term elaborator for `{kind}` whose definition is code"))))
+    }
+
+    /// A tactic the elaborator does not take itself.  In leap-elab that is a tactic written in Lean; here the
+    /// tactic is unsupported.
+    pub(in crate::elab) fn lean_meta_tactic(&mut self, stx: &Stx, _goals: &mut crate::elab::tactic::Goals) -> Option<R<()>> {
+        let kind = self.m.st_ref().names.display(stx.kind()).to_string();
+        Some(Err(unsupported(format!("the tactic `{kind}`"))))
     }
 
     /// A match the compilation of which is stuck: an error.

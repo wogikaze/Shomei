@@ -62,6 +62,9 @@ pub struct Outcome {
 pub struct FileElab {
     e: Elab<Meta>,
     src: Rc<str>,
+    /// What the whole file is elaborated under that is not supported (an option of the project that the engine
+    /// has no setting for): said of every command.
+    always: Vec<String>,
 }
 
 /// The elaboration data of the modules of the environment: `dir` holds what the host tool's `elab-meta` wrote
@@ -117,6 +120,7 @@ impl FileElab {
         let st = Store::new(store.clone());
         let env = Env::of_store(store.clone());
         let mut m = Meta::new(st, env, info);
+        crate::elab::lean_meta::take_unsupported();
         m.project_opts = Default::default();
         m.project_opts.set("Elab.async", "true");
         for (name, value) in options {
@@ -124,6 +128,7 @@ impl FileElab {
             m.project_opts.set(name.strip_prefix("weak.").unwrap_or(name), value);
         }
         m.opts = m.project_opts;
+        let always = crate::elab::lean_meta::take_unsupported();
         let mut modules = Modules::from_store(&store);
         let mut imported = Vec::with_capacity(imports.len());
         for import in imports {
@@ -148,13 +153,16 @@ impl FileElab {
         e.file_lines = std::iter::once(0).chain(src.match_indices('\n').map(|(i, _)| i as u32 + 1)).collect();
         crate::elab::lean_meta::set_file_source(src.clone());
         crate::elab::lean_meta::begin_file_macros();
-        Ok(FileElab { e, src })
+        Ok(FileElab { e, src, always })
     }
 
     /// Elaborate the theorem command `stx` for its statement, keeping nothing of it in the environment: the
     /// theorems it made, with what else it had to say.  The caller decides what stands for the command in the
     /// environment (`adopt`).
-    pub fn statement(&mut self, stx: &Stx, syntax: Syntax) -> (Vec<Stated>, Outcome) {
+    ///
+    /// `keep`: a theorem made without an error or anything unsupported stays in the environment, with `sorry` for
+    /// its proof, for the statements after it (a file elaborated with nothing of the host's to take up).
+    pub fn statement(&mut self, stx: &Stx, syntax: Syntax, keep: bool) -> (Vec<Stated>, Outcome) {
         crate::elab::lean_meta::set_syntax_view(syntax);
         crate::elab::lean_meta::take_unsupported();
         let e = &mut self.e;
@@ -165,10 +173,14 @@ impl FileElab {
         // What the command adds is given up once its statements are read.
         let before = e.m.environment_checkpoint();
         let kept = e.kept_mark();
+        let namespaces = (e.file_namespaces.clone(), e.new_namespaces.len());
         let result = e.run_handler_command(HandlerCommand::Elaborate(stx.clone()), None);
         let made: Vec<Const> = e.made_consts().to_vec();
         for c in &made {
+            // A theorem whose type is not closed is no statement (its declaration was refused).
+            let closed = !e.m.st.ex.has_fvar(c.ty) && !e.m.st.ex.has_any_mvar(c.ty);
             if matches!(c.kind, crate::env::Kind::Thm { .. })
+                && closed
                 && let Some(ty) = e.m.st.persist(c.ty)
             {
                 stated.push(Stated { name: c.name.id(), lparams: c.lparams.iter().map(|n| n.id()).collect(), ty: ty.into() });
@@ -184,10 +196,16 @@ impl FileElab {
         let _ = e.take_effects();
         e.leave_top_level_command();
         errors.extend(e.logged_errors());
-        e.m.restore_environment(&before);
-        e.forget_kept_since(kept);
+        let mut unsupported = crate::elab::lean_meta::take_unsupported();
+        unsupported.extend(self.always.iter().cloned());
+        if !(keep && errors.is_empty() && unsupported.is_empty() && !stated.is_empty()) {
+            e.m.restore_environment(&before);
+            e.forget_kept_since(kept);
+            e.file_namespaces = namespaces.0;
+            e.new_namespaces.truncate(namespaces.1);
+        }
         crate::elab::lean_meta::set_syntax_view(None);
-        (stated, Outcome { consts: made, errors, unsupported: crate::elab::lean_meta::take_unsupported() })
+        (stated, Outcome { consts: made, errors, unsupported })
     }
 
     /// Take up what the host made of the command `stx`: its constants, each shown to importers as given, and the
@@ -210,6 +228,19 @@ impl FileElab {
         e.module_records.extend(effects.entries.into_records());
         e.leave_top_level_command();
         failure.map_or(Ok(()), Err)
+    }
+
+    /// Whether the file sees a constant named `name` (through its imports, or among what was taken up or made).
+    pub fn sees(&self, name: shomei_store::name::NameId) -> bool {
+        self.e.m.sees_name_in_view(name.into())
+    }
+
+    /// Register the instance `name` that the `local instance` command `stx` declared (its constants taken up
+    /// already) for the rest of its section.
+    pub fn local_instance(&mut self, stx: &Stx, name: shomei_store::name::NameId) -> Result<(), String> {
+        let e = &mut self.e;
+        let command = stx.to_syntax();
+        e.adopt_local_instance(name.into(), &command).map_err(|x| e.ex_text(&x))
     }
 
     /// Finish the macros a command of the file defines ([`crate::front::Command::defined`]): the identifiers of
@@ -240,7 +271,69 @@ impl FileElab {
         e.leave_top_level_command();
         errors.extend(e.logged_errors());
         crate::elab::lean_meta::set_syntax_view(None);
-        Outcome { consts: effects.consts, errors, unsupported: crate::elab::lean_meta::take_unsupported() }
+        let mut unsupported = crate::elab::lean_meta::take_unsupported();
+        unsupported.extend(self.always.iter().cloned());
+        Outcome { consts: effects.consts, errors, unsupported }
+    }
+
+    /// The commands the command `stx` stands for when a macro expands it: one step of expansion, a sequence given
+    /// as its commands.  `None` when no macro applies; an error when the macro in force is code.
+    pub fn expand_command(&mut self, stx: &Stx, syntax: Syntax) -> Result<Option<Vec<Stx>>, String> {
+        crate::elab::lean_meta::set_syntax_view(syntax);
+        crate::elab::lean_meta::take_unsupported();
+        let e = &mut self.e;
+        e.enter_top_level_command(stx, &self.src);
+        let expansion = e.lean_meta_expand_macro(&stx.to_syntax());
+        let result = match expansion {
+            None => Ok(None),
+            Some(Err(x)) => Err(e.ex_text(&x)),
+            Some(Ok(x)) => {
+                let expanded = Stx::of_syntax(&x);
+                let null = e.m.st.names.of("null");
+                Ok(Some(if expanded.node_kind() == Some(null) { expanded.args().to_vec() } else { vec![expanded] }))
+            }
+        };
+        let _ = e.take_effects();
+        e.leave_top_level_command();
+        let _ = e.logged_errors();
+        crate::elab::lean_meta::set_syntax_view(None);
+        // What a macro that is code would have made is reported where the expansion is asked for.
+        let unsupported = crate::elab::lean_meta::take_unsupported();
+        match (result, unsupported.first()) {
+            (Err(error), _) => Err(error),
+            (Ok(_), Some(what)) => Err(format!("unsupported: {what}")),
+            (Ok(commands), None) => Ok(commands),
+        }
+    }
+
+    /// Apply the attributes `instances` (each an `attrInstance` as written in `@[…]`) of the command `stx` to the
+    /// declaration `decl`, whose constants were taken up: what the command does besides declaring it, for the
+    /// attributes the host's records do not hold (`local` ones).
+    pub fn attributes(&mut self, stx: &Stx, decl: shomei_store::name::NameId, instances: &[Stx], syntax: Syntax) -> Outcome {
+        crate::elab::lean_meta::set_syntax_view(syntax);
+        crate::elab::lean_meta::take_unsupported();
+        let e = &mut self.e;
+        e.enter_top_level_command(stx, &self.src);
+        e.suppress_elab_errors = false;
+        let top = stx.to_syntax();
+        let mut errors = Vec::new();
+        for instance in instances {
+            let result = e.run_handler_command(HandlerCommand::Attribute { decl: decl.into(), inst: instance.to_syntax() }, None);
+            if let Err(x) = result {
+                let text = e.ex_text(&x);
+                if e.with_ref(&top, |e| e.log_command_exception(x)).is_err() {
+                    errors.push(text);
+                }
+            }
+        }
+        let effects = e.take_effects();
+        e.module_records.extend(effects.entries.into_records());
+        e.leave_top_level_command();
+        errors.extend(e.logged_errors());
+        crate::elab::lean_meta::set_syntax_view(None);
+        let mut unsupported = crate::elab::lean_meta::take_unsupported();
+        unsupported.extend(self.always.iter().cloned());
+        Outcome { consts: effects.consts, errors, unsupported }
     }
 
     /// The names of the session.

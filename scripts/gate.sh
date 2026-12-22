@@ -12,6 +12,8 @@
 #   SHOMEI_LEAP       Leap binary
 #   SHOMEI_MATHLIB    built checkout of Mathlib at the reference revision
 #   SHOMEI_CORPORA    corpus checkouts made by scripts/corpus.sh
+#   SHOMEI_LEAN_TESTS Lean's tests of errors (default: tests/elab_fail of the
+#                     checkout scripts/corpus.sh makes)
 #   SHOMEI_EXTERNAL_KERNELS  kernels outside Shomei, `name=command` per line
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -77,8 +79,19 @@ M1.1)
     cargo test --release -p shomei-elab
     cargo test --release -p shomei-build --test parse_gate -- --include-ignored --nocapture --test-threads 1
     ;;
+M1.2)
+    cargo test --workspace
+    # The elaborator of terms on a small project: every statement Shomei
+    # makes is the host's, what the host rejects of the statements broken
+    # mechanically is not accepted, and instances through stacked diamonds
+    # are found in linear time.
+    scripts/corpus.sh
+    cargo test --release -p shomei-elab
+    # The same over the corpora, and Lean's own tests of errors.
+    cargo test --release -p shomei-build --test statement_gate -- --include-ignored --nocapture --test-threads 1
+    ;;
 *)
-    echo "usage: scripts/gate.sh <sub-goal>, one of: M0.1 M0.2 M0.3 M0.4 M1.1" >&2
+    echo "usage: scripts/gate.sh <sub-goal>, one of: M0.1 M0.2 M0.3 M0.4 M1.1 M1.2" >&2
     exit 64
     ;;
 esac

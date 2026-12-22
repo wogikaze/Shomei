@@ -10,6 +10,7 @@ pub mod pack_build;
 pub mod project;
 pub mod elab_data;
 pub mod read;
+pub mod rejections;
 pub mod statements;
 
 pub use pack_build::{PackOptions, PackReport, build_pack};

@@ -679,7 +679,7 @@ impl<C: Core> Elab<C> {
         if self.aux_rec_name(f).is_none() {
             return value;
         }
-        let source = self.parser_view.as_ref().map_or_else(|| "".into(), |view| view.src.clone());
+        let source = self.source();
         let syntax = crate::expr::syntax_value::SyntaxValue::capture(stx, &self.m.st_ref().names, &source);
         let key = self.m.n("_recApp");
         let mut fields = vec![(key, crate::expr::KVal::Syntax(syntax.into()))];

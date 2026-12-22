@@ -5,6 +5,7 @@
 #   scripts/corpus.sh               # all of them
 #   scripts/corpus.sh con-nf pfr    # the named ones
 #   scripts/corpus.sh --leap [...]  # second checkouts, <name>-leap, for Leap
+#   scripts/corpus.sh lean4-tests   # Lean's own tests of errors alone
 #
 # The checkouts go to $SHOMEI_CORPORA (default ~/.cache/shomei/corpora); a
 # corpus is the directory (or link) of its name there.  Mathlib and the
@@ -95,3 +96,14 @@ PY
   fi
   echo "$name$suffix: $dir at $(git -C "$clone" rev-parse --short=10 HEAD)"
 done <<<"$table"
+
+# Lean's own tests of errors (the test of rejection, M1.2): the directory
+# tests/elab_fail of the toolchain's revision, at lean4-tests.
+tests="$corpora/lean4-tests"
+if [ -z "$suffix" ] && { [ ${#wanted[@]} -eq 0 ] || [[ " ${wanted[*]} " == *" lean4-tests "* ]]; }; then
+  if [ ! -e "$tests" ]; then
+    git clone --quiet --depth 1 --branch v4.36.0 --filter=blob:none --sparse https://github.com/leanprover/lean4 "$tests"
+    git -C "$tests" sparse-checkout set tests/elab_fail
+  fi
+  echo "lean4-tests: $tests ($(find -L "$tests/tests/elab_fail" -maxdepth 1 -name '*.lean' | wc -l) files)"
+fi

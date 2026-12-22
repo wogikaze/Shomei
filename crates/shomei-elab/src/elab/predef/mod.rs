@@ -709,7 +709,7 @@ impl<C: Core> Elab<C> {
     /// (`_recAppPos`), so that calls written alike at different places stay distinct (`assignSubsumed` compares the
     /// annotated goals).
     pub(super) fn mk_rec_app_with_syntax(&mut self, e: Expr, stx: &Syntax) -> Expr {
-        let source = self.parser_view.as_ref().map_or_else(|| "".into(), |view| view.src.clone());
+        let source = self.source();
         let syntax = crate::expr::syntax_value::SyntaxValue::capture(stx, &self.m.st_ref().names, &source);
         let key = self.m.n("_recApp");
         let mut entries = vec![(key, crate::expr::KVal::Syntax(syntax.into()))];

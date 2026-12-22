@@ -492,7 +492,8 @@ impl<C: Core> Elab<C> {
 
     /// Construct a plain-text error message at `reference` without going through the Lean meta layer.
     fn plain_error_message(&self, reference: &Syntax, text: String) -> Message {
-        let src = self.parser_view.as_ref().map_or("", |v| &v.src);
+        let src = self.source();
+        let src: &str = &src;
         let line_col = |pos: u32| {
             let pos = pos as usize;
             let prefix = &src[..src.floor_char_boundary(pos.min(src.len()))];

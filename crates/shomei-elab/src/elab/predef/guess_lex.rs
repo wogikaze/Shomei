@@ -287,7 +287,7 @@ impl<C: Core> Elab<C> {
             let offset = offset as usize;
             let line = self.file_lines.partition_point(|&start| start as usize <= offset).saturating_sub(1);
             let start = self.file_lines[line] as usize;
-            let column = self.parser_view.as_ref().and_then(|view| view.src.get(start..offset))
+            let column = self.source().get(start..offset)
                 .map_or(offset - start, |text| text.chars().count());
             (line + 1, column)
         };

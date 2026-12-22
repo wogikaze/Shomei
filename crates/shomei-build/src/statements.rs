@@ -8,16 +8,24 @@
 //! the command, and the records of what else the environment holds about them — so that every statement is
 //! elaborated in the environment Lean elaborated it in, whatever Shomei made of the statements before it.
 //!
+//! What the host's records do not hold, Shomei follows itself: the commands that change the scope, the attributes
+//! that last as long as their section, the commands that are macros.  When something of that kind is not followed,
+//! the statements after it in the file are not taken as Shomei's ([`Run::taint`]).
+//!
 //! This is a measurement and a gate, not a way of building: nothing here is checked by the kernel, and what the host
 //! made is taken on trust.  The project check (`project.rs`) is what decides.
+//!
+//! For looking into a result, two switches of the environment: `SHOMEI_DEBUG_THEOREM=name` prints what Shomei and
+//! the host made of the theorems whose names end so, and `SHOMEI_SHOW_UNPLACED` what of the host's no command was
+//! found for.
 use crate::elab_data;
 use crate::pack_build::{PackOptions, build_pack, is_current, locate};
-use crate::project::{dependency_roots, project_modules};
+use crate::project::{dependency_roots, outside_pack, project_modules};
 use rustc_hash::{FxHashMap, FxHashSet};
-use shomei_elab::driver::{FileElab, ImportOf, Stated, read_records};
+use shomei_elab::driver::{FileElab, ImportOf, Stated, Syntax, read_records};
 use shomei_elab::elab::lean_meta::catalog;
 use shomei_elab::env::consts_of_decl;
-use shomei_elab::front::Session;
+use shomei_elab::front::{Note, Session};
 use shomei_elab::modules::Exported;
 use shomei_elab::name::{Name, Names};
 use shomei_elab::parse::stx::Stx;
@@ -80,6 +88,8 @@ pub enum Verdict {
 pub struct TheoremRecord {
     pub module: String,
     pub name: String,
+    /// The command of the file that declares it, by index, and the line the command begins at.
+    pub command: usize,
     pub line: usize,
     pub verdict: Verdict,
     pub seconds: f64,
@@ -100,6 +110,11 @@ pub struct StatementReport {
     pub unplaced_records: usize,
     /// What the host's constants could not be taken up for.
     pub adoption_errors: Vec<String>,
+    /// Where the statements of a file stopped being taken as Shomei's, and why: a command that changes what the
+    /// commands after it are elaborated in was not followed.
+    pub taints: Vec<String>,
+    /// `local` attributes that only tactics read and that could not be applied.
+    pub tactic_attribute_errors: usize,
     pub seconds: f64,
 }
 
@@ -163,21 +178,6 @@ impl StatementReport {
     }
 }
 
-/// The name a record is about: the value of its first field.
-fn subject(names: &mut Names, record: &Record) -> Option<Name> {
-    let json = record.to_json(names);
-    let (_, value) = json.as_object()?.iter().next()?;
-    let parts = value.as_array()?;
-    let mut name = Name::ANON;
-    for part in parts {
-        name = match part {
-            serde_json::Value::String(s) => names.str(name, s),
-            other => names.num(name, other.as_u64()?),
-        };
-    }
-    Some(name)
-}
-
 /// The kinds of commands Shomei elaborates itself besides theorems: the ones that change the scope declarations
 /// are elaborated in.
 const SCOPE_COMMANDS: [&str; 12] = [
@@ -195,19 +195,123 @@ const SCOPE_COMMANDS: [&str; 12] = [
     "Lean.Parser.Command.eoi",
 ];
 
-fn kind_name(names: &Names, stx: &Stx) -> String {
+/// The kinds of commands of which nothing is elaborated here: all they do is in what the host made of them (the
+/// constants, and the records of what else the environment holds) or in what the reader follows (syntax and
+/// macros).  The `local` attributes of a declaration are not in the records: they are applied here.  A command of
+/// another kind is followed through its macro; when it has none, nothing after it in the file is taken as
+/// Shomei's ([`Run::taint`]).
+const ADOPTED_COMMANDS: [&str; 34] = [
+    "Lean.Parser.Command.declaration",
+    "lemma",
+    "Lean.Parser.Command.mutual",
+    "Lean.Parser.Command.moduleDoc",
+    "Lean.Parser.Command.deriving",
+    "Lean.Parser.Command.attribute",
+    "Lean.Parser.Command.addDocString",
+    "Lean.Parser.Command.syntax",
+    "Lean.Parser.Command.syntaxAbbrev",
+    "Lean.Parser.Command.syntaxCat",
+    "Lean.Parser.Command.macro",
+    "Lean.Parser.Command.macro_rules",
+    "Lean.Parser.Command.notation",
+    "Lean.Parser.Command.mixfix",
+    "Lean.Parser.Command.elab",
+    "Lean.Parser.Command.elab_rules",
+    "Lean.Parser.Command.binderPredicate",
+    "Lean.Parser.Command.classAbbrev",
+    "Lean.Parser.Command.initialize_simps_projections",
+    "Lean.Parser.Command.registerTryTactic",
+    "Lean.Parser.Command.check",
+    "Lean.Parser.Command.eval",
+    "Lean.Parser.Command.print",
+    "Lean.Parser.Command.printAxioms",
+    "Lean.Parser.Command.synth",
+    "Lean.Parser.Command.reduce",
+    "Lean.Elab.ConfigEval.declareTacticConfig",
+    "Mathlib.Notation3.notation3",
+    "Batteries.Tactic.Alias.alias",
+    "Batteries.Tactic.Alias.aliasLR",
+    "commandSuppress_compilation",
+    "adaptationNoteCmd",
+    "Architect.blueprintComment",
+    "Lean.Parser.Command.eoi",
+];
+
+/// The commands among those that leave nothing in the environment or in the scope.
+const NOTHING_COMMANDS: [&str; 8] = [
+    "Lean.Parser.Command.moduleDoc",
+    "Lean.Parser.Command.check",
+    "Lean.Parser.Command.eval",
+    "Lean.Parser.Command.print",
+    "Lean.Parser.Command.printAxioms",
+    "Lean.Parser.Command.synth",
+    "Lean.Parser.Command.reduce",
+    "Lean.Parser.Command.eoi",
+];
+
+/// The attributes that only tactics read.  A `local` one that could not be applied changes no statement that is
+/// elaborated without running a tactic, and statements that run one are not Shomei's yet.
+const TACTIC_ATTRIBUTES: [&str; 23] = [
+    "simp", "simps", "simpsAttr", "ext", "aesop", "grind", "norm_cast", "push_cast", "fun_prop", "gcongr", "norm_num", "positivity",
+    "continuity", "measurability", "mono", "field_simps", "congr", "symm", "refl", "trans", "bound", "simproc", "gcongrAttr",
+];
+
+pub(crate) fn kind_name(names: &Names, stx: &Stx) -> String {
     stx.node_kind().map(|k| names.display(k).to_string()).unwrap_or_default()
 }
 
-/// The identifier a declaration declares, when `stx` is one (through `… in`).
-fn declared_ident(names: &Names, stx: &Stx) -> Option<Name> {
-    let kind = kind_name(names, stx);
-    if kind == "Lean.Parser.Command.in" {
-        return declared_ident(names, stx.args().last()?);
+/// Whether `full`, a constant's name, is what a declaration written as `declared` in some namespace declares.
+pub(crate) fn names_it(full: &str, declared: &str) -> bool {
+    full == declared || full.strip_suffix(declared).is_some_and(|before| before.ends_with('.'))
+}
+
+/// The command under the `… in` and the `#guard_msgs in` of `stx`.
+pub(crate) fn innermost<'a>(names: &Names, stx: &'a Stx) -> &'a Stx {
+    let mut at = stx;
+    while matches!(kind_name(names, at).as_str(), "Lean.Parser.Command.in" | "Lean.guardMsgsCmd") {
+        match at.args().last() {
+            Some(next) => at = next,
+            None => break,
+        }
     }
-    let inner = match kind.as_str() {
-        "Lean.Parser.Command.declaration" => stx.args().get(1)?,
-        "lemma" => stx.args().get(1)?,
+    at
+}
+
+/// `stx` with the command under its `… in` replaced by what `f` makes of it.  None when `f` gives none, and under
+/// `#guard_msgs in`: what is written there may be there to fail.
+fn map_innermost(names: &Names, stx: &Stx, f: &mut dyn FnMut(&Stx) -> Option<Stx>) -> Option<Stx> {
+    match kind_name(names, stx).as_str() {
+        "Lean.guardMsgsCmd" => None,
+        "Lean.Parser.Command.in" => {
+            let Stx::Node(info, kind, args) = stx else { return None };
+            let mut args: Vec<Stx> = args.to_vec();
+            let last = args.len().checked_sub(1)?;
+            args[last] = map_innermost(names, &args[last], f)?;
+            Some(Stx::Node(*info, *kind, args.into()))
+        }
+        _ => f(stx),
+    }
+}
+
+/// Whether the command (with nothing around it) declares a theorem.
+pub(crate) fn is_theorem(names: &Names, inner: &Stx) -> bool {
+    match kind_name(names, inner).as_str() {
+        "lemma" => true,
+        "Lean.Parser.Command.declaration" => inner.args().get(1).is_some_and(|d| kind_name(names, d) == "Lean.Parser.Command.theorem"),
+        _ => false,
+    }
+}
+
+/// Whether the command (with nothing around it) is an `example`.
+pub(crate) fn is_example(names: &Names, inner: &Stx) -> bool {
+    kind_name(names, inner) == "Lean.Parser.Command.declaration" && inner.args().get(1).is_some_and(|d| kind_name(names, d) == "Lean.Parser.Command.example")
+}
+
+/// The identifier a declaration declares, when `stx` is one (through `… in`).
+pub(crate) fn declared_ident(names: &Names, stx: &Stx) -> Option<Name> {
+    let stx = innermost(names, stx);
+    let inner = match kind_name(names, stx).as_str() {
+        "Lean.Parser.Command.declaration" | "lemma" => stx.args().get(1)?,
         _ => return None,
     };
     // keyword, declId, …
@@ -219,62 +323,128 @@ fn declared_ident(names: &Names, stx: &Stx) -> Option<Name> {
 }
 
 /// The theorem `stx` declares with `sorry` for its proof and without attributes or documentation, through
-/// `… in`; none when `stx` declares no theorem.
-fn statement_command(names: &Names, stx: &Stx) -> Option<Stx> {
-    if kind_name(names, stx) == "Lean.Parser.Command.in" {
-        let Stx::Node(info, kind, args) = stx else { return None };
-        let mut args: Vec<Stx> = args.to_vec();
-        let last = args.len().checked_sub(1)?;
-        args[last] = statement_command(names, &args[last])?;
-        return Some(Stx::Node(*info, *kind, args.into()));
-    }
-    let stubbed = catalog::theorem_without_proof(names, stx)?;
-    // declModifiers: the documentation and the attributes say nothing of the statement.
-    let Stx::Node(info, kind, args) = &stubbed else { return None };
-    let Stx::Node(modifiers_info, modifiers_kind, modifiers) = args.first()? else { return None };
-    let mut modifiers: Vec<Stx> = modifiers.to_vec();
-    let none = Stx::node(names.of("null"), Vec::new());
-    for slot in modifiers.iter_mut().take(2) {
-        *slot = none.clone();
-    }
-    let modifiers = Stx::Node(*modifiers_info, *modifiers_kind, modifiers.into());
-    Some(Stx::Node(*info, *kind, vec![modifiers, args[1].clone()].into()))
+/// `… in`; none when `stx` declares no theorem.  `examples`: an `example` that gives a type counts as one.
+fn statement_command(names: &Names, stx: &Stx, examples: bool) -> Option<Stx> {
+    map_innermost(names, stx, &mut |inner| {
+        let as_theorem = if examples { catalog::example_as_theorem(names, inner, names.of("example")) } else { None };
+        let stubbed = catalog::theorem_without_proof(names, as_theorem.as_ref().unwrap_or(inner))?;
+        // declModifiers: the documentation and the attributes say nothing of the statement.
+        let Stx::Node(info, kind, args) = &stubbed else { return None };
+        let Stx::Node(modifiers_info, modifiers_kind, modifiers) = args.first()? else { return None };
+        let mut modifiers: Vec<Stx> = modifiers.to_vec();
+        let none = Stx::node(names.of("null"), Vec::new());
+        for slot in modifiers.iter_mut().take(2) {
+            *slot = none.clone();
+        }
+        let modifiers = Stx::Node(*modifiers_info, *modifiers_kind, modifiers.into());
+        Some(Stx::Node(*info, *kind, vec![modifiers, args[1].clone()].into()))
+    })
 }
 
-/// Whether the command is an `attribute` command of `local` attributes only, which the host's records do not hold.
-fn is_local_attribute(names: &Names, stx: &Stx) -> bool {
-    if kind_name(names, stx) != "Lean.Parser.Command.attribute" {
+/// Whether the attribute instance (of `attribute [...]` or of `@[...]`) is one the host's records do not hold: a
+/// `local` one, or an erasure (`-attr`), which lasts as long as the section it is in.
+fn is_unrecorded(names: &Names, instance: &Stx) -> bool {
+    match kind_name(names, instance).as_str() {
+        "Lean.Parser.Command.eraseAttr" => true,
+        "Lean.Parser.Term.attrInstance" => {
+            // attrKind attr
+            let how = instance.args().first().and_then(|k| k.args().first()).and_then(|k| k.args().first());
+            how.is_some_and(|k| kind_name(names, k) == "Lean.Parser.Term.local")
+        }
+        _ => false,
+    }
+}
+
+/// The name of the attribute of an instance, as far as its syntax tells.
+fn attribute_name(names: &Names, instance: &Stx) -> String {
+    let Some(attr) = instance.args().get(1) else { return String::new() };
+    if let Stx::Ident(_, _, name, _) = attr {
+        return names.display(*name).to_string();
+    }
+    let kind = kind_name(names, attr);
+    if kind == "Lean.Parser.Attr.simple"
+        && let Some(Stx::Ident(_, _, name, _)) = attr.args().first()
+    {
+        return names.display(*name).to_string();
+    }
+    kind.rsplit('.').next().unwrap_or_default().to_string()
+}
+
+/// The command `attribute [...] ids` (through `… in`) as far as the host's records do not hold it: with its
+/// `local` attributes and its erasures alone, and their names.  None when it has none, or is no such command.
+fn unrecorded_attributes(names: &Names, stx: &Stx) -> Option<(Stx, Vec<String>)> {
+    let mut found = Vec::new();
+    let command = map_innermost(names, stx, &mut |inner| {
+        if kind_name(names, inner) != "Lean.Parser.Command.attribute" {
+            return None;
+        }
+        // `attribute [` instances `]` ids
+        let Stx::Node(info, kind, args) = inner else { return None };
+        let Stx::Node(list_info, list_kind, list) = args.get(2)? else { return None };
+        let comma = list.iter().find(|a| matches!(a, Stx::Atom(..))).cloned();
+        let mut kept: Vec<Stx> = Vec::new();
+        for instance in list.iter().filter(|i| is_unrecorded(names, i)) {
+            if !kept.is_empty() {
+                kept.push(comma.clone()?);
+            }
+            kept.push(instance.clone());
+            found.push(attribute_name(names, instance));
+        }
+        if kept.is_empty() {
+            return None;
+        }
+        let mut args: Vec<Stx> = args.to_vec();
+        args[2] = Stx::Node(*list_info, *list_kind, kept.into());
+        Some(Stx::Node(*info, *kind, args.into()))
+    })?;
+    Some((command, found))
+}
+
+/// The `local` attributes among the `@[...]` of the declaration `inner`.
+fn local_attributes_of(names: &Names, inner: &Stx) -> Vec<Stx> {
+    // declModifiers: docComment? attributes? …; attributes: `@[` instances `]`
+    let Some(attributes) = inner.args().first().and_then(|m| m.args().get(1)).and_then(|a| a.args().first()) else { return Vec::new() };
+    let Some(list) = attributes.args().get(1) else { return Vec::new() };
+    list.args().iter().filter(|i| is_unrecorded(names, i)).cloned().collect()
+}
+
+fn has_atom(stx: &Stx, text: &str) -> bool {
+    match stx {
+        Stx::Atom(_, atom) => atom.trim() == text,
+        Stx::Node(_, _, args) => args.iter().any(|a| has_atom(a, text)),
+        _ => false,
+    }
+}
+
+/// Whether the declaration is `local instance …`.
+fn is_local_instance(names: &Names, inner: &Stx) -> bool {
+    if kind_name(names, inner) != "Lean.Parser.Command.declaration" {
         return false;
     }
-    // `attribute [` instances `]` ids
-    let Some(instances) = stx.args().get(2) else { return false };
-    let mut any = false;
-    for instance in instances.args() {
-        let kind = kind_name(names, instance);
-        if kind == "Lean.Parser.Term.attrInstance" {
-            any = true;
-            // attrKind attr
-            let scoped_or_local = instance.args().first().and_then(|k| k.args().first()).and_then(|k| k.args().first());
-            let is_local = scoped_or_local.is_some_and(|k| kind_name(names, k) == "Lean.Parser.Term.local");
-            if !is_local {
-                return false;
-            }
-        } else if kind == "Lean.Parser.Command.eraseAttr" {
-            return false;
-        }
-    }
-    any
+    let Some(instance) = inner.args().get(1) else { return false };
+    kind_name(names, instance) == "Lean.Parser.Command.instance" && instance.args().first().is_some_and(|kind| has_atom(kind, "local"))
 }
 
 /// What the host's files say of the modules outside the pack, as a module's share of them.
-struct HostModule {
-    name: NameId,
-    display: String,
-    is_module: bool,
-    imports: Vec<shomei_store::aux::Import>,
+pub(crate) struct HostModule {
+    pub(crate) name: NameId,
+    pub(crate) display: String,
+    pub(crate) is_module: bool,
+    pub(crate) imports: Vec<shomei_store::aux::Import>,
     decls: Vec<Decl>,
+    /// The declarations the module is elaborated against: its own, and the ones it lists that the host wrote with
+    /// another module (Lean lets two modules that are not imported together declare the same name; the host's
+    /// export has each name once).
+    elab_decls: Vec<Decl>,
     private: Vec<Entry>,
     exported: Vec<Entry>,
+}
+
+impl HostModule {
+    /// A module the host made nothing of: a file that is elaborated with nothing to take up.
+    pub(crate) fn empty(name: NameId, display: String, is_module: bool, imports: Vec<shomei_store::aux::Import>) -> Self {
+        HostModule { name, display, is_module, imports, decls: Vec::new(), elab_decls: Vec::new(), private: Vec::new(), exported: Vec::new() }
+    }
 }
 
 /// How a module shows its constants to importers: the kind each has in the exported view.
@@ -309,9 +479,24 @@ fn kind_of(decl: &Decl, name: NameId) -> ConstKind {
     }
 }
 
-/// Check the statements of the theorems of the project at `workspace`.
-pub fn check_statements(host: &Host, workspace: &Workspace, options: &StatementOptions) -> Result<StatementReport> {
-    let started = Instant::now();
+/// What the checks of a project's statements work on: the environment of its dependencies, and what the host made
+/// of each of its modules.
+pub(crate) struct Prepared {
+    pub(crate) env: Arc<shomei_store::env::Env>,
+    pub(crate) info: shomei_elab::info::Info,
+    pub(crate) session: Session,
+    pub(crate) names: Names,
+    pub(crate) modules: Vec<HostModule>,
+    /// The modules whose statements are checked: the project's own.
+    pub(crate) project: std::collections::BTreeMap<String, PathBuf>,
+    /// The sources of the modules outside the pack: the project's, and those of its dependencies that the pack
+    /// does not hold, which are read for their syntax and their scopes.
+    pub(crate) sources: std::collections::BTreeMap<String, PathBuf>,
+    meta_dir: PathBuf,
+    meta_file: FxHashMap<String, usize>,
+}
+
+pub(crate) fn prepare(host: &Host, workspace: &Workspace, options: &StatementOptions) -> Result<Prepared> {
     let project = project_modules(workspace, &options.targets)?;
     if project.is_empty() {
         return fail(format!("{}: the project has no modules to check", workspace.root.display()));
@@ -333,6 +518,8 @@ pub fn check_statements(host: &Host, workspace: &Workspace, options: &StatementO
     };
     let base_info = elab_data::open(&location.pack, &opened.info)?;
     let pack::Pack { env, parser, macros, .. } = opened;
+    let mut sources = project.clone();
+    sources.extend(outside_pack(workspace, host, &env, &project)?);
     let env = Arc::new(env);
     let store = &env.store;
 
@@ -368,6 +555,7 @@ pub fn check_statements(host: &Host, workspace: &Workspace, options: &StatementO
             is_module: module.info.is_module,
             imports: module.info.imports.clone(),
             decls: Vec::new(),
+            elab_decls: Vec::new(),
             private: entries_of(&private, module.info.name),
             exported: entries_of(&exported, module.info.name),
         });
@@ -376,6 +564,35 @@ pub fn check_statements(host: &Host, workspace: &Workspace, options: &StatementO
         if let Some(&index) = module_of_block.get(&block) {
             modules[index].decls.push(decl);
         }
+    }
+    // What a module lists and another module's block holds.
+    let mut home: FxHashMap<NameId, (usize, usize)> = FxHashMap::default();
+    for (m, module) in modules.iter().enumerate() {
+        for (d, decl) in module.decls.iter().enumerate() {
+            for c in decl.consts() {
+                home.entry(c.name).or_insert((m, d));
+            }
+        }
+    }
+    for m in 0..modules.len() {
+        let own: FxHashSet<NameId> = modules[m].decls.iter().flat_map(|d| d.consts().into_iter().map(|c| c.name)).collect();
+        let mut borrowed: Vec<(usize, usize)> = Vec::new();
+        for entry in &modules[m].private {
+            if let Entry::Consts { names, .. } = entry {
+                for name in names {
+                    if !own.contains(name)
+                        && let Some(&(other, d)) = home.get(name)
+                        && other != m
+                        && !borrowed.contains(&(other, d))
+                    {
+                        borrowed.push((other, d));
+                    }
+                }
+            }
+        }
+        let mut elab_decls = modules[m].decls.clone();
+        elab_decls.extend(borrowed.into_iter().map(|(other, d)| modules[other].decls[d].clone()));
+        modules[m].elab_decls = elab_decls;
     }
 
     // The elaboration data of the same modules.
@@ -391,43 +608,25 @@ pub fn check_statements(host: &Host, workspace: &Workspace, options: &StatementO
         std::fs::write(exports.join("elab-meta.ok"), &wanted).map_err(|e| HostError(format!("{}: {e}", exports.display())))?;
     }
     let listed_meta = std::fs::read_to_string(meta_dir.join("modules.txt")).map_err(|e| HostError(format!("{}: {e}", meta_dir.display())))?;
-    let meta_file: FxHashMap<&str, usize> = listed_meta.lines().enumerate().map(|(i, m)| (m, i)).collect();
+    let meta_file: FxHashMap<String, usize> = listed_meta.lines().enumerate().map(|(i, m)| (m.to_string(), i)).collect();
 
-    let mut session = Session::of_pack(env.clone(), parser.as_slice(), macros.as_slice()).map_err(HostError)?;
-    let mut names = Names::new(env.clone());
-    let mut info = base_info;
-    let mut report = StatementReport::default();
+    let session = Session::of_pack(env.clone(), parser.as_slice(), macros.as_slice()).map_err(HostError)?;
+    let names = Names::new(env.clone());
+    Ok(Prepared { env, info: base_info, session, names, modules, project, sources, meta_dir, meta_file })
+}
 
-    for module in &modules {
-        let records_bytes = match meta_file.get(module.display.as_str()) {
-            Some(i) => std::fs::read(meta_dir.join(format!("{i}.jsonl"))).unwrap_or_default(),
+impl Prepared {
+    /// The elaboration data the host wrote for a module.
+    pub(crate) fn records_bytes(&self, module: &HostModule) -> Vec<u8> {
+        match self.meta_file.get(module.display.as_str()) {
+            Some(i) => std::fs::read(self.meta_dir.join(format!("{i}.jsonl"))).unwrap_or_default(),
             None => Vec::new(),
-        };
-        let source = project.get(&module.display).filter(|_| options.only.is_empty() || options.only.iter().any(|p| module.display.starts_with(p.as_str())));
-        let text = source.and_then(|path| std::fs::read_to_string(path).ok());
-        if let Some(text) = text {
-            let parsed = session.read(&module.display, &text);
-            let options = lean_options(workspace, &module.display);
-            let finished = elaborate_module(&env, &info, &mut names, module, &text, &parsed, &records_bytes, &options, &mut report)?;
-            // The modules after this one expand with its macros as the elaborator finished them.
-            let mut interface = parsed.interface.clone();
-            for (_, def) in &mut interface.macros {
-                if let Some(done) = finished.get(&def.decl) {
-                    *def = done.clone();
-                }
-            }
-            session.add_module(&module.display, &interface);
-            report.modules += 1;
-            report.commands += parsed.commands.len();
-        } else if let Some(path) = project.get(&module.display)
-            && let Ok(text) = std::fs::read_to_string(path)
-        {
-            // Not elaborated here, but read: the modules after it parse with its syntax.
-            let parsed = session.read(&module.display, &text);
-            session.add_module(&module.display, &parsed.interface);
         }
+    }
 
-        // The module as the host made it joins the environment for the modules after it.
+    /// The module as the host made it joins the environment, for the modules after it.
+    pub(crate) fn join(&mut self, module: &HostModule, records_bytes: &[u8]) -> Result<()> {
+        let env = &self.env;
         let declared: FxHashSet<NameId> = module.decls.iter().flat_map(|d| d.consts().into_iter().map(|c| c.name)).collect();
         let mut also_holds = Vec::new();
         for entry in &module.private {
@@ -443,14 +642,50 @@ pub fn check_statements(host: &Host, workspace: &Workspace, options: &StatementO
             also_holds,
         };
         let index = env.add_module(module.name, module.is_module, &module.imports, &module.decls, &aux).map_err(HostError)?;
-        shomei_elab::driver::add_module_records(&mut info, &mut names, &records_bytes, index, &module.display);
+        shomei_elab::driver::add_module_records(&mut self.info, &mut self.names, records_bytes, index, &module.display);
+        Ok(())
+    }
+}
+
+/// Check the statements of the theorems of the project at `workspace`.
+pub fn check_statements(host: &Host, workspace: &Workspace, options: &StatementOptions) -> Result<StatementReport> {
+    let started = Instant::now();
+    let mut prepared = prepare(host, workspace, options)?;
+    let mut report = StatementReport::default();
+    let modules = std::mem::take(&mut prepared.modules);
+    for module in &modules {
+        let records_bytes = prepared.records_bytes(module);
+        let own = prepared.project.contains_key(&module.display);
+        let judge = own && (options.only.is_empty() || options.only.iter().any(|p| module.display.starts_with(p.as_str())));
+        if let Some(text) = prepared.sources.get(&module.display).and_then(|path| std::fs::read_to_string(path).ok()) {
+            let parsed = prepared.session.read(&module.display, &text);
+            let mut interface = parsed.interface.clone();
+            let options = if own { lean_options(workspace, &module.display) } else { Vec::new() };
+            let work = ModuleWork { env: &prepared.env, info: &prepared.info, module, text: &text, parsed: &parsed, records_bytes: &records_bytes, options: &options, judge, marked: None, native: false };
+            // A module whose statements are not asked for is elaborated all the same for its scopes: the macros it
+            // defines are finished where they are defined.
+            let mut aside = StatementReport::default();
+            let finished = elaborate_module(&work, &mut prepared.names, if judge { &mut report } else { &mut aside })?;
+            // The modules after this one expand with its macros as the elaborator finished them.
+            for (_, def) in &mut interface.macros {
+                if let Some(done) = finished.get(&def.decl) {
+                    *def = done.clone();
+                }
+            }
+            if judge {
+                report.modules += 1;
+                report.commands += parsed.commands.len();
+            }
+            prepared.session.add_module(&module.display, &interface);
+        }
+        prepared.join(module, &records_bytes)?;
     }
     report.seconds = started.elapsed().as_secs_f64();
     Ok(report)
 }
 
 /// The Lean options the module is built with: those of the library of the project it belongs to.
-fn lean_options(workspace: &Workspace, module: &str) -> Vec<(String, String)> {
+pub(crate) fn lean_options(workspace: &Workspace, module: &str) -> Vec<(String, String)> {
     let of_lib = workspace.libs.iter().find(|lib| lib.roots.iter().any(|root| module == root || module.starts_with(&format!("{root}."))));
     let Some(lib) = of_lib.or(workspace.libs.first()) else { return Vec::new() };
     lib.options
@@ -466,35 +701,167 @@ fn lean_options(workspace: &Workspace, module: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn elaborate_module(
-    env: &Arc<shomei_store::env::Env>,
-    info: &shomei_elab::info::Info,
-    names: &mut Names,
-    module: &HostModule,
-    text: &str,
-    parsed: &shomei_elab::front::ParsedFile,
-    records_bytes: &[u8],
-    options: &[(String, String)],
-    report: &mut StatementReport,
-) -> Result<FxHashMap<Name, shomei_elab::front::macros::MacroDef>> {
-    let store = &env.store;
-    let mut finished: FxHashMap<Name, shomei_elab::front::macros::MacroDef> = FxHashMap::default();
-    let imports: Vec<ImportOf> = module
-        .imports
-        .iter()
-        .map(|i| ImportOf { module: store.names.display(i.module).to_string(), public: i.exported, all: i.all, meta: i.meta })
-        .collect();
-    let mut elab = FileElab::new(env.clone(), info.clone(), &module.display, module.is_module, &imports, text, options).map_err(HostError)?;
-    let records = read_records(names, records_bytes).map_err(|e| HostError(format!("{}: {e}", module.display)))?;
+/// One module to work on: its text as read, and what the host made of it.
+pub(crate) struct ModuleWork<'a> {
+    pub(crate) env: &'a Arc<shomei_store::env::Env>,
+    pub(crate) info: &'a shomei_elab::info::Info,
+    pub(crate) module: &'a HostModule,
+    pub(crate) text: &'a str,
+    pub(crate) parsed: &'a shomei_elab::front::ParsedFile,
+    pub(crate) records_bytes: &'a [u8],
+    pub(crate) options: &'a [(String, String)],
+    /// Whether the statements of the module's theorems are elaborated and compared.
+    pub(crate) judge: bool,
+    /// The statements of the theorems whose names contain this are elaborated too (statements put into a file
+    /// to see what Shomei makes of them).
+    pub(crate) marked: Option<&'a str>,
+    /// Nothing of the host's is there to take up: the theorems Shomei makes stay, a declaration of another kind
+    /// ends what is Shomei's in the file, and the statement of an `example` is elaborated as a theorem's.
+    pub(crate) native: bool,
+}
 
+/// Where the host's constants and records of a module belong among the module's commands.
+struct Placement {
+    records: Vec<Record>,
+    /// The declarations (indices into the module's) and records of each command.
+    decls_of: Vec<Vec<usize>>,
+    records_of: Vec<Vec<usize>>,
+    /// Those no command was found for: taken up before the first command.
+    early_decls: Vec<usize>,
+    early_records: Vec<usize>,
+    /// The constants with a declaration range, with where it begins.
+    range_of: FxHashMap<Name, usize>,
+    line_starts: Vec<usize>,
+}
+
+impl Placement {
+    fn line_of(&self, offset: usize) -> usize {
+        self.line_starts.partition_point(|&s| s <= offset)
+    }
+}
+
+/// The declaration a record of the host is about: the record is taken up with the command that declares it, or
+/// with the `attribute` command that gave it the attribute.  None for a record that no command is to bring: a
+/// namespace and an alias of `export` are registered as the commands that make them are elaborated here, and a
+/// use of another module says nothing to the elaborator.
+fn subject(record: &Record) -> Option<Name> {
+    use shomei_elab::record::Tag;
+    Some(match record {
+        Record::Tag(Tag::Namespace, _) | Record::Alias { .. } | Record::ExtraModUse { .. } | Record::DeclRanges { .. } => return None,
+        Record::Tag(_, name)
+        | Record::Reducibility { name, .. }
+        | Record::Simproc { name, .. }
+        | Record::Instance { name, .. }
+        | Record::DefaultInstance { name, .. }
+        | Record::Class { name, .. }
+        | Record::Structure { name, .. }
+        | Record::AuxParentProjection { name, .. }
+        | Record::Projection { name, .. }
+        | Record::NoConfusion { name, .. }
+        | Record::SparseCasesOn { name, .. }
+        | Record::Matcher { name, .. }
+        | Record::CongrKinds { name, .. }
+        | Record::Congr { name, .. }
+        | Record::FunIndInfo { name, .. }
+        | Record::StructuralRec { name, .. }
+        | Record::Ext { name, .. }
+        | Record::Refl { name, .. }
+        | Record::PartialFixpointMonotone { name, .. }
+        | Record::NoIndex { name, .. }
+        | Record::Coe { name, .. }
+        | Record::CustomEliminator { name, .. }
+        | Record::UnificationHint { name, .. }
+        | Record::IndirectModUse { name, .. }
+        | Record::DeprecatedArg { name, .. }
+        | Record::GrindSymbolPrio { name, .. } => *name,
+        Record::SimpThm { thm, proof, .. } => (*thm).or(*proof)?,
+        Record::SimpUnfold { unfold, .. } | Record::SimpUnfoldThms { unfold, .. } => *unfold,
+        Record::Macro { decl, .. } | Record::TermElab { decl, .. } => *decl,
+        Record::GrindEmatch { thm, .. } => *thm,
+        Record::GrindExt { ext, .. } => *ext,
+        Record::GrindCases { cases, .. } => *cases,
+        Record::GrindInj { inj, .. } => *inj,
+        Record::GrindFunCC { fun_cc, .. } => *fun_cc,
+    })
+}
+
+/// The attributes that make a record of this kind when an `attribute` command gives them, by name; none for a
+/// record that only a declaration makes.
+fn attributes_of(names: &Names, record: &Record) -> Vec<String> {
+    use shomei_elab::record::Tag;
+    let one = |s: &str| vec![s.to_string()];
+    match record {
+        Record::Instance { .. } => one("instance"),
+        Record::DefaultInstance { .. } => one("default_instance"),
+        Record::Reducibility { .. } => ["reducible", "irreducible", "semireducible", "instance_reducible", "implicit_reducible"].map(str::to_string).to_vec(),
+        Record::SimpThm { set, .. } | Record::SimpUnfold { set, .. } | Record::SimpUnfoldThms { set, .. } => one(&names.display(*set)),
+        Record::Simproc { set, .. } => vec![names.display(*set).to_string(), "simproc".into()],
+        Record::Ext { .. } => one("ext"),
+        Record::Refl { .. } => one("refl"),
+        Record::Coe { .. } | Record::Tag(Tag::CoeDecl, _) => one("coe"),
+        Record::Congr { .. } => one("congr"),
+        Record::UnificationHint { .. } => one("unification_hint"),
+        Record::CustomEliminator { .. } => vec!["induction_eliminator".into(), "cases_eliminator".into()],
+        Record::PartialFixpointMonotone { .. } => one("partial_fixpoint_monotone"),
+        Record::Tag(Tag::ElabAsElim, _) => one("elab_as_elim"),
+        Record::Tag(Tag::MatchPattern, _) => one("match_pattern"),
+        Record::Tag(Tag::ElabWithoutExpectedType, _) => one("elab_without_expected_type"),
+        Record::GrindEmatch { .. } | Record::GrindExt { .. } | Record::GrindCases { .. } | Record::GrindInj { .. } | Record::GrindFunCC { .. } | Record::GrindSymbolPrio { .. } => {
+            one("grind")
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// An `attribute [...] ids` command of a file: the attributes it gives that the host records (not the `local`
+/// ones, not the erasures), and the declarations it names, as written.
+struct AttributeCommand {
+    command: usize,
+    attributes: Vec<String>,
+    targets: Vec<String>,
+}
+
+fn attribute_commands(names: &Names, parsed: &shomei_elab::front::ParsedFile) -> Vec<AttributeCommand> {
+    let mut out = Vec::new();
+    for (k, command) in parsed.commands.iter().enumerate() {
+        let inner = innermost(names, &command.stx);
+        if kind_name(names, inner) != "Lean.Parser.Command.attribute" {
+            continue;
+        }
+        let instances = inner.args().get(2).map(|list| list.args()).unwrap_or_default();
+        let attributes: Vec<String> = instances
+            .iter()
+            .filter(|i| kind_name(names, i) == "Lean.Parser.Term.attrInstance" && !is_unrecorded(names, i))
+            .map(|i| attribute_name(names, i))
+            .collect();
+        let targets: Vec<String> = inner
+            .args()
+            .get(4)
+            .map(|ids| ids.args())
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|id| match id {
+                Stx::Ident(_, _, name, _) => Some(names.display(*name).trim_start_matches("_root_.").to_string()),
+                _ => None,
+            })
+            .collect();
+        if !attributes.is_empty() {
+            out.push(AttributeCommand { command: k, attributes, targets });
+        }
+    }
+    out
+}
+
+fn place(work: &ModuleWork, names: &mut Names) -> Result<Placement> {
+    let (module, text, parsed) = (work.module, work.text, work.parsed);
+    let store = &work.env.store;
+    let records = read_records(names, work.records_bytes).map_err(|e| HostError(format!("{}: {e}", module.display)))?;
     // Where things are: a declaration range gives a line (from 1) and a column (in characters).
     let line_starts: Vec<usize> = std::iter::once(0).chain(text.match_indices('\n').map(|(i, _)| i + 1)).collect();
     let offset_of = |line: u32, column: u32| -> usize {
         let start = line_starts.get((line as usize).saturating_sub(1)).copied().unwrap_or(text.len());
         text[start..].char_indices().nth(column as usize).map_or(text.len(), |(i, _)| start + i)
     };
-    let line_of = |offset: usize| line_starts.partition_point(|&s| s <= offset);
     let command_at = |offset: usize| -> Option<usize> {
         let k = parsed.commands.partition_point(|c| (c.end as usize) <= offset);
         (k < parsed.commands.len() && (parsed.commands[k].start as usize) <= offset).then_some(k)
@@ -535,33 +902,76 @@ fn elaborate_module(
     let count = parsed.commands.len();
     let mut decls_of: Vec<Vec<usize>> = vec![Vec::new(); count];
     let mut early_decls: Vec<usize> = Vec::new();
-    for (i, decl) in module.decls.iter().enumerate() {
+    for (i, decl) in module.elab_decls.iter().enumerate() {
         let placed = decl.consts().iter().find_map(|c| command_of(names, c.name.into()));
         match placed {
             Some(k) => decls_of[k].push(i),
             None => early_decls.push(i),
         }
     }
+
+    // A record belongs to the command that declares what it is about, or to the `attribute` command after it
+    // that gave the attribute.  Of the records of one kind about one declaration, the last ones are those of the
+    // `attribute` commands that name it, in order; the ones before them are the declaration's own.
+    let attribute_commands = attribute_commands(names, parsed);
     let mut records_of: Vec<Vec<usize>> = vec![Vec::new(); count];
     let mut early_records: Vec<usize> = Vec::new();
+    let mut groups: FxHashMap<(Name, Vec<String>), Vec<usize>> = FxHashMap::default();
+    let mut order: Vec<(Name, Vec<String>)> = Vec::new();
     for (i, record) in records.iter().enumerate() {
-        if matches!(record, Record::DeclRanges { .. }) {
-            continue;
+        let Some(name) = subject(record) else { continue };
+        let key = (name, attributes_of(names, record));
+        let group = groups.entry(key.clone()).or_default();
+        if group.is_empty() {
+            order.push(key);
         }
-        let placed = subject(names, record).and_then(|name| command_of(names, name));
-        match placed {
-            Some(k) => records_of[k].push(i),
-            None => early_records.push(i),
+        group.push(i);
+    }
+    for key in order {
+        let (name, attributes) = &key;
+        let group = &groups[&key];
+        let declared = command_of(names, *name);
+        let full = names.display(*name).to_string();
+        let given: Vec<usize> = attribute_commands
+            .iter()
+            .filter(|a| declared.is_none_or(|d| a.command > d))
+            .filter(|a| a.attributes.iter().any(|x| attributes.contains(x)) && a.targets.iter().any(|t| names_it(&full, t)))
+            .map(|a| a.command)
+            .collect();
+        let own = group.len().saturating_sub(given.len());
+        for (n, &i) in group.iter().enumerate() {
+            let placed = if n < own { declared } else { Some(given[n - own]) };
+            match placed.or(given.first().copied()) {
+                Some(k) => records_of[k].push(i),
+                None => early_records.push(i),
+            }
         }
     }
+    for of_command in &mut records_of {
+        of_command.sort_unstable();
+    }
+    early_records.sort_unstable();
     if std::env::var_os("SHOMEI_SHOW_UNPLACED").is_some() {
         for &i in early_decls.iter().take(12) {
-            eprintln!("[unplaced] {}: {}", module.display, store.names.display(module.decls[i].main_name()));
+            eprintln!("[unplaced] {}: {}", module.display, store.names.display(module.elab_decls[i].main_name()));
+        }
+        for &i in early_records.iter().take(12) {
+            eprintln!("[unplaced] {}: {}", module.display, records[i].to_json(names).to_string().chars().take(160).collect::<String>());
         }
     }
-    report.unplaced_constants += early_decls.iter().map(|&i| module.decls[i].consts().len()).sum::<usize>();
-    report.unplaced_records += early_records.len();
+    Ok(Placement { records, decls_of, records_of, early_decls, early_records, range_of, line_starts })
+}
 
+/// Take up what the host made of command `k` (`None`: what no command was found for).
+fn adopt_host(elab: &mut FileElab, work: &ModuleWork, placement: &Placement, k: Option<usize>, stx: &Stx) -> std::result::Result<(), String> {
+    let module = work.module;
+    let (decls, recs) = match k {
+        Some(k) => (&placement.decls_of[k], &placement.records_of[k]),
+        None => (&placement.early_decls, &placement.early_records),
+    };
+    if decls.is_empty() && recs.is_empty() {
+        return Ok(());
+    }
     let shown = exported_kinds(module);
     let export_of = |decl: &Decl, name: NameId| -> Exported {
         match &shown {
@@ -573,149 +983,325 @@ fn elaborate_module(
             },
         }
     };
-    let host_theorems: FxHashMap<NameId, (&Vec<NameId>, shomei_store::ExprId)> = module
-        .decls
+    let mut consts = Vec::new();
+    for &i in decls {
+        let decl = &module.elab_decls[i];
+        // One of another module's that the file sees through its imports is there already.
+        if i >= module.decls.len() && decl.consts().iter().any(|c| elab.sees(c.name)) {
+            continue;
+        }
+        for c in consts_of_decl(decl) {
+            let export = export_of(decl, c.name.id());
+            consts.push((c, export));
+        }
+    }
+    let recs: Vec<Record> = recs.iter().map(|&i| placement.records[i].clone()).collect();
+    elab.adopt(stx, consts, &recs)
+}
+
+pub(crate) fn first_line(text: &str) -> &str {
+    text.lines().next().unwrap_or("")
+}
+
+/// The work on the commands of one module, in order.
+struct Run<'a> {
+    elab: FileElab,
+    work: &'a ModuleWork<'a>,
+    placement: &'a Placement,
+    /// The host's theorems of the module: their universe parameters and types.
+    host_theorems: FxHashMap<NameId, (&'a Vec<NameId>, shomei_store::ExprId)>,
+    report: &'a mut StatementReport,
+    /// Why the statements from here on are not taken as Shomei's: a command before them changed what they are
+    /// elaborated in (the scope, an attribute in force for the section, the file's syntax), and it was not
+    /// followed here.  Such a statement could come out differently without anything going wrong in it (S2).
+    tainted: Option<String>,
+}
+
+impl<'a> Run<'a> {
+    /// Take up what the host made of the command `k` (`None`: of what no command was found for).
+    fn adopt(&mut self, stx: &Stx, k: Option<usize>, line: usize) {
+        if let Err(error) = adopt_host(&mut self.elab, self.work, self.placement, k, stx) {
+            let error = first_line(&error).to_string();
+            self.report.adoption_errors.push(format!("{}: {error}", self.work.module.display));
+            self.taint(line, format!("what the host made could not be taken up: {error}"));
+        }
+    }
+
+    fn taint(&mut self, line: usize, why: String) {
+        if self.tainted.is_none() {
+            self.report.taints.push(format!("{}:{line}: {why}", self.work.module.display));
+            self.tainted = Some(why);
+        }
+    }
+
+    /// Elaborate the command `stx`, which changes what the commands after it are elaborated in.  `tactics_only`:
+    /// all it changes is what tactics read.
+    fn native(&mut self, stx: &Stx, line: usize, syntax: &Syntax, what: &str, tactics_only: bool) {
+        let outcome = self.elab.command(stx, syntax.clone());
+        self.settle(&outcome, line, what, tactics_only);
+    }
+
+    fn settle(&mut self, outcome: &shomei_elab::driver::Outcome, line: usize, what: &str, tactics_only: bool) {
+        let Some(error) = outcome.errors.first().or(outcome.unsupported.first()) else { return };
+        let error = first_line(error);
+        self.report.scope_errors.push(format!("{}:{line}: {what}: {error}", self.work.module.display));
+        if tactics_only {
+            self.report.tactic_attribute_errors += 1;
+        } else {
+            self.taint(line, format!("`{what}`: {error}"));
+        }
+    }
+
+    /// The constant that the declaration of the command `k` written as `declared` declares (an instance without a
+    /// name: the one constant of the command with a place in the file).
+    fn declared_const(&self, k: usize, declared: Option<&str>) -> Option<NameId> {
+        let (module, store) = (self.work.module, &self.work.env.store);
+        let mut placed = self.placement.decls_of[k]
+            .iter()
+            .flat_map(|&i| module.elab_decls[i].consts())
+            .map(|c| c.name)
+            .filter(|name| self.placement.range_of.contains_key(&Name::from(*name)));
+        match declared {
+            Some(declared) => placed.find(|name| names_it(&store.names.display(*name).to_string(), declared)),
+            None => placed.next(),
+        }
+    }
+
+    /// What a command does that is neither a theorem's statement nor in what the host made of it: followed here,
+    /// or else the rest of the file is not taken as Shomei's.
+    fn follow(&mut self, stx: &Stx, k: usize, line: usize, syntax: &Syntax, depth: usize) {
+        let (inner, kind, unrecorded) = {
+            let names = self.elab.names();
+            let inner = innermost(names, stx).clone();
+            let kind = kind_name(names, &inner);
+            (inner, kind, unrecorded_attributes(names, stx))
+        };
+        let short = kind.rsplit('.').next().unwrap_or_default().to_string();
+        if SCOPE_COMMANDS.contains(&kind.as_str()) {
+            self.native(stx, line, syntax, &short, false);
+        } else if let Some((command, attributes)) = unrecorded {
+            let tactics_only = attributes.iter().all(|a| TACTIC_ATTRIBUTES.contains(&a.as_str()));
+            self.native(&command, line, syntax, &format!("attribute [{}]", attributes.join(", ")), tactics_only);
+        } else if self.work.native && ADOPTED_COMMANDS.contains(&kind.as_str()) && !NOTHING_COMMANDS.contains(&kind.as_str()) {
+            self.taint(line, format!("the command `{kind}`, which only the host elaborates"));
+        } else if ADOPTED_COMMANDS.contains(&kind.as_str()) {
+            self.local_parts(&inner, k, line, syntax);
+        } else if kind.is_empty() {
+            self.taint(line, "a command that did not parse".into());
+        } else if depth >= 16 {
+            self.taint(line, format!("the command `{kind}`, whose macros do not end"));
+        } else {
+            match self.elab.expand_command(&inner, syntax.clone()) {
+                Ok(Some(commands)) => {
+                    for command in commands {
+                        // Each command of the expansion under what the command was written under.
+                        let wrapped = map_innermost(self.elab.names(), stx, &mut |_| Some(command.clone()));
+                        match wrapped {
+                            Some(wrapped) => self.follow(&wrapped, k, line, syntax, depth + 1),
+                            None => self.taint(line, format!("the command `{kind}` under `#guard_msgs`")),
+                        }
+                    }
+                }
+                Ok(None) => self.taint(line, format!("the command `{kind}`")),
+                Err(error) => self.taint(line, format!("the command `{kind}`: {}", first_line(&error))),
+            }
+        }
+    }
+
+    /// The parts of a declaration taken from the host that the host's records do not hold: its `local`
+    /// attributes, which are applied here.
+    fn local_parts(&mut self, inner: &Stx, k: usize, line: usize, syntax: &Syntax) {
+        let (instances, attributes, local_instance, in_mutual, declared) = {
+            let names = self.elab.names();
+            let in_mutual = kind_name(names, inner) == "Lean.Parser.Command.mutual"
+                && inner.args().get(1).is_some_and(|list| list.args().iter().any(|d| is_local_instance(names, d) || !local_attributes_of(names, d).is_empty()));
+            let instances = local_attributes_of(names, inner);
+            let attributes: Vec<String> = instances.iter().map(|i| attribute_name(names, i)).collect();
+            let declared = declared_ident(names, inner).map(|d| names.display(d).to_string());
+            (instances, attributes, is_local_instance(names, inner), in_mutual, declared)
+        };
+        if in_mutual {
+            return self.taint(line, "a `local` attribute in a `mutual` block".into());
+        }
+        if !local_instance && instances.is_empty() {
+            return;
+        }
+        let declared = declared.as_deref().map(|d| d.trim_start_matches("_root_."));
+        let Some(decl) = self.declared_const(k, declared) else {
+            return self.taint(line, "a `local` attribute of a declaration that is not among the host's constants".into());
+        };
+        if local_instance && let Err(error) = self.elab.local_instance(inner, decl) {
+            let error = first_line(&error).to_string();
+            self.report.scope_errors.push(format!("{}:{line}: local instance: {error}", self.work.module.display));
+            self.taint(line, format!("`local instance`: {error}"));
+        }
+        if !instances.is_empty() {
+            let tactics_only = attributes.iter().all(|a| TACTIC_ATTRIBUTES.contains(&a.as_str()));
+            let outcome = self.elab.attributes(inner, decl, &instances, syntax.clone());
+            self.settle(&outcome, line, &format!("@[local {}]", attributes.join(", ")), tactics_only);
+        }
+    }
+
+    /// How a statement Shomei made compares with the host's.
+    fn judge(&self, s: &Stated) -> Verdict {
+        let store = &self.work.env.store;
+        let Some((lparams, ty)) = self.host_theorems.get(&s.name) else { return Verdict::NotInHost };
+        if **lparams != s.lparams {
+            let show = |ps: &[NameId]| ps.iter().map(|p| store.names.display(*p).to_string()).collect::<Vec<_>>().join(", ");
+            return Verdict::Differs(format!("universe parameters: [{}] for the host's [{}]", show(&s.lparams), show(lparams)));
+        }
+        let is_theorem = |_: NameId| false;
+        let mut comparison = shomei_store::s2::Comparison::new(store, &is_theorem);
+        if comparison.types_agree(s.ty, *ty) {
+            return Verdict::Agrees;
+        }
+        let what = shomei_store::s2::first_difference(store, s.ty, *ty).unwrap_or_else(|| "the types differ".into());
+        Verdict::Differs(format!("{what}\n  shomei: {}\n  host:   {}", self.elab.show(s.ty.into()), self.elab.show((*ty).into())))
+    }
+
+    /// The statement of the theorem of the command `k`: elaborated, and compared with the host's.
+    fn theorem(&mut self, command: &shomei_elab::front::Command, k: usize, line: usize, syntax: &Syntax) {
+        let (module, store) = (self.work.module, &self.work.env.store);
+        let (declared, stubbed) = {
+            let names = self.elab.names();
+            let declared = declared_ident(names, &command.stx).map(|d| names.display(d).trim_start_matches("_root_.").to_string());
+            (declared, statement_command(names, &command.stx, self.work.native))
+        };
+        // The theorem by the host's name for it: the one of the command with a place in the file.
+        let host_name = |run: &Self| -> String {
+            run.placement.decls_of[k]
+                .iter()
+                .filter_map(|&i| match &module.elab_decls[i] {
+                    Decl::Thm { val, .. } if run.placement.range_of.contains_key(&Name::from(val.name)) => Some(store.names.display(val.name).to_string()),
+                    _ => None,
+                })
+                .find(|n| declared.as_deref().is_none_or(|d| names_it(n, d)))
+                .or(declared.clone())
+                .unwrap_or_else(|| "example".into())
+        };
+        let left_out = match (&self.tainted, &stubbed) {
+            (Some(why), _) => Some(format!("after {why}")),
+            (None, None) => Some("a theorem under `#guard_msgs`".into()),
+            (None, Some(_)) => None,
+        };
+        let Some(stubbed) = stubbed.filter(|_| left_out.is_none()) else {
+            let verdict = Verdict::Unsupported(left_out.unwrap_or_default());
+            let name = host_name(self);
+            self.report.theorems.push(TheoremRecord { module: module.display.clone(), name, command: k, line, verdict, seconds: 0.0 });
+            return;
+        };
+        let started = Instant::now();
+        // With nothing of the host's to take up, a theorem stays as Shomei made it (an example makes none).
+        let keep = self.work.native && declared.is_some();
+        let (stated, outcome) = self.elab.statement(&stubbed, syntax.clone(), keep);
+        let seconds = started.elapsed().as_secs_f64();
+        if let Ok(wanted) = std::env::var("SHOMEI_DEBUG_THEOREM")
+            && declared.as_deref().is_some_and(|d| d.ends_with(&wanted))
+        {
+            for c in &outcome.consts {
+                eprintln!("[debug] made {} : {}", self.elab.display(c.name), self.elab.show(c.ty));
+            }
+            for &i in &self.placement.decls_of[k] {
+                for c in consts_of_decl(&module.elab_decls[i]) {
+                    eprintln!("[debug] host {} : {}", self.elab.display(c.name), self.elab.show(c.ty));
+                }
+            }
+            for error in outcome.errors.iter().chain(&outcome.unsupported) {
+                eprintln!("[debug] error: {error}");
+            }
+        }
+        // A statement made with an error in it (Lean puts `sorry` where it found one) is no statement.
+        let clean = outcome.errors.is_empty() && outcome.unsupported.is_empty();
+        let mut judged = false;
+        for s in stated.iter().filter(|_| clean) {
+            // What the elaboration made besides the theorem (auxiliary lemmas) is not a statement of the file.
+            let name = store.names.display(s.name).to_string();
+            if declared.as_deref().is_some_and(|d| !names_it(&name, d)) {
+                continue;
+            }
+            judged = true;
+            let verdict = self.judge(s);
+            self.report.theorems.push(TheoremRecord { module: module.display.clone(), name, command: k, line, verdict, seconds });
+        }
+        if !judged {
+            let verdict = if !outcome.unsupported.is_empty() {
+                Verdict::Unsupported(outcome.unsupported.join("; "))
+            } else {
+                Verdict::Failed(outcome.errors.first().cloned().unwrap_or_else(|| "no theorem was made".into()))
+            };
+            let name = host_name(self);
+            self.report.theorems.push(TheoremRecord { module: module.display.clone(), name, command: k, line, verdict, seconds });
+        }
+    }
+}
+
+/// Elaborate the commands of a module: the statements of its theorems when `work.judge`, and what changes the
+/// scope of the commands after; the rest is the host's.  The macros the module defines, as finished.
+pub(crate) fn elaborate_module(work: &ModuleWork, names: &mut Names, report: &mut StatementReport) -> Result<FxHashMap<Name, shomei_elab::front::macros::MacroDef>> {
+    let (env, module, text, parsed) = (work.env, work.module, work.text, work.parsed);
+    let store = &env.store;
+    let mut finished: FxHashMap<Name, shomei_elab::front::macros::MacroDef> = FxHashMap::default();
+    let imports: Vec<ImportOf> = module
+        .imports
+        .iter()
+        .map(|i| ImportOf { module: store.names.display(i.module).to_string(), public: i.exported, all: i.all, meta: i.meta })
+        .collect();
+    let elab = FileElab::new(env.clone(), work.info.clone(), &module.display, module.is_module, &imports, text, work.options).map_err(HostError)?;
+    let placement = place(work, names)?;
+    report.unplaced_constants += placement.early_decls.iter().map(|&i| module.elab_decls[i].consts().len()).sum::<usize>();
+    report.unplaced_records += placement.early_records.len();
+    let host_theorems = module
+        .elab_decls
         .iter()
         .filter_map(|d| match d {
             Decl::Thm { val, .. } => Some((val.name, (&val.lparams, val.ty))),
             _ => None,
         })
         .collect();
-    let adopt = |elab: &mut FileElab, stx: &Stx, decls: &[usize], recs: &[usize], report: &mut StatementReport| {
-        let mut consts = Vec::new();
-        for &i in decls {
-            let decl = &module.decls[i];
-            for c in consts_of_decl(decl) {
-                let export = export_of(decl, c.name.id());
-                consts.push((c, export));
-            }
-        }
-        let recs: Vec<Record> = recs.iter().map(|&i| records[i].clone()).collect();
-        if let Err(error) = elab.adopt(stx, consts, &recs) {
-            report.adoption_errors.push(format!("{}: {}", module.display, error.lines().next().unwrap_or("")));
-        }
-    };
+    let mut run = Run { elab, work, placement: &placement, host_theorems, report, tainted: None };
+    if let Some(Note::Import { module }) = parsed.notes.iter().find(|n| matches!(n, Note::Import { .. })) {
+        run.taint(1, format!("the import of {module}, which is not there"));
+    }
 
     for (k, command) in parsed.commands.iter().enumerate() {
-        if k == 0 && (!early_decls.is_empty() || !early_records.is_empty()) {
-            adopt(&mut elab, &command.stx, &early_decls, &early_records, report);
+        let line = placement.line_of(command.start as usize);
+        if k == 0 {
+            run.adopt(&command.stx, None, line);
         }
-        let syntax: shomei_elab::driver::Syntax = Some(Rc::new(command.syntax.clone()));
-        let kind = kind_name(elab.names(), &command.stx);
-        if !command.defined.is_empty() {
-            // What the host made of the command first: a macro's template may name it.
-            if !decls_of[k].is_empty() || !records_of[k].is_empty() {
-                adopt(&mut elab, &command.stx, &decls_of[k], &records_of[k], report);
-            }
-            for def in elab.finish_macros(&command.defined) {
-                finished.insert(def.decl, def);
-            }
-            continue;
-        }
-        let line = line_of(command.start as usize);
-        if let Some(stubbed) = statement_command(elab.names(), &command.stx) {
-            let started = Instant::now();
-            let (stated, outcome) = elab.statement(&stubbed, syntax);
-            let seconds = started.elapsed().as_secs_f64();
-            if let Ok(wanted) = std::env::var("SHOMEI_DEBUG_THEOREM")
-                && declared_ident(elab.names(), &command.stx).is_some_and(|d| elab.display(d).ends_with(&wanted))
-            {
-                for c in &outcome.consts {
-                    eprintln!("[debug] made {} : {}", elab.display(c.name), elab.show(c.ty));
-                    if let Some(value) = c.value_if_ready().filter(|_| !matches!(c.kind, shomei_elab::env::Kind::Thm { .. })) {
-                        eprintln!("[debug]   := {}", elab.show(value));
-                    }
-                }
-                for &i in &decls_of[k] {
-                    for c in consts_of_decl(&module.decls[i]) {
-                        eprintln!("[debug] host {} : {}", elab.display(c.name), elab.show(c.ty));
-                    }
-                }
-                if let Ok(other) = std::env::var("SHOMEI_DEBUG_CONST") {
-                    for decl in &module.decls {
-                        for c in consts_of_decl(decl) {
-                            if elab.display(c.name) == other {
-                                eprintln!("[debug] host {} : {}", other, elab.show(c.ty));
-                                if let Some(value) = c.value_if_ready() {
-                                    eprintln!("[debug]   := {}", elab.show(value));
-                                    for made in &outcome.consts {
-                                        if let Some(mine) = made.value_if_ready() {
-                                            eprintln!("[debug]   against {}: {:?}", elab.display(made.name), elab.eqv_difference(mine, value));
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            // The theorem the command is for: the host's theorem with a declaration range in the command whose
-            // name ends as the declared identifier does.
-            let declared = declared_ident(elab.names(), &command.stx);
-            let declared_text = declared.map(|d| elab.display(d));
-            let mut judged: FxHashSet<NameId> = FxHashSet::default();
-            let judge = |s: &Stated| -> Verdict {
-                match host_theorems.get(&s.name) {
-                    None => Verdict::NotInHost,
-                    Some((lparams, ty)) => {
-                        if **lparams != s.lparams {
-                            let show = |ps: &[NameId]| ps.iter().map(|p| store.names.display(*p).to_string()).collect::<Vec<_>>().join(", ");
-                            return Verdict::Differs(format!("universe parameters: [{}] for the host's [{}]", show(&s.lparams), show(lparams)));
-                        }
-                        let is_theorem = |_: NameId| false;
-                        let mut comparison = shomei_store::s2::Comparison::new(store, &is_theorem);
-                        if comparison.types_agree(s.ty, *ty) {
-                            Verdict::Agrees
-                        } else {
-                            let what = shomei_store::s2::first_difference(store, s.ty, *ty).unwrap_or_else(|| "the types differ".into());
-                            Verdict::Differs(format!("{what}\n  shomei: {}\n  host:   {}", elab.show(s.ty.into()), elab.show((*ty).into())))
-                        }
-                    }
-                }
+        let syntax: Syntax = Some(Rc::new(command.syntax.clone()));
+        // What the reader could not follow of the command.
+        for note in &parsed.notes[command.notes.clone()] {
+            let why = match note {
+                Note::ParseError { message, .. } => format!("a command that did not parse ({})", first_line(message)),
+                Note::Syntax { message, .. } => format!("an extension of the syntax that was not followed ({})", first_line(message)),
+                Note::UnknownEffect { kind } => format!("the command `{kind}`, which runs code"),
+                _ => continue,
             };
-            // A statement made with an error in it (Lean puts `sorry` where it found one) is no statement.
-            let clean = outcome.errors.is_empty() && outcome.unsupported.is_empty();
-            for s in stated.iter().filter(|_| clean) {
-                // What the elaboration made besides the theorem (auxiliary lemmas) is not a statement of the file.
-                let name = Name::from(s.name);
-                if !range_of.contains_key(&name) && host_theorems.contains_key(&s.name) && declared_text.as_deref().is_some_and(|d| !store.names.display(s.name).ends_with(d)) {
-                    continue;
+            run.taint(line, why);
+        }
+        let (inner, theorem, marked) = {
+            let names = run.elab.names();
+            let inner = innermost(names, &command.stx);
+            let theorem = is_theorem(names, inner) || (work.native && is_example(names, inner));
+            let marked = work.marked.is_some_and(|mark| declared_ident(names, inner).is_some_and(|d| names.display(d).contains(mark)));
+            (inner.clone(), theorem, marked)
+        };
+        if theorem {
+            if work.judge || marked {
+                run.theorem(command, k, line, &syntax);
+            }
+            run.adopt(&command.stx, Some(k), line);
+            run.local_parts(&inner, k, line, &syntax);
+        } else {
+            // What the host made of the command first: a macro's template may name it.
+            run.adopt(&command.stx, Some(k), line);
+            if !command.defined.is_empty() {
+                for def in run.elab.finish_macros(&command.defined) {
+                    finished.insert(def.decl, def);
                 }
-                if declared_text.as_deref().is_some_and(|d| !store.names.display(s.name).ends_with(d)) {
-                    continue;
-                }
-                judged.insert(s.name);
-                report.theorems.push(TheoremRecord { module: module.display.clone(), name: store.names.display(s.name).to_string(), line, verdict: judge(s), seconds });
+                continue;
             }
-            if judged.is_empty() {
-                // No statement was made: the theorem is the host's one of that name in this command.
-                let name = decls_of[k]
-                    .iter()
-                    .filter_map(|&i| match &module.decls[i] {
-                        Decl::Thm { val, .. } if range_of.contains_key(&Name::from(val.name)) => Some(store.names.display(val.name).to_string()),
-                        _ => None,
-                    })
-                    .find(|n| declared_text.as_deref().is_none_or(|d| n.ends_with(d)))
-                    .or(declared_text.clone())
-                    .unwrap_or_else(|| "?".into());
-                let verdict = if !outcome.unsupported.is_empty() {
-                    Verdict::Unsupported(outcome.unsupported.join("; "))
-                } else {
-                    Verdict::Failed(outcome.errors.first().cloned().unwrap_or_else(|| "no theorem was made".into()))
-                };
-                report.theorems.push(TheoremRecord { module: module.display.clone(), name, line, verdict, seconds });
-            }
-            adopt(&mut elab, &command.stx, &decls_of[k], &records_of[k], report);
-        } else if SCOPE_COMMANDS.contains(&kind.as_str()) || is_local_attribute(elab.names(), &command.stx) {
-            let outcome = elab.command(&command.stx, syntax);
-            if let Some(error) = outcome.errors.first() {
-                report.scope_errors.push(format!("{}:{line}: {kind}: {}", module.display, error.lines().next().unwrap_or("")));
-            }
-            if !decls_of[k].is_empty() || !records_of[k].is_empty() {
-                adopt(&mut elab, &command.stx, &decls_of[k], &records_of[k], report);
-            }
-        } else if !decls_of[k].is_empty() || !records_of[k].is_empty() {
-            adopt(&mut elab, &command.stx, &decls_of[k], &records_of[k], report);
+            run.follow(&command.stx, k, line, &syntax, 0);
         }
     }
     Ok(finished)

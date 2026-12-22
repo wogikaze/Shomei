@@ -404,6 +404,21 @@ pub(crate) fn unsupported(what: impl Into<String>) -> crate::meta::Ex {
     crate::meta::Ex::error(text)
 }
 
+/// An option that the engine has no setting for was set.  Unless it is one that changes nothing of what a term
+/// elaborates to (how messages are shown, what linters and tactics do, what is traced), what is elaborated under
+/// it is reported as unsupported: Lean may make something else of it.
+pub fn unknown_option(name: &str) {
+    const FAMILIES: [&str; 16] = [
+        "linter.", "pp.", "trace.", "profiler", "warn", "diagnostics", "debug.", "compiler.", "format.", "lang.", "tactic.", "aesop.", "grind.", "simp", "eval.",
+        "server.",
+    ];
+    const NAMES: [&str; 6] = ["quotPrecheck", "quotPrecheck.allowSectionVars", "allowUnsafeReducibility", "backward.dsimp.useDefEqAttr", "stderrAsMessages", "printMessageEndPos"];
+    if FAMILIES.iter().any(|family| name.starts_with(family)) || NAMES.contains(&name) {
+        return;
+    }
+    let _ = unsupported(format!("the option `{name}`"));
+}
+
 /// What was met and is not supported since the last call.
 pub fn take_unsupported() -> Vec<String> {
     UNSUPPORTED.with(|u| std::mem::take(&mut *u.borrow_mut()))

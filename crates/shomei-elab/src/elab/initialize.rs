@@ -99,14 +99,12 @@ impl<C: Core> Elab<C> {
     /// column in characters).
     pub(super) fn elab_panic(&mut self, stx: &crate::syntax::Syntax, expected: Option<crate::expr::Expr>) -> R<crate::expr::Expr> {
         let pos = stx.head_pos().unwrap_or(0) as usize;
-        let (line, col) = match &self.parser_view {
-            Some(v) => {
-                let before = &v.src[..pos.min(v.src.len())];
-                let line = before.matches('\n').count() + 1;
-                let col = before.rsplit('\n').next().map_or(0, |l| l.chars().count());
-                (line, col)
-            }
-            None => (1, 0),
+        let src = self.source();
+        let (line, col) = {
+            let before = &src[..src.floor_char_boundary(pos.min(src.len()))];
+            let line = before.matches('\n').count() + 1;
+            let col = before.rsplit('\n').next().map_or(0, |l| l.chars().count());
+            (line, col)
         };
         let module = self.m.st_ref().names.display(self.module).to_string();
         let arg = stx.arg(1);

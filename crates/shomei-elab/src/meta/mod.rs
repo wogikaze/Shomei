@@ -1105,7 +1105,8 @@ impl Opts {
             "linter.unusedSimpArgs" => self.linter_unused_simp_args = Some(on),
             "linter.all" => self.linter_all = Some(on),
             "warn.sorry" => self.warn_sorry = on,
-            _ => {}
+            // An option the engine has no setting for: what is elaborated under it may not be what Lean makes.
+            _ => crate::elab::lean_meta::unknown_option(name),
         }
     }
 }

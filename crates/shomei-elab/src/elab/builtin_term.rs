@@ -227,8 +227,9 @@ impl<C: Core> Elab<C> {
     /// (`mkFreshUserName`), the range the current reference's; `_sorry` alone without a position.
     fn sorry_label(&mut self) -> Name {
         let r = self.get_ref().clone();
-        let range = match (r.head_pos(), r.tail_end(), self.parser_view.as_ref()) {
-            (Some(p), Some(e), Some(v)) => Some((source_position(&v.src, p as usize), source_position(&v.src, e as usize))),
+        let src = self.source();
+        let range = match (r.head_pos(), r.tail_end()) {
+            (Some(p), Some(e)) => Some((source_position(&src, p as usize), source_position(&src, e as usize))),
             _ => None,
         };
         let mut base = Name::ANON;

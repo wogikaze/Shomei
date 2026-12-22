@@ -120,11 +120,6 @@ impl<C: Core> Elab<C> {
         Ok(self.scope_option(option).or_else(|| self.scope_option("linter.all")).as_deref() != Some("false"))
     }
 
-    /// A simp set can share its name with an attribute with its own syntax and semantics.
-    pub fn dependency_attribute(&mut self, _n: crate::name::Name) -> Option<AttrKind> {
-        None
-    }
-
     /// Lean's `findDeprecatedArg? env decl arg`'s new parameter: `None` when `arg` is no deprecated parameter of `decl`, `Some(None)` when it was removed.
     pub(in crate::elab) fn deprecated_arg_of(&mut self, _decl: Name, _arg: Name) -> R<Option<Option<Name>>> {
         Ok(None)
@@ -409,9 +404,6 @@ impl<C: Core> Elab<C> {
     /// Apply pending scope changes to `macroAttribute` when already materialized so `open` and `namespace` pay for their own scoped macro activations instead of deferr.
     pub(crate) fn lean_meta_sync_macro_scopes(&mut self) {}
 
-    pub(in crate::elab) fn lean_meta_tactic(&mut self, _stx: &Stx, _goals: &mut Goals) -> Option<R<()>> {
-        None
-    }
 
 
 

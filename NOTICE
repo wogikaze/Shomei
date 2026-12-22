@@ -3,11 +3,18 @@ Copyright 2026 the Shomei authors
 
 crates/shomei-elab ports code from leap (https://github.com/zksecurity/leap,
 Copyright 2026 zkSecurity, Apache License 2.0): the parser (src/parse), the
-syntax trees (src/syntax.rs), the commands that extend syntax
-(src/elab/syntax_cmds), name resolution (src/elab/resolve.rs), hygienic names
-(src/elab/hygiene.rs), the term operations (src/term.rs, src/shared.rs,
-src/units.rs, src/pretty/names.rs) and the algorithms on universe levels in
-src/level.rs.  The files say where they were changed.
+syntax trees (src/syntax.rs), the elaborator (src/elab, with the commands
+that extend syntax, name resolution and hygienic names), its meta layer
+(src/meta, src/core.rs), the elaboration data and its records (src/info,
+src/record.rs, src/record_bin.rs, src/modules.rs), the display of terms
+(src/pp.rs, src/pretty), the term operations (src/term.rs, src/shared.rs,
+src/units.rs, src/branch_terms.rs), the algorithms on universe levels in
+src/level.rs, and the helpers src/json.rs, src/known.rs, src/lean_map.rs,
+src/artifact.rs and src/stack.rs.  Where leap's elaborator runs Lean code,
+this one does not: those calls are replaced (src/elab/lean_meta), and
+leap's kernel worker, Lean runtime, build and language server are left out
+(the files of those names are stand-ins).  The files say where they were
+changed.
 
 leap's parser and elaborator port algorithms and behavior from Lean 4 and
 Lake (Copyright Microsoft Corporation and the Lean contributors) and from
@@ -15,4 +22,5 @@ Batteries and Mathlib (Copyright their contributors), all licensed under the
 Apache License 2.0.
 
 crates/shomei-host/lean/ShomeiHost/Parser.lean is adapted from leap's
-bench/file-build/ParseExport.lean.
+bench/file-build/ParseExport.lean, and ShomeiHost/ElabMeta.lean from the
+`meta` command of leap's TermElab.lean.

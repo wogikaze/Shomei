@@ -2106,6 +2106,11 @@ impl<C: Core> Elab<C> {
         if self.m.sees_name_in_view(name) {
             return Ok(());
         }
+        // Shomei: a signature that is not closed cannot stand for the theorem (its elaboration ended in an error
+        // that left it open): nothing is installed.
+        if self.m.st_ref().has_fvar(sig.ty) || self.m.st_ref().ex.has_any_mvar(sig.ty) {
+            return Ok(());
+        }
         // The value nothing reads: the elaborator unfolds no theorem, and Lean code sees the fallback's.
         let value = {
             let st = self.m.st();

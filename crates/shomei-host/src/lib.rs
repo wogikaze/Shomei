@@ -15,7 +15,7 @@ pub mod tool;
 pub mod toolchain;
 pub mod workspace;
 
-pub use host::{ExportRequest, Host, HostKind};
+pub use host::{ExportRequest, Host, HostKind, Message};
 pub use tool::{DeclFiles, HostTool, Level};
 pub use toolchain::{HostError, Leap, LeanToolchain, Result};
 pub use workspace::Workspace;

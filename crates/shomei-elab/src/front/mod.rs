@@ -291,7 +291,7 @@ impl Kinds {
             scoped: t("scoped"),
             root: names.of("_root_"),
             aux_makers: vec![t("match"), t("matchAlts"), t("letrec"), c("whereDecls"), t("whereDecls"), t("fun")],
-            unknown_effect: vec![c("runCmd"), c("runElab"), c("runMeta"), c("run_cmd"), c("run_elab"), c("run_meta")],
+            unknown_effect: vec![names.of("Lean.runCmd"), names.of("Lean.runElab"), names.of("Lean.runMeta")],
         }
     }
 }
@@ -320,6 +320,8 @@ pub struct FileState<'a> {
     /// What the file sees, with the constants it has made.
     env: Env,
     view: View,
+    /// The view with the file's own module in full, when the file is the source of a module of the environment.
+    view_with_own: Option<View>,
     module: Name,
     /// The module's index, when the file is the source of a module of the
     /// environment (a dependency).
@@ -426,6 +428,17 @@ struct FileNames<'a, 'b> {
     with_own: bool,
 }
 
+impl FileNames<'_, '_> {
+    /// The view the facts about names are read in: with the module's own (its `export`s, what it protects) when
+    /// its own declarations are in scope.
+    fn facts_view(&self) -> &View {
+        match &self.fs.view_with_own {
+            Some(view) if self.with_own => view,
+            _ => &self.fs.view,
+        }
+    }
+}
+
 impl crate::elab::resolve::GlobalNames for FileNames<'_, '_> {
     fn names(&mut self) -> &mut crate::name::Names {
         &mut self.fs.st.names
@@ -437,10 +450,10 @@ impl crate::elab::resolve::GlobalNames for FileNames<'_, '_> {
         self.fs.env.contains(n) || self.with_own && self.fs.own_declares(n)
     }
     fn is_protected(&self, n: Name) -> bool {
-        self.fs.store.has_fact(&self.fs.view, n.id(), fact::PROTECTED)
+        self.fs.store.has_fact(self.facts_view(), n.id(), fact::PROTECTED)
     }
     fn alias_targets(&self, n: Name) -> Vec<Name> {
-        self.fs.store.facts(&self.fs.view, n.id(), fact::ALIAS).map(|f| Name(f.a)).collect()
+        self.fs.store.facts(self.facts_view(), n.id(), fact::ALIAS).map(|f| Name(f.a)).collect()
     }
     fn private_modules(&self) -> Vec<Name> {
         vec![self.fs.module]
@@ -825,6 +838,11 @@ impl Session {
                 store,
                 full,
                 env: Env::new(store.clone(), view.clone()),
+                view_with_own: store.module_index(module_name.id()).map(|own| {
+                    let mut with_own = view.clone();
+                    with_own.set(own, shomei_store::env::Access::All);
+                    with_own
+                }),
                 view,
                 module: module_name,
                 own: store.module_index(module_name.id()),
@@ -1421,7 +1439,7 @@ pub fn last_component(names: &crate::name::Names, n: Name) -> Option<String> {
 
 /// The version of what [`DependencySyntax`] holds and of the reading that
 /// makes it.  A pack made by another version is made again.
-pub const SYNTAX_VERSION: u32 = 6;
+pub const SYNTAX_VERSION: u32 = 7;
 
 /// What reading the sources of an environment's modules gives beyond the
 /// host's record of them: the macros that expand without running code, the

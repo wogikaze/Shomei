@@ -94,6 +94,33 @@ fn lean_name_set(modules: Option<&[String]>) -> String {
     }
 }
 
+/// A message of Lean about a file (`lean --json`): where it is (the line from 1, the column in characters from
+/// 0) and what it says.
+#[derive(Clone, Debug)]
+pub struct Message {
+    pub line: usize,
+    pub column: usize,
+    pub error: bool,
+    pub text: String,
+}
+
+/// The messages in what `lean --json` printed: one JSON object a line.  What else is printed is not a message.
+fn messages(output: &Output) -> Vec<Message> {
+    let mut out = Vec::new();
+    for line in output.stdout.lines() {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else { continue };
+        let Some(pos) = value.get("pos") else { continue };
+        let at = |key: &str| pos.get(key).and_then(serde_json::Value::as_u64).unwrap_or(0) as usize;
+        out.push(Message {
+            line: at("line"),
+            column: at("column"),
+            error: value.get("severity").and_then(serde_json::Value::as_str) == Some("error"),
+            text: value.get("data").and_then(serde_json::Value::as_str).unwrap_or_default().to_string(),
+        });
+    }
+    out
+}
+
 impl Host {
     /// The host to use: the one asked for, or Leap when it is installed and
     /// the official toolchain otherwise (D10, D26).
@@ -129,6 +156,34 @@ impl Host {
         };
         command.arg("build").args(targets).current_dir(&workspace.root);
         run(&mut command, timeout)
+    }
+
+    /// Elaborate the file at `path` in the project with the official Lean, as a build of the project would (the
+    /// project's dependencies on the search path, the Lean options `options` given as name and value): the
+    /// messages Lean has for it.  Nothing is written.
+    pub fn elaborate_file(&self, workspace: &Workspace, path: &Path, options: &[(String, String)], timeout: Duration) -> Result<Vec<Message>> {
+        let mut command = self.lean.command(&self.lean.lake());
+        command.arg("env").arg("lean").arg("--json");
+        for (name, value) in options {
+            command.arg("-D").arg(format!("{name}={value}"));
+        }
+        command.arg(path).current_dir(&workspace.root);
+        Ok(messages(&run(&mut command, timeout)?))
+    }
+
+    /// Elaborate the file at `path` with the official Lean and nothing but its own libraries, from the file's
+    /// directory, with the Lean options `options`: the messages Lean has for it.
+    pub fn elaborate_alone(&self, path: &Path, options: &[(String, String)], timeout: Duration) -> Result<Vec<Message>> {
+        let mut command = self.lean.command(&self.lean.lean());
+        command.arg("--json");
+        for (name, value) in options {
+            command.arg("-D").arg(format!("{name}={value}"));
+        }
+        command.arg(path);
+        if let Some(dir) = path.parent() {
+            command.current_dir(dir);
+        }
+        Ok(messages(&run(&mut command, timeout)?))
     }
 
     /// Write the declarations asked for into `out_dir`.

@@ -61,6 +61,30 @@ pub fn theorem_without_proof(names: &crate::name::Names, stx: &Stx) -> Option<St
     Some(Stx::Node(*info, *kind, vec![args[0].clone(), theorem].into()))
 }
 
+/// The `example` command `stx` as a theorem named `name`, when it gives a type: what is elaborated to get the
+/// statement of an example, as a theorem's is.  (An example whose type is no proposition is no theorem: its
+/// statement is then refused, which leaves it to the host.)
+pub fn example_as_theorem(names: &crate::name::Names, stx: &Stx, name: Name) -> Option<Stx> {
+    if !kind_is(names, stx, "Lean.Parser.Command.declaration") {
+        return None;
+    }
+    let Stx::Node(info, kind, args) = stx else { return None };
+    let example = args.get(1)?;
+    if !kind_is(names, example, "Lean.Parser.Command.example") {
+        return None;
+    }
+    // `example` optDeclSig declVal; optDeclSig: binders (typeSpec)?
+    let Stx::Node(example_info, _, parts) = example else { return None };
+    let [_, signature, value] = &parts[..] else { return None };
+    let binders = signature.args().first()?.clone();
+    let type_spec = signature.args().get(1)?.args().first()?.clone();
+    let id = Stx::Ident(Info::None, (0, 0), name, Vec::new());
+    let decl_id = node(names, "Lean.Parser.Command.declId", vec![id, node(names, "null", Vec::new())]);
+    let decl_sig = node(names, "Lean.Parser.Command.declSig", vec![binders, type_spec]);
+    let theorem = Stx::Node(*example_info, names.of("Lean.Parser.Command.theorem"), vec![atom("theorem"), decl_id, decl_sig, value.clone()].into());
+    Some(Stx::Node(*info, *kind, vec![args[0].clone(), theorem].into()))
+}
+
 impl<C: Core> Elab<C> {
     /// The command elaborators of Lean that leap-elab leaves to interpreted Lean, by their declarations: the ones
     /// ported here.
@@ -185,6 +209,27 @@ impl<C: Core> Elab<C> {
         };
         self.scope.options.push((name, text));
         Ok(())
+    }
+
+    /// A term whose kind a library declares with an elaborator that is code: the ones Shomei knows.  `None`: the
+    /// kind is not one of them.
+    pub(in crate::elab) fn catalog_term(&mut self, stx: &crate::syntax::Syntax, _expected: Option<Expr>) -> Option<R<Expr>> {
+        let crate::syntax::Node::Node(kind, _) = &*stx.0 else { return None };
+        let kind = self.m.st_ref().names.display(*kind).to_string();
+        match kind.as_str() {
+            // Mathlib's `Type*` and `Sort*` (`Mathlib/Tactic/TypeStar.lean`): a sort of a fresh universe parameter
+            // `u_i`, the first not among the level names, which it joins.
+            "Lean.Elab.Term.termType*" => {
+                let u = self.fresh_level_param();
+                let u = self.m.st().lv.succ(u);
+                Some(Ok(self.m.st().sort(u)))
+            }
+            "Lean.Elab.Term.termSort*" => {
+                let u = self.fresh_level_param();
+                Some(Ok(self.m.st().sort(u)))
+            }
+            _ => None,
+        }
     }
 
     /// A command whose kind a library declares with a macro or an elaborator that is code: the ones Shomei knows.
