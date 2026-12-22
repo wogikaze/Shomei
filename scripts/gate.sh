@@ -126,8 +126,16 @@ M2.1)
     # targets (premise V5); `simp` takes time in proportion to its rewrites.
     cargo test --release -p shomei-build --test goal_gate -- --include-ignored --nocapture --test-threads 1
     ;;
+M2.2)
+    cargo test --workspace
+    scripts/corpus.sh
+    # The tactics of libraries that Shomei has its own versions of, on a
+    # small project that imports Mathlib: every theorem is Shomei's own,
+    # and the goals after each tactic are the host's.
+    cargo test --release -p shomei-build --test mathlib_gate -- --include-ignored --nocapture --test-threads 1
+    ;;
 *)
-    echo "usage: scripts/gate.sh <sub-goal>, one of: M0.1 M0.2 M0.3 M0.4 M1.1 M1.2 M1.3 M1.4 M2.1" >&2
+    echo "usage: scripts/gate.sh <sub-goal>, one of: M0.1 M0.2 M0.3 M0.4 M1.1 M1.2 M1.3 M1.4 M2.1 M2.2" >&2
     exit 64
     ;;
 esac

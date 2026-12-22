@@ -424,6 +424,15 @@ impl<C: Core> Elab<C> {
         for def in &defs {
             let def = &finished(def);
             let Some(native) = &def.native else {
+                // A macro of a library whose definition is code, which Shomei knows the behaviour of.
+                match self.known_term_macro(def.decl, stx) {
+                    Some(Ok(())) => continue,
+                    Some(Err(e)) => return Some(Err(e)),
+                    None => {}
+                }
+                if std::env::var_os("SHOMEI_DEBUG_MACROS").is_some() {
+                    eprintln!("[macros] code: {}", self.m.st_ref().names.display(def.decl));
+                }
                 let kind = self.m.st_ref().names.display(*kind);
                 return Some(Err(unsupported(format!("a macro for `{kind}` whose definition is code"))));
             };
@@ -442,6 +451,35 @@ impl<C: Core> Elab<C> {
                     }
                 });
             }
+        }
+        None
+    }
+
+    /// What a macro of a library does with the term `stx`, for the macros whose definitions are code and whose
+    /// behaviour Shomei knows: `Some(Ok(()))` when the macro does not take the syntax
+    /// (`Macro.throwUnsupported`: the next macro or the elaborator has it), an error when it would expand it in a
+    /// way Shomei does not follow.  `None` for a macro Shomei does not know.
+    ///
+    /// - Qq's rule for `match` (`Qq/Match.lean`) takes a `match` one of whose patterns has `~q(…)` in it.
+    /// - Mathlib's rule for structure instances (`Mathlib/Tactic/Spread.lean`) takes an instance with a field
+    ///   `__ := e`, whose fields are all of the form `name := e`.
+    fn known_term_macro(&mut self, decl: Name, stx: &Stx) -> Option<R<()>> {
+        fn any_node(stx: &Stx, f: &mut dyn FnMut(&Stx) -> bool) -> bool {
+            f(stx) || stx.args().iter().any(|a| any_node(a, f))
+        }
+        let shown = self.m.st_ref().names.display(decl).to_string();
+        if shown.contains("_aux_Qq_Match___macroRules_Lean_Parser_Term_match") {
+            // The patterns are the left-hand sides of the alternatives.
+            let alts = stx.args().last().cloned().unwrap_or_else(Stx::missing);
+            let names = &self.m.st_ref().names;
+            let quoted = any_node(&alts, &mut |s| matches!(&*s.0, crate::syntax::Node::Node(k, _) if names.display(*k).starts_with("Qq.")));
+            return Some(if quoted { Err(unsupported("a `match` on `~q(…)`")) } else { Ok(()) });
+        }
+        if shown.contains("_aux_Mathlib_Tactic_Spread___macroRules_Lean_Parser_Term_structInst") {
+            let spread = self.m.n("__");
+            let names = &self.m.st_ref().names;
+            let has_spread = any_node(stx, &mut |s| s.ident_name().is_some_and(|n| names.erase_macro_scopes(n) == spread));
+            return Some(if has_spread { Err(unsupported("a structure instance with a field `__ := e`")) } else { Ok(()) });
         }
         None
     }
