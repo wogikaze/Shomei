@@ -1512,7 +1512,10 @@ impl<'a> Run<'a> {
                 if self.work.holes {
                     shomei_elab::reads::begin();
                 }
+                // The tactic steps of a statement are recorded when it is elaborated with its proof.
+                shomei_elab::tactic_dump::pause(true);
                 let (stated, outcome) = self.elab.statement(&stubbed, syntax.clone(), keep);
+                shomei_elab::tactic_dump::pause(false);
                 let seconds = started.elapsed().as_secs_f64();
                 if self.work.holes {
                     let reads = shomei_elab::reads::take();

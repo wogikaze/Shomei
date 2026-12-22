@@ -93,6 +93,10 @@ impl Replay for Pending {
 /// The constants a term mentions.
 pub fn mentioned(env: &Env, root: ExprId, seen: &mut FxHashSet<ExprId>, out: &mut Vec<NameId>) {
     let mut stack = vec![root];
+    // A literal stands for an application of constants it does not name, which the kernel has to have when it
+    // takes the literal apart: `String.ofList` of `Char.ofNat`s for a string, the constructors of `Nat` for a
+    // number.
+    let (mut strings, mut numbers) = (false, false);
     while let Some(e) = stack.pop() {
         if !seen.insert(e) {
             continue;
@@ -101,6 +105,14 @@ pub fn mentioned(env: &Env, root: ExprId, seen: &mut FxHashSet<ExprId>, out: &mu
         match node.view() {
             E::Const(name, _) => out.push(name),
             E::Proj(name, ..) => out.push(name),
+            E::Str(_) if !strings => {
+                strings = true;
+                out.extend(["String.ofList", "Char.ofNat"].iter().filter_map(|name| env.store.names.find_dotted(name)));
+            }
+            E::Nat(_) if !numbers => {
+                numbers = true;
+                out.extend(env.store.names.find_dotted("Nat"));
+            }
             _ => {}
         }
         let (children, n) = node.children();

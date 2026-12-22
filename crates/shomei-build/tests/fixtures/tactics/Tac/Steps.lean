@@ -138,4 +138,11 @@ theorem matcher_in_a_goal_again (xs : List (Nat × Nat)) (k : Nat) (h : (xs.find
   · rw [h] at h₁
     cases h₁
 
+theorem split_overlap (o : Option (Option Nat)) (t : Nat)
+    (h : match o with
+         | some (some _) => t = 1
+         | some _ => t = 2
+         | none => t = 3) : t ≠ 0 := by
+  split at h <;> subst h <;> simp
+
 end Tac

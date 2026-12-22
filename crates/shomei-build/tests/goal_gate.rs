@@ -58,6 +58,9 @@ fn show(what: &str, report: &GoalReport) {
             println!("[goals] {what}:     {example}");
         }
     }
+    for example in report.unmatched_examples.iter().take(40) {
+        println!("[goals] {what}:     {example}");
+    }
     for (label, kinds) in [("recorded unevenly", &report.uneven_kinds), ("the host has none of", &report.without_host_kinds)] {
         let mut kinds: Vec<(&String, &usize)> = kinds.iter().collect();
         kinds.sort_by(|a, b| b.1.cmp(a.1));
@@ -84,11 +87,11 @@ fn the_goals_after_each_step_are_the_hosts() {
     show("fixture", &report);
     assert_eq!(report.steps - report.agreeing, 0, "a step leaves other goals than Lean's");
     // Every theorem of the two files is proved by Shomei, and its steps are found in the host's record.
-    assert_eq!(checked.totals().own, 70, "{}", checked.summary());
-    assert_eq!(report.theorems, 70);
+    assert_eq!(checked.totals().own, 84, "{}", checked.summary());
+    assert_eq!(report.theorems, 84);
     assert_eq!(report.theorems_agreeing, report.theorems);
     assert_eq!(report.theorems_paired, 0, "a constant a proof makes has another name than the host's");
-    assert!(report.steps >= 540, "{}", report.steps);
+    assert!(report.steps >= 600, "{}", report.steps);
     // The steps are the nodes of the info trees, which are Lean's: both sides record the same tactics, as often.
     assert_eq!((report.uneven, report.without_host), (0, 0), "the tactics recorded are not the host's");
     assert!(report.failed >= 3, "{}", report.failed);

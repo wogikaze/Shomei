@@ -108,10 +108,12 @@ impl<C: Core> Elab<C> {
             self.fresh_macro_scope();
             // `expandShow` preserves the source of the `by` token in `show T from by ...`.
             let by = stx.arg(2);
+            // What the quotation makes has the place of the whole term and none of its own (`SourceInfo.fromRef`).
+            let info = stx.synth_info();
             return Some(Ok((by.kind() == self.k.by_tactic_).then(|| {
-                let value = Syntax::node(self.k.by_tactic, by.args().to_vec());
-                let from = Syntax::node(self.k.from_term, vec![Syntax::atom("from"), value]);
-                Syntax::node(k, vec![stx.arg(0), stx.arg(1), from])
+                let value = Syntax::node(self.k.by_tactic, by.args().to_vec()).quoted_at(info);
+                let from = Syntax::node(self.k.from_term, vec![Syntax::atom("from").quoted_at(info), value]).quoted_at(info);
+                Syntax::node(k, vec![stx.arg(0), stx.arg(1), from]).quoted_at(info)
             })));
         }
         if k == self.k.fun_ || k == self.k.explicit || k == self.k.forall {

@@ -209,6 +209,7 @@ impl FileElab {
                     _ => None,
                 };
                 let Some(value) = value else { continue };
+                eprintln!("[check] {name} := {}", crate::pp::pp(&e.m, value, 60));
                 let found = match e.m.check(value) {
                     Err(x) => format!("its value does not check: {}", e.ex_text(&x)),
                     Ok(()) => match e.m.infer(value) {

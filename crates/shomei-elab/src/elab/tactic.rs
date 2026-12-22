@@ -2478,7 +2478,7 @@ impl<C: Core> Elab<C> {
     pub(super) fn with_rw_rules(&mut self, tactic: &Syntax, rules: &Syntax, goals: &mut Goals, mut one: impl FnMut(&mut Self, &Syntax, bool, &mut Goals) -> R<()>) -> R<()> {
         // The token is `rewrite`'s: written in the source, or made by the macro of `rw` (and of what expands to
         // `rw`) with the place of the whole tactic, which is not a place of its own (`SourceInfo.fromRef`).
-        let expanded = tactic.kind() == self.k.tactic_rw || tactic.kind() == self.k.tactic_erw;
+        let expanded = tactic.kind() != self.k.tactic_rewrite && matches!(tactic.arg(0).atom_val(), Some("rw" | "erw"));
         let token = if expanded { Syntax::atom("rewrite").quoted_at(tactic.synth_info()) } else { tactic.arg(0) };
         let initial = Syntax::node(self.k.null, vec![token, rules.arg(0)]);
         self.with_tactic_info(&initial, tactic.kind(), goals, |_, _| Ok(()))?;

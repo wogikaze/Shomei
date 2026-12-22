@@ -75,6 +75,7 @@ pub mod simp_arith;
 pub mod simp_args;
 pub mod simp_attr;
 pub mod simp_lit;
+mod simp_procs;
 pub mod simp_stats;
 pub mod size_of;
 pub mod split;
@@ -707,6 +708,8 @@ pub struct Elab<C: Core> {
     /// view: they depend on the module's imports only.
     /// `isBuiltinSimproc`'s answers: Lean's builtin simproc declarations, fixed once its initializers ran.
     pub builtin_simprocs: rustc_hash::FxHashMap<Name, bool>,
+    /// The simproc tables made so far, by the entries of the environment they are made of (`simp_procs`).
+    pub(in crate::elab) simproc_tables: rustc_hash::FxHashMap<u64, (std::rc::Rc<Vec<lean_meta::LeanSimproc>>, crate::meta::discr::Trie, crate::meta::discr::Trie)>,
     pub extra_mod_uses_of: rustc_hash::FxHashMap<(Name, Name, bool, bool), std::rc::Rc<[(Name, bool, bool)]>>,
     /// The handler declarations `expandEval` records for a tactic kind the native elaborator takes, by module, kind,
     /// the active namespaces' hash and whether a tactic (`lean_tactic_handler`).
@@ -1141,6 +1144,7 @@ impl<C: Core> Elab<C> {
             implemented_by: Vec::new(),
             marked_meta: Default::default(),
             builtin_simprocs: Default::default(),
+            simproc_tables: Default::default(),
             extra_mod_uses_of: Default::default(),
             lean_handlers: Default::default(),
             native_tactic_unhandled: false,

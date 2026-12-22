@@ -57,6 +57,8 @@ pub struct GoalReport {
     /// The kinds of the steps that were not compared, with how many: recorded unevenly, and without the host's.
     pub uneven_kinds: BTreeMap<String, usize>,
     pub without_host_kinds: BTreeMap<String, usize>,
+    /// The first steps of each of those kinds, with their places.
+    pub unmatched_examples: Vec<String>,
     pub seconds: f64,
 }
 
@@ -269,14 +271,27 @@ fn compare_module(
         // The steps both sides recorded as often, in the order of their places.
         let mut matched: Vec<(&Key, &shomei_elab::tactic_dump::Step, &HostStep)> = Vec::new();
         for (key, mine) in ours.get(&index).into_iter().flatten() {
+            let place = |key: &Key| {
+                let written: String = text.get(key.0 as usize..key.1 as usize).unwrap_or_default().chars().take(70).collect();
+                let line = text[..(key.0 as usize).min(text.len())].matches('\n').count() + 1;
+                format!("{module}:{line}: {name}: `{}`", written.replace('\n', " "))
+            };
             let Some(theirs) = hosts.get(key) else {
                 report.without_host += mine.len();
-                *report.without_host_kinds.entry(key.2.clone()).or_default() += mine.len();
+                let kind = report.without_host_kinds.entry(key.2.clone()).or_default();
+                *kind += mine.len();
+                if *kind <= 3 * mine.len() {
+                    report.unmatched_examples.push(format!("the host has none of {}: {}", key.2, place(key)));
+                }
                 continue;
             };
             if theirs.len() != mine.len() {
                 report.uneven += mine.len();
-                *report.uneven_kinds.entry(format!("{} ({} for the host's {})", key.2, mine.len(), theirs.len())).or_default() += 1;
+                let kind = report.uneven_kinds.entry(format!("{} ({} for the host's {})", key.2, mine.len(), theirs.len())).or_default();
+                *kind += 1;
+                if *kind <= 3 {
+                    report.unmatched_examples.push(format!("{} recorded {} times, by the host {}: {}", key.2, mine.len(), theirs.len(), place(key)));
+                }
                 continue;
             }
             // A tactic that failed (inside `first`, `try`, `<;>`) has its node on both sides, with the goals it

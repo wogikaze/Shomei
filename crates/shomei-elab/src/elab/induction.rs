@@ -1244,6 +1244,21 @@ impl<C: Core> Elab<C> {
 
     /// `induction x (generalizing ys)? (with alts)?` (Lean's `evalInduction`).
     pub(super) fn tac_induction(&mut self, stx: &Syntax, goals: &mut Goals) -> R<()> {
+        if self.alts_expand(stx, 4) {
+            return self.with_tactic_info(stx, stx.kind(), goals, |me, gs| me.tac_induction_expanded(stx, gs));
+        }
+        self.tac_induction_expanded(stx, goals)
+    }
+
+    /// Lean's `expandInduction?` applies: an alternative has several left-hand sides, or none of its own right-hand
+    /// side.  Lean then runs the tactic again on the expanded syntax, which stands at the same place: the info
+    /// tree has a node for each.
+    fn alts_expand(&self, stx: &Syntax, alts_pos: usize) -> bool {
+        let opt_alts = stx.arg(alts_pos);
+        opt_alts.nargs() > 0 && opt_alts.arg(0).arg(2).args().iter().any(|alt| alt.arg(0).nargs() > 1 || (alt.nargs() > 1 && alt.arg(1).nargs() == 0))
+    }
+
+    fn tac_induction_expanded(&mut self, stx: &Syntax, goals: &mut Goals) -> R<()> {
         let g = self.main_goal_pub(goals)?;
         // `focus`: the tactic sees its main goal alone.
         let initial = self.induction_initial_info(stx, 4, &vec![g]);
@@ -1298,6 +1313,13 @@ impl<C: Core> Elab<C> {
 
     /// `cases x (with alts)?` (Lean's `evalCases`).
     pub(super) fn tac_cases(&mut self, stx: &Syntax, goals: &mut Goals) -> R<()> {
+        if self.alts_expand(stx, 3) {
+            return self.with_tactic_info(stx, stx.kind(), goals, |me, gs| me.tac_cases_expanded(stx, gs));
+        }
+        self.tac_cases_expanded(stx, goals)
+    }
+
+    fn tac_cases_expanded(&mut self, stx: &Syntax, goals: &mut Goals) -> R<()> {
         let g = self.main_goal_pub(goals)?;
         let initial = self.induction_initial_info(stx, 3, &vec![g]);
         self.goal_type(g);

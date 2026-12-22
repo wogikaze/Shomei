@@ -491,11 +491,13 @@ impl<C: Core> Elab<C> {
         let mut next = 0u64;
         let mut stamp = || { next += 1; next };
         let mut xs: Vec<(Expr, u64)> = xs0.iter().map(|&x| (x, stamp())).collect();
-        let mut eqs: std::collections::VecDeque<(Expr, u64)> =
-            eqs0.iter().map(|&e| (self.m.fdecl(self.m.fvar_id(e)).ty, stamp())).collect();
-        let mut eqs_new: Vec<(Expr, u64)> = Vec::new();
+        // An equation `injection` makes has the name the constructor's `noConfusion` gives it, `field_eq` (Lean
+        // 4.36's `mkNoConfusionType`); the others are the arrows of the hypothesis.
+        let mut eqs: std::collections::VecDeque<(Expr, u64, Option<Name>)> =
+            eqs0.iter().map(|&e| (self.m.fdecl(self.m.fvar_id(e)).ty, stamp(), None)).collect();
+        let mut eqs_new: Vec<(Expr, u64, Option<Name>)> = Vec::new();
         let heq = self.m.n("HEq");
-        while let Some((t, at)) = eqs.pop_front() {
+        while let Some((t, at, name)) = eqs.pop_front() {
             if let Some((_, lhs, rhs)) = self.match_eq(t)? {
                 if self.m.with_transparency(crate::meta::Transparency::Default, |m| m.is_def_eq(lhs, rhs))? {
                     continue;
@@ -506,13 +508,13 @@ impl<C: Core> Elab<C> {
                     let ri = self.m.fvar_id(rhs);
                     xs.retain(|&(x, _)| x != rhs);
                     let mut moved: Vec<(u64, usize, usize)> = Vec::new();
-                    for (i, (e, s)) in eqs.iter_mut().enumerate() {
+                    for (i, (e, s, _)) in eqs.iter_mut().enumerate() {
                         if self.has_local(*e, rhs) {
                             *e = self.replace_fvar(*e, ri, lhs);
                             moved.push((*s, 0, i));
                         }
                     }
-                    for (i, (e, s)) in eqs_new.iter_mut().enumerate() {
+                    for (i, (e, s, _)) in eqs_new.iter_mut().enumerate() {
                         if self.has_local(*e, rhs) {
                             *e = self.replace_fvar(*e, ri, lhs);
                             moved.push((*s, 1, i));
@@ -525,7 +527,7 @@ impl<C: Core> Elab<C> {
                             let t = self.replace_fvar(d.ty, ri, lhs);
                             let y = self.m.push_local(d.name, t, None, d.bi, false);
                             let xi = self.m.fvar_id(x);
-                            for (e, _) in eqs.iter_mut().chain(eqs_new.iter_mut()) {
+                            for (e, _, _) in eqs.iter_mut().chain(eqs_new.iter_mut()) {
                                 *e = self.replace_fvar(*e, xi, y);
                             }
                             xs[i] = (y, s);
@@ -544,10 +546,10 @@ impl<C: Core> Elab<C> {
             if self.m.st_ref().const_name(f) == Some(heq) && args.len() == 4 {
                 if self.m.is_def_eq(args[0], args[2])? {
                     let e = self.mk_eq(args[1], args[3])?;
-                    eqs.push_front((e, stamp()));
+                    eqs.push_front((e, stamp(), name));
                     continue;
                 }
-                eqs_new.push((t, at));
+                eqs_new.push((t, at, name));
                 continue;
             }
             // `injection`: an equation between constructor applications.
@@ -557,29 +559,40 @@ impl<C: Core> Elab<C> {
                 if ca != cb {
                     return Ok(None);
                 }
-                let Some(crate::env::Const { kind: Kind::Ctor { nparams, .. }, .. }) = self.m.find(ca).cloned() else { return err("injection: not a constructor") };
+                let Some(crate::env::Const { kind: Kind::Ctor { nparams, .. }, ty: ctor_ty, .. }) = self.m.find(ca).cloned() else { return err("injection: not a constructor") };
                 let np = nparams as usize;
+                // The names of the constructor's fields, as its type binds them.
+                let mut fields = Vec::new();
+                let mut rest = ctor_ty;
+                while let E::Pi(n, _, _, b) = self.m.st_ref().get(rest) {
+                    fields.push(n);
+                    rest = b;
+                }
                 let mut new = Vec::new();
-                for (&x, &y) in aa[np..].iter().zip(&ba[np..]) {
+                for (i, (&x, &y)) in aa[np..].iter().zip(&ba[np..]).enumerate() {
                     let xt = self.m.infer(x)?;
                     if self.m.is_prop(xt)? {
                         continue;
                     }
-                    new.push((self.mk_eq_heq(x, y)?, stamp()));
+                    let named = fields.get(np + i).map(|&field| self.m.st().names.append_after(field, "_eq"));
+                    new.push((self.mk_eq_heq(x, y)?, stamp(), named));
                 }
                 for e in new.into_iter().rev() {
                     eqs.push_front(e);
                 }
                 continue;
             }
-            eqs_new.push((t, at));
+            eqs_new.push((t, at, name));
         }
-        eqs_new.sort_by_key(|&(_, s)| s);
+        eqs_new.sort_by_key(|&(_, s, _)| s);
         xs.sort_by_key(|&(_, s)| s);
         let fls = self.m.n("False");
         let mut r = self.cnst(fls, &[]);
-        for &(e, _) in eqs_new.iter().rev() {
-            r = self.mk_arrow(e, r)?;
+        for &(e, _, name) in eqs_new.iter().rev() {
+            r = match name {
+                Some(name) => self.m.st().pi(name, crate::expr::BI::Default, e, r),
+                None => self.mk_arrow(e, r)?,
+            };
         }
         let used: Vec<Expr> = xs.iter().map(|&(x, _)| x).filter(|&x| self.has_local(r, x)).collect();
         let r = self.m.mk_forall(&used, r)?;

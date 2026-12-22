@@ -178,4 +178,55 @@ theorem dsimp_beta (g : Nat → Nat) (a : Nat) (p : Nat → Prop) (hp : p (g a))
   dsimp only
   exact hp
 
+/-! Simprocs: literals folded, a literal added on both sides taken off, values of `Char` and `String`. -/
+
+theorem offsets_eq (x y : Nat) (h : x = y + 3) : x + 2 = y + 5 := by
+  simp
+  exact h
+
+theorem offsets_le (x y : Nat) (h : x ≤ y + 1) : x + 4 ≤ y + 5 := by
+  simp
+  exact h
+
+theorem offsets_sub (x y : Nat) (h : x + 2 = y) : x + 5 - 3 = y := by
+  simp
+  exact h
+
+theorem offsets_ne (x : Nat) : x + 3 ≠ 1 := by
+  simp
+
+theorem literal_dvd : (3 : Nat) ∣ 12 := by
+  simp
+
+theorem literal_arith (x : Nat) (h : x = 14) : x = 2 * 3 + 2 ^ 3 := by
+  simp
+  exact h
+
+theorem char_default (c : Char) (h : c = 'A') : c = default := by
+  simp
+  exact h
+
+theorem char_lower (c : Char) (h : c = 'a') : c = 'A'.toLower := by
+  simp
+  exact h
+
+theorem char_order : 'a' < 'b' := by
+  simp
+
+theorem string_append (s : String) (h : s = "ab") : s = "a" ++ "b" := by
+  simp
+  exact h
+
+theorem string_singleton (s : String) (h : s = "+") : s = String.singleton '+' := by
+  simp
+  exact h
+
+theorem string_to_list (l : List Char) (h : l = ['a', 'b']) : l = "ab".toList := by
+  simp
+  exact h
+
+theorem fin_numeral (i : Fin 5) (h : i = 2) : i = 7 := by
+  simp
+  exact h
+
 end Tac

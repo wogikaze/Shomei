@@ -26,6 +26,8 @@ pub struct Step {
 
 #[derive(Default)]
 struct Recording {
+    /// Nothing is recorded for now ([`pause`]).
+    paused: bool,
     /// The steps whose nodes are being recorded, by the number their nodes carry less `base`: the steps since
     /// the trees were last gone through.
     base: u32,
@@ -49,7 +51,16 @@ pub fn take() -> Vec<Step> {
 }
 
 pub fn recording() -> bool {
-    STEPS.with(|s| s.borrow().is_some())
+    STEPS.with(|s| s.borrow().as_ref().is_some_and(|recording| !recording.paused))
+}
+
+/// Stop recording for a while, or go on: for an elaboration whose steps are recorded another time.
+pub fn pause(paused: bool) {
+    STEPS.with(|s| {
+        if let Some(recording) = s.borrow_mut().as_mut() {
+            recording.paused = paused;
+        }
+    });
 }
 
 /// A step for the node of the tactic `stx`, which left `goals`: its number, for the node.  None when nothing is

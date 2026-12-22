@@ -4043,6 +4043,11 @@ impl<C: Core> Elab<C> {
                     return self.dsimp_go(ctx, r.expr, depth + 1, cache);
                 }
                 let found = self.simproc_candidates(ctx, e, false)?;
+                match self.native_dsimproc_pre(ctx, e)? {
+                    Some(Step::Done(r)) => return Ok(r.expr),
+                    Some(Step::Visit(r)) => return self.dsimp_go(ctx, r.expr, depth + 1, cache),
+                    _ => {}
+                }
                 match self.lean_dsimproc(ctx, e, false, found)? {
                     Some(Step::Done(r)) => return Ok(r.expr),
                     Some(Step::Visit(r)) => return self.dsimp_go(ctx, r.expr, depth + 1, cache),
@@ -4185,7 +4190,14 @@ impl<C: Core> Elab<C> {
         }
         let found = self.simproc_candidates(ctx, e, true)?;
         let outer = self.simproc_fired.take();
-        let v = self.lit_dsimproc(ctx, e).or_else(|| self.reduce_ctor_idx(ctx, e));
+        let v = self.lit_dsimproc(ctx, e).or_else(|| self.text_dsimproc(ctx, e)).or_else(|| self.reduce_ctor_idx(ctx, e));
+        let v = match v {
+            Some(v) => Some(v),
+            None => match self.width_literal_dsimproc(ctx, e)? {
+                Some(Step::Done(r)) => Some(r.expr),
+                _ => None,
+            },
+        };
         let fired = self.simproc_fired.replace(outer);
         if let Some(v) = v {
             if let Some(n) = fired {
@@ -4326,6 +4338,49 @@ impl<C: Core> Elab<C> {
         Ok(None)
     }
 
+    /// The `dsimproc`s that run before the parts of `e` are simplified, in `dsimp`: `Char.isValue`, and `dreduceIte`
+    /// and `dreduceDIte`, which take the branch of a conditional whose condition `simp` settles and whose instance
+    /// evaluates to the same.
+    fn native_dsimproc_pre(&mut self, ctx: &mut SimpCtx, e: Expr) -> R<Option<Step>> {
+        let (f, args) = {
+            let (f, args) = self.m.st_ref().app_args(e);
+            (f, args.to_vec())
+        };
+        let Some(c) = self.m.st_ref().const_name(f) else { return Ok(None) };
+        if args.len() == 1 && self.lit_char(e).is_some() && self.native_on(ctx, "Char.isValue", false) {
+            return Ok(Some(Step::Done(SRes::same(e))));
+        }
+        let (ite, dite) = (self.m.k().ite, self.m.k().dite);
+        if args.len() != 5 || !((c == ite && self.native_on(ctx, "dreduceIte", false)) || (c == dite && self.native_on(ctx, "dreduceDIte", false))) {
+            return Ok(None);
+        }
+        let (cond, inst, t, el) = (args[1], args[2], args[3], args[4]);
+        let rc = self.simp(ctx, cond)?;
+        if !self.is_true(rc.expr) && !self.is_false(rc.expr) {
+            return Ok(None);
+        }
+        // `decide` is the first projection of the instance.
+        let decidable = self.m.n("Decidable");
+        let decide = self.m.st().proj(decidable, 0, inst);
+        let value = self.m.with_transparency(T::Default, |m| m.whnf(decide))?;
+        let taken = match self.m.st_ref().const_name(value).map(|c| self.m.st_ref().names.display(c).to_string()).as_deref() {
+            Some("Bool.true") => true,
+            Some("Bool.false") => false,
+            _ => return Ok(None),
+        };
+        let branch = if taken { t } else { el };
+        if c == ite {
+            return Ok(Some(Step::Visit(SRes::same(branch))));
+        }
+        // `mkExpectedPropHint (.proj ``Decidable 1 i) c`: the proof the instance holds, at the condition or its negation.
+        let proof = self.m.st().proj(decidable, 1, inst);
+        let prop = if taken { cond } else { self.mk_const_app("Not", &[], &[cond]) };
+        let hint = self.mk_const_app("id", &[crate::level::LevelStore::ZERO], &[prop, proof]);
+        let r = self.m.st().app(branch, hint);
+        let r = self.m.st().head_beta(r);
+        Ok(Some(Step::Visit(SRes::same(r))))
+    }
+
     /// The default simprocs leap-elab implements, by Lean's names.
     fn simproc(&mut self, ctx: &mut SimpCtx, e: Expr, post: bool) -> R<Option<Step>> {
         let (f, args) = self.m.st_ref().app_args(e);
@@ -4369,6 +4424,10 @@ impl<C: Core> Elab<C> {
             {
                 return Ok(Some(Step::Done(r)));
             }
+            // `Char.isValue`: a character literal is done; the number in it stays the raw literal it is.
+            if args.len() == 1 && self.lit_char(e).is_some() && self.native_on(ctx, "Char.isValue", false) {
+                return Ok(Some(Step::Done(SRes::same(e))));
+            }
             return Ok(None);
         }
         // The `Nat` and `Int` literal simprocs.
@@ -4377,6 +4436,19 @@ impl<C: Core> Elab<C> {
         }
         if let Some(r) = self.lit_simproc(ctx, e)? {
             return Ok(Some(Step::Done(r)));
+        }
+        // Those of `Char` and `String` literals, and of `Nat` on a literal added to a term.
+        if let Some(v) = self.text_dsimproc(ctx, e) {
+            return Ok(Some(Step::Done(SRes::same(v))));
+        }
+        if let Some(r) = self.text_simproc(ctx, e)? {
+            return Ok(Some(Step::Done(r)));
+        }
+        if let Some(step) = self.nat_offset_simproc(ctx, e)? {
+            return Ok(Some(step));
+        }
+        if let Some(step) = self.width_literal_dsimproc(ctx, e)? {
+            return Ok(Some(step));
         }
         // `USize.reduceToNat`: `USize.toNat n` is `n` for a literal `n < 2^32`.
         if c == self.m.n("USize.toNat") && args.len() == 1 && self.simproc_on(ctx, "USize.reduceToNat")

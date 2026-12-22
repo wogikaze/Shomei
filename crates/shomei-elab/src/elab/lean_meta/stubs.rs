@@ -346,9 +346,6 @@ impl<C: Core> Elab<C> {
         Err(unsupported("a discharger written in Lean"))
     }
 
-    pub(crate) fn lean_meta_dsimproc(&mut self, _h: &LeanSimproc, _ctx: &mut SimpCtx, _e: Expr) -> crate::meta::R<Step> {
-        Err(unsupported("a `dsimproc` written in Lean"))
-    }
 
     /// `attribute [-attr] decl`'s erasure of Lean's attribute `attr` from `decl` (`stx`, the identifier), through `LeapMeta.runEraseAttribute`.
     pub(in crate::elab) fn lean_meta_erase_attribute(&mut self, _decl: crate::name::Name, _attr: crate::name::Name, _stx: &Stx) -> R<()> {
@@ -409,14 +406,7 @@ impl<C: Core> Elab<C> {
         Ok(false)
     }
 
-    pub(crate) fn lean_meta_simproc(&mut self, _h: &LeanSimproc, _ctx: &mut SimpCtx, _e: Expr) -> crate::meta::R<Step> {
-        Err(unsupported("a `simproc` written in Lean"))
-    }
 
-    /// The Lean simprocs a native `simp` call uses, as Lean's `mkSimpContext` and `elabSimpArgs` compute them (the default simprocs unless `only`, those of the simp se.
-    pub(crate) fn lean_meta_simprocs(&mut self, _ctx: &mut SimpCtx, _only: bool, _sets: &[Name], _listed: &[(Name, bool)]) -> crate::meta::R<()> {
-        Ok(())
-    }
 
     /// Apply pending scope changes to `macroAttribute` when already materialized so `open` and `namespace` pay for their own scoped macro activations instead of deferr.
     pub(crate) fn lean_meta_sync_macro_scopes(&mut self) {}
