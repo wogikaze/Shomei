@@ -2231,7 +2231,10 @@ impl<C: Core> Elab<C> {
         }
         let private = self.m.st_ref().names.is_private(name);
         let compile = self.m.opts().bootstrap_gen_matcher_code;
-        if !splitter && let Some(n) = self.find_module_matcher(c.value, self.module_file && private, compile) {
+        // A matcher taken up from the host (`ModuleMatcherKind::Replay`) has the value the host's export gives it,
+        // which carries no metadata: such a one is compared with this value without its metadata.
+        let bare = self.m.st().strip_mdata_if(c.value, &|_, _| true);
+        if !splitter && let Some(n) = self.find_module_matcher(c.value, bare, self.module_file && private, compile) {
             return Ok((mk(self, n), false));
         }
         let exporting = self.replace_exporting(false);
@@ -2285,7 +2288,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// Lean's `matcherExt` lookup first tries the current privacy, then public matchers in a private context.
-    fn find_module_matcher(&self, value: Expr, private: bool, compile: bool) -> Option<Name> {
+    fn find_module_matcher(&self, value: Expr, bare: Expr, private: bool, compile: bool) -> Option<Name> {
         let mut public_match = None;
         let (skip_lo, skip_hi) = self.realization_matcher_skip;
         for (idx, entry) in self.module_matchers.iter().enumerate().rev() {
@@ -2303,7 +2306,13 @@ impl<C: Core> Elab<C> {
                 ModuleMatcherKind::SparseCasesOn { .. } => continue,
                 ModuleMatcherKind::Replay => {
                     let Some(body) = self.m.find(entry.name).and_then(|c| self.m.const_value(c)) else { continue };
-                    (body, true)
+                    if self.alpha_eq(body, bare) {
+                        if is_private == private {
+                            return Some(entry.name);
+                        }
+                        public_match.get_or_insert(entry.name);
+                    }
+                    continue;
                 }
             };
             if compiled == compile && self.alpha_eq(cached, value) {

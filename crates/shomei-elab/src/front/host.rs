@@ -91,7 +91,7 @@ impl Host for CmdHost<'_, '_, '_> {
     }
     fn resolve_global(&mut self, id: Name) -> Vec<(Name, Vec<String>)> {
         let opens = self.r.fs.frame().opens.clone();
-        let found = self.r.fs.resolve_with(id, opens);
+        let found = self.r.fs.resolve_quoted(id, opens);
         found.into_iter().map(|(n, fields)| (n, fields.iter().map(|f| self.r.fs.st.names.display(*f)).collect())).collect()
     }
     fn resolve_parser_name(&mut self, id: Name) -> Vec<(Name, Vec<String>)> {

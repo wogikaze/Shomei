@@ -626,6 +626,7 @@ impl<C: Core> Elab<C> {
             "termΣ'_,_" => ("PSigma", false),
             "term_×__1" => ("Sigma", true),
             "term_×'__1" => ("PSigma", true),
+            "term_<|_" | "term_$__" => return Some(Ok(Some(self.pipe_left_macro(stx)))),
             _ => return None,
         };
         let sc = self.fresh_macro_scope();
@@ -648,6 +649,23 @@ impl<C: Core> Elab<C> {
             return Some(Ok(Some(self.bracketed_binders(sc, combinator, &all, body))));
         }
         Some(crate::meta::err("unexpected explicit binder"))
+    }
+
+    /// `f args* <| a` and `f args* $ a` (`Init/Notation.lean`): `f args* a`, and `f a` for an `f` that is no
+    /// application; without `a` (missing in the source), the function alone.
+    fn pipe_left_macro(&mut self, stx: &Syntax) -> Syntax {
+        self.fresh_macro_scope();
+        let args = stx.args();
+        let (f, a) = (args[0].clone(), args[args.len() - 1].clone());
+        if matches!(&*a.0, Node::Missing) {
+            return f;
+        }
+        if f.kind() == self.k.app {
+            let mut all: Vec<Syntax> = f.arg(1).args().to_vec();
+            all.push(a);
+            return self.core_macro_app(f.arg(0), all);
+        }
+        self.core_macro_app(f, vec![a])
     }
 
     /// `expandExplicitBindersAux`: `combinator fun x : type => …` for each identifier, the last innermost.

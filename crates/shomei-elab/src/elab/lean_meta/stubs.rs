@@ -413,15 +413,7 @@ impl<C: Core> Elab<C> {
         None
     }
 
-    /// Lean's `elabUsingElabFns` before the builtin elaborator (the native one standing in for it): the term elaborators of `stx`'s kind that a dependency outside Lean.
-    pub(in crate::elab) fn lean_meta_term_first(&mut self, _stx: &Stx, _expected: Option<crate::expr::Expr>) -> Option<R<crate::expr::Expr>> {
-        None
-    }
 
-    /// The term elaborator's fallback for a syntax kind it does not support: the kind's term elaborators that dependencies declare (`@[term_elab]`), the latest first, .
-    pub(in crate::elab) fn lean_meta_term(&mut self, _stx: &Stx, _expected: Option<crate::expr::Expr>) -> Option<R<crate::expr::Expr>> {
-        None
-    }
 
     /// Lean's `elabCommandUsing` with the command elaborators a dependency or the module declares for the kind of `stx`, which come before Lean's own (the native elabo.
     pub(in crate::elab) fn lean_meta_user_command(&mut self, _stx: &crate::parse::stx::Stx) -> Option<R<()>> {
@@ -492,14 +484,7 @@ impl<C: Core> Elab<C> {
         Err(unsupported("`native_decide`"))
     }
 
-    /// Reject a declaration carrying metavariables or free variables before sending it to the kernel, matching stock Lean's `declHasMVars` / `declHasFVars` kernel exce.
-    pub(in crate::elab) fn native_decl_open_refusal(&mut self, _c: &crate::env::Const) -> R<Option<crate::meta::Ex>> {
-        Ok(None)
-    }
 
-    pub(in crate::elab) fn native_decl_term_refusal(&mut self, _c: &crate::env::Const) -> R<Option<(String, PreliminaryConstant)>> {
-        Ok(None)
-    }
 
     pub(in crate::elab) fn omega_config(&mut self, _cfg: &Stx, _goals: &[u32]) -> R<crate::elab::omega_tac::OmegaConfig> {
         Err(unsupported("an `omega` configuration"))
@@ -641,19 +626,12 @@ impl<C: Core> Elab<C> {
         Ok(())
     }
 
-    /// The enclosing declaration's noncomputable tag, including a Lean caller's environment.
-    pub(in crate::elab) fn term_decl_noncomputable(&mut self) -> R<bool> {
-        Ok(false)
-    }
 
     /// `stxQuot.expand` uses the scope already reserved by `elabTermAux`.
     pub(in crate::elab) fn term_quotation(&mut self, _stx: &crate::parse::stx::Stx) -> crate::meta::R<Syntax> {
         Err(unsupported("a syntax quotation in a term"))
     }
 
-    pub(in crate::elab) fn throw_stuck_match(&mut self, _problem: &Problem) -> R<()> {
-        Ok(())
-    }
 
     pub(in crate::elab) fn warn_simp_loop( &mut self, _origin: &crate::elab::simp_stats::Origin, _used: &[crate::elab::simp_stats::Origin], _forced: bool, _exception: &crate::meta::Ex, ) -> R<()> {
         Ok(())

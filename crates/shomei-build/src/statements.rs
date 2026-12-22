@@ -407,7 +407,8 @@ pub fn check_statements(host: &Host, workspace: &Workspace, options: &StatementO
         let text = source.and_then(|path| std::fs::read_to_string(path).ok());
         if let Some(text) = text {
             let parsed = session.read(&module.display, &text);
-            let finished = elaborate_module(&env, &info, &mut names, module, &text, &parsed, &records_bytes, &mut report)?;
+            let options = lean_options(workspace, &module.display);
+            let finished = elaborate_module(&env, &info, &mut names, module, &text, &parsed, &records_bytes, &options, &mut report)?;
             // The modules after this one expand with its macros as the elaborator finished them.
             let mut interface = parsed.interface.clone();
             for (_, def) in &mut interface.macros {
@@ -448,6 +449,23 @@ pub fn check_statements(host: &Host, workspace: &Workspace, options: &StatementO
     Ok(report)
 }
 
+/// The Lean options the module is built with: those of the library of the project it belongs to.
+fn lean_options(workspace: &Workspace, module: &str) -> Vec<(String, String)> {
+    let of_lib = workspace.libs.iter().find(|lib| lib.roots.iter().any(|root| module == root || module.starts_with(&format!("{root}."))));
+    let Some(lib) = of_lib.or(workspace.libs.first()) else { return Vec::new() };
+    lib.options
+        .iter()
+        .map(|(name, value)| {
+            let value = match value {
+                shomei_host::workspace::OptionValue::Bool(b) => b.to_string(),
+                shomei_host::workspace::OptionValue::Nat(n) => n.to_string(),
+                shomei_host::workspace::OptionValue::Str(s) => s.clone(),
+            };
+            (name.clone(), value)
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn elaborate_module(
     env: &Arc<shomei_store::env::Env>,
@@ -457,6 +475,7 @@ fn elaborate_module(
     text: &str,
     parsed: &shomei_elab::front::ParsedFile,
     records_bytes: &[u8],
+    options: &[(String, String)],
     report: &mut StatementReport,
 ) -> Result<FxHashMap<Name, shomei_elab::front::macros::MacroDef>> {
     let store = &env.store;
@@ -466,7 +485,7 @@ fn elaborate_module(
         .iter()
         .map(|i| ImportOf { module: store.names.display(i.module).to_string(), public: i.exported, all: i.all, meta: i.meta })
         .collect();
-    let mut elab = FileElab::new(env.clone(), info.clone(), &module.display, module.is_module, &imports, text).map_err(HostError)?;
+    let mut elab = FileElab::new(env.clone(), info.clone(), &module.display, module.is_module, &imports, text, options).map_err(HostError)?;
     let records = read_records(names, records_bytes).map_err(|e| HostError(format!("{}: {e}", module.display)))?;
 
     // Where things are: a declaration range gives a line (from 1) and a column (in characters).
@@ -488,9 +507,22 @@ fn elaborate_module(
     }
     // The command of a constant: the one its declaration range begins in, or that of the nearest prefix of its
     // name that has one (what a declaration makes besides itself is named under it).
+    // A declaration that is public has auxiliary declarations with private names (`_private.Module.0.Name.aux`):
+    // their prefixes are looked up by the public form too.
+    let public_form = |names: &Names, name: Name| -> Option<Name> {
+        let parts = names.parts(name);
+        let cut = parts.iter().position(|p| matches!(p, shomei_elab::name::Part::Num(0)))?;
+        if !matches!(parts.first(), Some(shomei_elab::name::Part::Str(s)) if names.sym_str(*s) == "_private") {
+            return None;
+        }
+        Some(parts[cut + 1..].iter().fold(Name::ANON, |n, p| names.mk(n, *p)))
+    };
     let command_of = |names: &Names, mut name: Name| -> Option<usize> {
         loop {
             if let Some(&offset) = range_of.get(&name) {
+                return command_at(offset);
+            }
+            if let Some(&offset) = public_form(names, name).and_then(|public| range_of.get(&public)) {
                 return command_at(offset);
             }
             if name == Name::ANON {
@@ -520,6 +552,11 @@ fn elaborate_module(
         match placed {
             Some(k) => records_of[k].push(i),
             None => early_records.push(i),
+        }
+    }
+    if std::env::var_os("SHOMEI_SHOW_UNPLACED").is_some() {
+        for &i in early_decls.iter().take(12) {
+            eprintln!("[unplaced] {}: {}", module.display, store.names.display(module.decls[i].main_name()));
         }
     }
     report.unplaced_constants += early_decls.iter().map(|&i| module.decls[i].consts().len()).sum::<usize>();
@@ -580,6 +617,38 @@ fn elaborate_module(
             let started = Instant::now();
             let (stated, outcome) = elab.statement(&stubbed, syntax);
             let seconds = started.elapsed().as_secs_f64();
+            if let Ok(wanted) = std::env::var("SHOMEI_DEBUG_THEOREM")
+                && declared_ident(elab.names(), &command.stx).is_some_and(|d| elab.display(d).ends_with(&wanted))
+            {
+                for c in &outcome.consts {
+                    eprintln!("[debug] made {} : {}", elab.display(c.name), elab.show(c.ty));
+                    if let Some(value) = c.value_if_ready().filter(|_| !matches!(c.kind, shomei_elab::env::Kind::Thm { .. })) {
+                        eprintln!("[debug]   := {}", elab.show(value));
+                    }
+                }
+                for &i in &decls_of[k] {
+                    for c in consts_of_decl(&module.decls[i]) {
+                        eprintln!("[debug] host {} : {}", elab.display(c.name), elab.show(c.ty));
+                    }
+                }
+                if let Ok(other) = std::env::var("SHOMEI_DEBUG_CONST") {
+                    for decl in &module.decls {
+                        for c in consts_of_decl(decl) {
+                            if elab.display(c.name) == other {
+                                eprintln!("[debug] host {} : {}", other, elab.show(c.ty));
+                                if let Some(value) = c.value_if_ready() {
+                                    eprintln!("[debug]   := {}", elab.show(value));
+                                    for made in &outcome.consts {
+                                        if let Some(mine) = made.value_if_ready() {
+                                            eprintln!("[debug]   against {}: {:?}", elab.display(made.name), elab.eqv_difference(mine, value));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             // The theorem the command is for: the host's theorem with a declaration range in the command whose
             // name ends as the declared identifier does.
             let declared = declared_ident(elab.names(), &command.stx);

@@ -468,6 +468,15 @@ impl<'a> FileState<'a> {
         crate::elab::resolve::resolve_global_name(&mut FileNames { fs: self, opens, with_own: false }, ns, id)
     }
 
+    /// What an identifier of a quotation resolves to where it is written.  In the source of a module of the
+    /// environment, the module's own declarations are in scope like the imported ones: the environment has them
+    /// (all of them: also the ones the module declares after this place).
+    fn resolve_quoted(&mut self, id: Name, opens: Rc<Vec<OpenDecl>>) -> Vec<(Name, Vec<Name>)> {
+        let ns = self.frame().ns;
+        let with_own = self.own.is_some();
+        crate::elab::resolve::resolve_global_name(&mut FileNames { fs: self, opens, with_own }, ns, id)
+    }
+
     /// Whether the environment holds `n` as a declaration of the file's own
     /// module.
     fn own_declares(&self, n: Name) -> bool {
@@ -931,9 +940,14 @@ impl Reading<'_, '_> {
                 let how = scope.map_or(Kind::Global, Kind::Scoped);
                 self.fs.macros.add_macro(how, def.clone());
             }
+            let toolchain = matches!(module.split('.').next(), Some("Init" | "Std" | "Lean"));
             for (scope, kind) in &interface.elabs {
                 let how = scope.map_or(Kind::Global, Kind::Scoped);
-                self.fs.macros.add_elab(how, *kind);
+                if toolchain {
+                    self.fs.macros.add_toolchain_elab(how, *kind);
+                } else {
+                    self.fs.macros.add_elab(how, *kind);
+                }
             }
         }
     }
@@ -1407,7 +1421,7 @@ pub fn last_component(names: &crate::name::Names, n: Name) -> Option<String> {
 
 /// The version of what [`DependencySyntax`] holds and of the reading that
 /// makes it.  A pack made by another version is made again.
-pub const SYNTAX_VERSION: u32 = 5;
+pub const SYNTAX_VERSION: u32 = 6;
 
 /// What reading the sources of an environment's modules gives beyond the
 /// host's record of them: the macros that expand without running code, the

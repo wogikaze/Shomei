@@ -169,7 +169,8 @@ impl<C: Core> Elab<C> {
     fn set_option_command(&mut self, stx: &crate::syntax::Syntax) -> R<()> {
         let name = stx.arg(1).ident_name().unwrap_or(Name::ANON);
         let name = self.m.st_ref().names.display(name).to_string();
-        let value = stx.arg(2);
+        // "set_option" name value: the value is the last part.
+        let value = stx.args().last().cloned().unwrap_or_else(|| stx.arg(2));
         let text = match value.atom_val() {
             Some(atom) => atom.trim().to_string(),
             None => {

@@ -110,10 +110,20 @@ fn store_view(store: &StoreEnv, visible: &crate::modules::ModuleSet) -> View {
 impl FileElab {
     /// The elaborator of the file `module` with the text `src`, which imports `imports`, over the environment
     /// `store` with the elaboration data `info`.
-    pub fn new(store: Arc<StoreEnv>, info: Info, module: &str, is_module: bool, imports: &[ImportOf], src: &str) -> Result<Self, String> {
+    ///
+    /// `options` are the Lean options the file is built with (the project's configuration gives them), as name and
+    /// value; `Elab.async` is on unless they say otherwise, as Lean's frontend sets it.
+    pub fn new(store: Arc<StoreEnv>, info: Info, module: &str, is_module: bool, imports: &[ImportOf], src: &str, options: &[(String, String)]) -> Result<Self, String> {
         let st = Store::new(store.clone());
         let env = Env::of_store(store.clone());
         let mut m = Meta::new(st, env, info);
+        m.project_opts = Default::default();
+        m.project_opts.set("Elab.async", "true");
+        for (name, value) in options {
+            // An option given as `weak.name` is set when `name` is an option: here every name is taken.
+            m.project_opts.set(name.strip_prefix("weak.").unwrap_or(name), value);
+        }
+        m.opts = m.project_opts;
         let mut modules = Modules::from_store(&store);
         let mut imported = Vec::with_capacity(imports.len());
         for import in imports {
@@ -131,6 +141,7 @@ impl FileElab {
         let view = store_view(&store, m.visible.as_ref().expect("the view of the module entered"));
         m.env.point_at(Some(view));
         let mut e = Elab::new(m);
+        e.project_options = options.to_vec();
         e.new_file(name, is_module);
         let src: Rc<str> = src.into();
         e.file_text = src.clone();
@@ -153,6 +164,7 @@ impl FileElab {
         let mut stated = Vec::new();
         // What the command adds is given up once its statements are read.
         let before = e.m.environment_checkpoint();
+        let kept = e.kept_mark();
         let result = e.run_handler_command(HandlerCommand::Elaborate(stx.clone()), None);
         let made: Vec<Const> = e.made_consts().to_vec();
         for c in &made {
@@ -173,6 +185,7 @@ impl FileElab {
         e.leave_top_level_command();
         errors.extend(e.logged_errors());
         e.m.restore_environment(&before);
+        e.forget_kept_since(kept);
         crate::elab::lean_meta::set_syntax_view(None);
         (stated, Outcome { consts: made, errors, unsupported: crate::elab::lean_meta::take_unsupported() })
     }
@@ -183,6 +196,7 @@ impl FileElab {
         let e = &mut self.e;
         e.enter_top_level_command(stx, &self.src);
         let mut failure = None;
+        let names: Vec<Name> = consts.iter().map(|(c, _)| c.name).collect();
         for (c, export) in consts {
             if let Err(x) = e.adopt_const(c, export) {
                 failure.get_or_insert(e.ex_text(&x));
@@ -191,6 +205,7 @@ impl FileElab {
         for record in records {
             e.m.add_entry(record);
         }
+        e.adopt_matchers(&names);
         let effects = e.take_effects();
         e.module_records.extend(effects.entries.into_records());
         e.leave_top_level_command();
@@ -236,6 +251,50 @@ impl FileElab {
     /// A term as text, for people.
     pub fn show(&self, e: crate::expr::Expr) -> String {
         crate::pp::pp(&self.e.m, e, 64)
+    }
+
+    /// Where two terms first differ, binder names and binder kinds aside (for diagnosis).
+    pub fn eqv_difference(&self, a: crate::expr::Expr, b: crate::expr::Expr) -> Option<String> {
+        use crate::expr::E;
+        let st = &self.e.m.st;
+        let mut work = vec![(a, b, String::new())];
+        let mut seen = rustc_hash::FxHashSet::default();
+        while let Some((a, b, path)) = work.pop() {
+            if a == b || !seen.insert((a, b)) {
+                continue;
+            }
+            match (st.get(a), st.get(b)) {
+                (E::App(f, x), E::App(g, y)) => {
+                    work.push((x, y, format!("{path}.arg")));
+                    work.push((f, g, format!("{path}.fn")));
+                }
+                (E::Lam(_, _, t, u), E::Lam(_, _, v, w)) | (E::Pi(_, _, t, u), E::Pi(_, _, v, w)) => {
+                    work.push((u, w, format!("{path}.body")));
+                    work.push((t, v, format!("{path}.type")));
+                }
+                (E::Let(_, t, v, u, _), E::Let(_, t2, v2, u2, _)) => {
+                    work.push((u, u2, format!("{path}.body")));
+                    work.push((v, v2, format!("{path}.value")));
+                    work.push((t, t2, format!("{path}.type")));
+                }
+                (E::MData(_, x), _) => work.push((x, b, format!("{path}.mdata(left)"))),
+                (_, E::MData(_, y)) => work.push((a, y, format!("{path}.mdata(right)"))),
+                (E::Proj(s, i, x), E::Proj(t, j, y)) if s == t && i == j => work.push((x, y, format!("{path}.proj"))),
+                (E::Const(n, us), E::Const(m, vs)) if n == m => {
+                    if us != vs {
+                        let show = |l: crate::level::Levels| st.lv.list_get(l).iter().map(|&u| st.lv.display(&st.names, u)).collect::<Vec<_>>().join(", ");
+                        return Some(format!("{path}: the levels of `{}`: [{}] and [{}]", st.names.display(n), show(us), show(vs)));
+                    }
+                }
+                (E::Sort(u), E::Sort(v)) => {
+                    if u != v {
+                        return Some(format!("{path}: Sort {} and Sort {}", st.lv.display(&st.names, u), st.lv.display(&st.names, v)));
+                    }
+                }
+                (x, y) => return Some(format!("{path}: {x:?} and {y:?}")),
+            }
+        }
+        None
     }
 
     pub fn store(&mut self) -> &mut Store {

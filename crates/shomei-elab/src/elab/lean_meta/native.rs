@@ -7,6 +7,16 @@ use crate::meta::{Postponed, PostponedOrigin, R};
 use crate::syntax::Syntax as Stx;
 use std::rc::Rc;
 
+/// How much the elaborator kept at one point ([`Elab::kept_mark`]).
+#[derive(Clone, Copy)]
+pub struct KeptMark {
+    matchers: usize,
+    aux_lemmas: usize,
+    aux_restore: usize,
+    marked_meta: usize,
+    entries: usize,
+}
+
 /// What the file's reader knows of the syntax in force at the command being elaborated: the reader follows the
 /// commands that extend syntax before elaboration (`front`), for the file and for its imports.
 pub trait SyntaxView {
@@ -60,6 +70,41 @@ impl<C: Core> Elab<C> {
     /// here on, shown to importers as `export` says.
     pub fn adopt_const(&mut self, c: crate::env::Const, export: crate::modules::Exported) -> R<()> {
         self.publish_lean_const(c, export, Default::default())
+    }
+
+    /// What the elaborator keeps of a command's declarations beside the environment (the matchers and auxiliary
+    /// lemmas it may use again, the names it marked): how much of it there is now.
+    pub fn kept_mark(&self) -> KeptMark {
+        KeptMark {
+            matchers: self.module_matchers.len(),
+            aux_lemmas: self.module_aux_lemmas.len(),
+            aux_restore: self.aux_restore.len(),
+            marked_meta: self.marked_meta.len(),
+            entries: self.new_entries.len(),
+        }
+    }
+
+    /// Forget what was kept since `mark`: of declarations that are given up with the environment they were in.
+    pub fn forget_kept_since(&mut self, mark: KeptMark) {
+        self.module_matchers.truncate(mark.matchers);
+        self.module_aux_lemmas.truncate(mark.aux_lemmas);
+        self.aux_restore.truncate(mark.aux_restore);
+        self.marked_meta.truncate(mark.marked_meta);
+        self.new_entries.truncate(mark.entries);
+        self.aux_decls.clear();
+    }
+
+    /// Among the constants taken up (`adopt_const`), the matchers and the sparse `casesOn` combinators: a later
+    /// `match` whose matcher would be the same uses the one that is there, as Lean does with those of the module
+    /// (`Match.Extension`, `sparseCasesOnCacheExt`).
+    pub fn adopt_matchers(&mut self, names: &[Name]) {
+        use crate::elab::matcher::{ModuleMatcher, ModuleMatcherKind};
+        for &name in names {
+            let reusable = self.m.info().matchers.contains_key(&name) || self.m.info().sparse_cases_on.contains_key(&name);
+            if reusable && !self.module_matchers.iter().any(|m| m.name == name) {
+                self.module_matchers.push(ModuleMatcher { name, kind: ModuleMatcherKind::Replay });
+            }
+        }
     }
 
     // Messages.
@@ -437,6 +482,70 @@ impl<C: Core> Elab<C> {
         self.let_recs_to_lift.truncate(recs);
         self.m.restore(meta);
         result
+    }
+
+    // What the elaborator does not take itself.
+
+    /// The term elaborator's fallback for a syntax kind it does not support.  In leap-elab that is a term elaborator
+    /// written in Lean; here the kind is unsupported.
+    pub(in crate::elab) fn lean_meta_term(&mut self, stx: &Stx, _expected: Option<Expr>) -> Option<R<Expr>> {
+        let kind = self.m.st_ref().names.display(stx.kind()).to_string();
+        Some(Err(unsupported(format!("the term syntax `{kind}`"))))
+    }
+
+    /// A term elaborator of `stx`'s kind declared outside Lean's own libraries runs before the elaborator's own: it
+    /// is code, so the term is unsupported.
+    pub(in crate::elab) fn lean_meta_term_first(&mut self, stx: &Stx, _expected: Option<Expr>) -> Option<R<Expr>> {
+        let crate::syntax::Node::Node(kind, _) = &*stx.0 else { return None };
+        if !syntax_view().is_some_and(|view| view.has_elab(*kind)) {
+            return None;
+        }
+        let kind = self.m.st_ref().names.display(*kind).to_string();
+        Some(Err(unsupported(format!("a term elaborator for `{kind}` whose definition is code"))))
+    }
+
+    /// A match the compilation of which is stuck: an error.
+    pub(in crate::elab) fn throw_stuck_match(&mut self, _problem: &crate::elab::matcher::Problem) -> R<()> {
+        crate::meta::err("failed to compile pattern matching, stuck")
+    }
+
+    /// The enclosing declaration's noncomputable tag.
+    pub(in crate::elab) fn term_decl_noncomputable(&mut self) -> R<bool> {
+        let name = self.decl_name;
+        if name == Name::ANON {
+            return Ok(false);
+        }
+        let tag = crate::record::Record::Tag(crate::record::Tag::Noncomputable, name);
+        Ok(self.new_entries.contains(&tag) || self.effects.entries.contains(&tag))
+    }
+
+    /// Reject a declaration carrying metavariables before it is added (the kernel's `declHasMVars`): the text, and
+    /// what stands for the declaration meanwhile.
+    pub(in crate::elab) fn native_decl_term_refusal(&mut self, c: &crate::env::Const) -> R<Option<(String, PreliminaryConstant)>> {
+        let st = self.m.st_ref();
+        if !std::iter::once(c.ty).chain(c.value_if_ready()).any(|e| st.ex.has_any_mvar(e)) {
+            return Ok(None);
+        }
+        let name = st.names.display(c.name).to_string();
+        Ok(Some((format!("declaration has metavariables '{name}'"), PreliminaryConstant)))
+    }
+
+    /// Reject a declaration carrying metavariables or free variables before it is added (the kernel's
+    /// `declHasMVars` and `declHasFVars`).
+    pub(in crate::elab) fn native_decl_open_refusal(&mut self, c: &crate::env::Const) -> R<Option<crate::meta::Ex>> {
+        let st = self.m.st_ref();
+        let found = std::iter::once(c.ty).chain(c.value_if_ready()).find_map(|e| {
+            if st.ex.has_any_mvar(e) {
+                Some("declaration has metavariables")
+            } else if st.ex.has_fvar(e) {
+                Some("declaration has free variables")
+            } else {
+                None
+            }
+        });
+        let Some(what) = found else { return Ok(None) };
+        let name = st.names.display(c.name).to_string();
+        Ok(Some(crate::meta::Ex::error(format!("(kernel) {what} '{name}'"))))
     }
 
     // Constants Lean code would add.

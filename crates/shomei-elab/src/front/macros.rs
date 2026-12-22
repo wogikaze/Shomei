@@ -36,6 +36,7 @@ pub struct MacroDef {
 #[derive(Clone, Default)]
 pub struct Snapshot {
     macros: im::HashMap<Name, im::Vector<Rc<MacroDef>>>,
+    /// The kinds with an elaborator that is code, declared outside Lean's own libraries.
     elabs: im::HashSet<Name>,
 }
 
@@ -63,6 +64,8 @@ struct Level {
     macros: im::HashMap<Name, im::Vector<Rc<MacroDef>>>,
     /// The kinds with an elaborator that is code (`elab`, `elab_rules`).
     elabs: im::HashSet<Name>,
+    /// Those of them declared outside Lean's own libraries.
+    outside_elabs: im::HashSet<Name>,
     /// The namespaces whose scoped entries are in force.
     active: im::HashSet<Name>,
 }
@@ -70,15 +73,19 @@ struct Level {
 #[derive(Clone)]
 enum Item {
     Macro(Rc<MacroDef>),
-    Elab(Name),
+    /// An elaborator of a kind, and whether one of Lean's own libraries declares it.
+    Elab(Name, bool),
 }
 
 impl Level {
     fn apply(&mut self, item: &Item) {
         match item {
             Item::Macro(m) => self.macros.entry(m.kind).or_default().push_back(m.clone()),
-            Item::Elab(k) => {
+            Item::Elab(k, toolchain) => {
                 self.elabs.insert(*k);
+                if !toolchain {
+                    self.outside_elabs.insert(*k);
+                }
             }
         }
     }
@@ -172,13 +179,18 @@ impl Macros {
     }
 
     pub fn add_elab(&mut self, how: Kind, kind: Name) {
-        self.add(how, Item::Elab(kind));
+        self.add(how, Item::Elab(kind, false));
+    }
+
+    /// [`Macros::add_elab`], of an elaborator one of Lean's own libraries declares.
+    pub fn add_toolchain_elab(&mut self, how: Kind, kind: Name) {
+        self.add(how, Item::Elab(kind, true));
     }
 
     /// What is in force now.
     pub fn snapshot(&self) -> Snapshot {
         let top = self.levels.last().expect("a level");
-        Snapshot { macros: top.macros.clone(), elabs: top.elabs.clone() }
+        Snapshot { macros: top.macros.clone(), elabs: top.outside_elabs.clone() }
     }
 
     /// Whether an elaborator that is code is registered for `kind`.

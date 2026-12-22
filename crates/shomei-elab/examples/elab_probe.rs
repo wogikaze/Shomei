@@ -53,7 +53,7 @@ fn main() {
         .collect();
     eprintln!("imports: {:?}", imports.iter().map(|i| i.module.as_str()).collect::<Vec<_>>());
     let started = Instant::now();
-    let mut elab = FileElab::new(store.clone(), info, &module, parsed.is_module, &imports, &text).expect("elaborator");
+    let mut elab = FileElab::new(store.clone(), info, &module, parsed.is_module, &imports, &text, &[]).expect("elaborator");
     eprintln!("elaborator ready in {:.2} s", started.elapsed().as_secs_f64());
     for command in &parsed.commands {
         let source = text[command.start as usize..command.end as usize].trim();
