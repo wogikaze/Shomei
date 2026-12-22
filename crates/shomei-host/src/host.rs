@@ -238,6 +238,24 @@ impl Host {
         }
     }
 
+    /// Write the data elaboration reads beyond kernel terms, of the import
+    /// closure of the request's roots, to the directory `out` (of the
+    /// modules `only` names, if given).
+    ///
+    /// It is read from the modules the official toolchain built.
+    pub fn export_elab_meta(&self, workspace: &Workspace, request: &ExportRequest, out: &Path, timeout: Duration) -> Result<()> {
+        match self.kind {
+            HostKind::Lean => HostTool::get(&self.lean)?.elab_meta(
+                &workspace.lean_path(&self.lean),
+                &request.roots,
+                request.only.as_deref(),
+                out,
+                timeout,
+            ),
+            HostKind::Leap => err("the elaboration data is written by the official Lean only"),
+        }
+    }
+
     /// Elaborate, with Leap and inside the project, a file that imports
     /// `roots`, defines the host tool, and runs `body` as a command.
     fn run_leap_driver(&self, workspace: &Workspace, roots: &[String], body: &str, timeout: Duration) -> Result<()> {

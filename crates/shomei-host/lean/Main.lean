@@ -6,6 +6,7 @@ specification).
     shomei-host decls --out DECLS --modules MODULES [--statements] [--only M,M,...] [--names FILE] ROOT...
     shomei-host aux --out AUX [--level exported|private] [--only M,M,...] ROOT...
     shomei-host parser --out FILE ROOT...
+    shomei-host elab-meta --out DIR [--only M,M,...] ROOT...
 
 `ROOT...` are module names; the commands cover their import closure.
 `--roots FILE` adds the modules listed in `FILE` (one JSON array of name
@@ -51,7 +52,8 @@ def parseArgs : List String → Args → Except String Args
 def usage : String :=
   "usage: shomei-host decls --out DECLS --modules MODULES [--statements] [--axioms FILE] [--only M,...] [--names FILE] [--roots FILE] ROOT...\n" ++
   "       shomei-host aux --out AUX [--level exported|private] [--only M,...] [--roots FILE] ROOT...\n" ++
-  "       shomei-host parser --out FILE [--roots FILE] ROOT..."
+  "       shomei-host parser --out FILE [--roots FILE] ROOT...\n" ++
+  "       shomei-host elab-meta --out DIR [--only M,...] [--roots FILE] ROOT..."
 
 unsafe def run (command : String) (args : Args) : IO UInt32 := do
   let args ← match args.rootsFile with
@@ -92,6 +94,15 @@ unsafe def run (command : String) (args : Args) : IO UInt32 := do
     let imports := args.roots.map fun m => { module := m, importAll := true : Import }
     let env ← importModules imports {} (loadExts := false)
     exportParser env out
+    return 0
+  | "elab-meta" =>
+    let some out := args.out
+      | IO.eprintln usage; return 64
+    -- Every module in full, with the states of its extensions.
+    enableInitializersExecution
+    let imports := args.roots.map fun m => { module := m, importAll := true : Import }
+    let env ← importModules imports {} (loadExts := true)
+    ElabMeta.exportElabMeta env out args.only
     return 0
   | _ =>
     IO.eprintln usage

@@ -23,6 +23,7 @@ const SOURCES: &[(&str, &str)] = &[
     ("ShomeiHost/Decls.lean", include_str!("../lean/ShomeiHost/Decls.lean")),
     ("ShomeiHost/Extra.lean", include_str!("../lean/ShomeiHost/Extra.lean")),
     ("ShomeiHost/Parser.lean", include_str!("../lean/ShomeiHost/Parser.lean")),
+    ("ShomeiHost/ElabMeta.lean", include_str!("../lean/ShomeiHost/ElabMeta.lean")),
 ];
 
 /// The directory for files Shomei derives and can make again:
@@ -85,6 +86,11 @@ pub fn aux_version_id() -> String {
 /// The identifier of the part of the tool that writes the parser state.
 pub fn parser_version_id() -> String {
     part_id(&["ShomeiHost/Out.lean", "ShomeiHost/Parser.lean"])
+}
+
+/// The identifier of the part of the tool that writes the elaboration data.
+pub fn elab_meta_version_id() -> String {
+    part_id(&["ShomeiHost/ElabMeta.lean"])
 }
 
 /// Which of a module's views to read.
@@ -280,6 +286,21 @@ impl HostTool {
         command.arg("parser").arg("--out").arg(out);
         self.roots(&mut command, roots, out)?;
         self.finish("the parser state", run(&mut command, timeout))?;
+        Ok(())
+    }
+
+    /// Write the elaboration data of the import closure of `roots` to the
+    /// directory `out`: `modules.txt`, `head.jsonl` and one file per module
+    /// (of the modules `only` names, if given).
+    pub fn elab_meta(&self, lean_path: &[PathBuf], roots: &[String], only: Option<&[String]>, out: &Path, timeout: Duration) -> Result<()> {
+        std::fs::create_dir_all(out).map_err(|e| io_err(out.display(), e))?;
+        let mut command = self.command(lean_path)?;
+        command.arg("elab-meta").arg("--out").arg(out);
+        if let Some(only) = only {
+            command.arg("--only").arg(only.join(","));
+        }
+        self.roots(&mut command, roots, &out.join("elab-meta"))?;
+        self.finish("the elaboration data", run(&mut command, timeout))?;
         Ok(())
     }
 

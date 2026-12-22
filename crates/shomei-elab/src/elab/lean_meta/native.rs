@@ -34,6 +34,11 @@ pub(in crate::elab) fn syntax_view() -> Option<Rc<dyn SyntaxView>> {
 impl<C: Core> Elab<C> {
     // Messages.
 
+    /// The texts of the errors the command logged.
+    pub fn logged_errors(&self) -> Vec<String> {
+        self.messages.iter().filter(|m| m.severity == Severity::Error).map(|m| m.text.get().cloned().unwrap_or_default()).collect()
+    }
+
     /// The current message count in the enclosing command log.
     pub(in crate::elab) fn current_msg_len(&mut self) -> usize {
         self.messages.len()
@@ -132,7 +137,8 @@ impl<C: Core> Elab<C> {
         if self.suppress_elab_errors && !msg.kept_on_partial_syntax() {
             return Ok(());
         }
-        let src = self.parser_view.as_ref().map_or("", |v| &v.src);
+        let src = self.file_text.clone();
+        let src: &str = &src;
         let pos = start as usize;
         let prefix = &src[..src.floor_char_boundary(pos.min(src.len()))];
         let line = 1 + prefix.bytes().filter(|&b| b == b'\n').count();

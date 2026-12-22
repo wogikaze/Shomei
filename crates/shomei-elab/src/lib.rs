@@ -13,6 +13,7 @@ pub mod artifact;
 pub mod branch_terms;
 pub mod build;
 pub mod core;
+pub mod driver;
 pub mod elab;
 pub mod env;
 pub mod expr;

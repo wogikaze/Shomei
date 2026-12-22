@@ -25,3 +25,10 @@ pub struct ParserView {
     pub aliases: Rc<FxHashMap<Name, AliasInfo>>,
     pub src: Rc<str>,
 }
+
+impl<C: crate::core::Core> crate::elab::Elab<C> {
+    /// Set what the elaborator sees of the parser for the next command.
+    pub fn set_parser_view(&mut self, v: ParserView) {
+        self.parser_view = Some(v);
+    }
+}
