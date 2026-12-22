@@ -56,9 +56,10 @@ impl<C: Core> Elab<C> {
         };
         goals[0] = g;
         if let Some((span, before, dump_before)) = info {
+            let step = crate::tactic_dump::step(self, &span, &[g], false);
             let info = Info::Tactic {
                 elaborator: Elaborator::TacticKind(stx.kind()), stx: span,
-                before, after: super::info_tree::TacticState::capture(&mut self.m, vec![g]),
+                before, after: super::info_tree::TacticState::capture(&mut self.m, vec![g]), step,
             };
             if let Some(before) = dump_before {
                 let after = crate::tactic_dump::goals(self, &[g]);

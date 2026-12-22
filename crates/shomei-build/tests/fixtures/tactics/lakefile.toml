@@ -1,0 +1,6 @@
+name = "tac"
+version = "0.1.0"
+defaultTargets = ["Tac"]
+
+[[lean_lib]]
+name = "Tac"

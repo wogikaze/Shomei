@@ -93,6 +93,19 @@ pub fn elab_meta_version_id() -> String {
     part_id(&["ShomeiHost/ElabMeta.lean"])
 }
 
+/// The program that writes the goals after each tactic of a file (`lean-goals/Goals.lean`).  It is not part of the
+/// compiled tool: the toolchain runs it as a script, over the tool's library for the output tables, so that a
+/// change to it leaves the tool (and what was written with it: the packs) as it is.
+const GOALS_SOURCE: &str = include_str!("../lean-goals/Goals.lean");
+
+/// The identifier of the goals program and of what it writes with.
+pub fn goals_version_id() -> String {
+    let mut hash = Sha256::new();
+    hash.update(part_id(&["ShomeiHost/Out.lean"]).as_bytes());
+    hash.update(GOALS_SOURCE.as_bytes());
+    hash.finalize().iter().take(12).map(|b| format!("{b:02x}")).collect()
+}
+
 /// Which of a module's views to read.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Level {
@@ -301,6 +314,51 @@ impl HostTool {
         }
         self.roots(&mut command, roots, &out.join("elab-meta"))?;
         self.finish("the elaboration data", run(&mut command, timeout))?;
+        Ok(())
+    }
+
+    /// Write the goals after each tactic of the file `file`, elaborated as
+    /// the module `module` with the Lean options `options`, to `out`: the
+    /// tables of a lean4export stream and a line for each tactic (the place
+    /// of its syntax, its kind, the terms of its goals: each goal with its
+    /// hypotheses bound).
+    pub fn goals(&self, lean_path: &[PathBuf], file: &Path, module: &str, options: &[(String, String)], out: &Path, timeout: Duration) -> Result<()> {
+        let dir = cache_dir()?.join("host-goals").join(goals_version_id());
+        let script = dir.join("Goals.lean");
+        if !script.is_file() {
+            // One writer at a time in this process; another process writes the same text beside it.
+            static WRITING: Mutex<()> = Mutex::new(());
+            let _guard = WRITING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !script.is_file() {
+                std::fs::create_dir_all(&dir).map_err(|e| io_err(dir.display(), e))?;
+                let staging = dir.join(format!(".Goals.{}.lean", std::process::id()));
+                std::fs::write(&staging, GOALS_SOURCE).map_err(|e| io_err(staging.display(), e))?;
+                if let Err(e) = std::fs::rename(&staging, &script)
+                    && !script.is_file()
+                {
+                    return Err(io_err(script.display(), e));
+                }
+            }
+        }
+        // The tool's library first: `ShomeiHost.Out`.
+        let library = self.binary.parent().and_then(Path::parent).map(|build| build.join("lib/lean")).ok_or_else(|| HostError("the host tool has no library".into()))?;
+        let mut path = vec![library];
+        path.extend(lean_path.iter().cloned());
+        let mut command = self.toolchain.command(Path::new("sh"));
+        command
+            .arg("-c")
+            .arg("ulimit -s unlimited 2>/dev/null || ulimit -s 1048576 2>/dev/null; exec \"$0\" \"$@\"")
+            .arg(self.toolchain.lean())
+            .arg("--run")
+            .arg(&script)
+            .arg(file)
+            .arg(module)
+            .arg(out)
+            .env("LEAN_PATH", std::env::join_paths(path).map_err(|e| HostError(format!("invalid search path: {e}")))?);
+        for (name, value) in options {
+            command.arg(format!("{name}={value}"));
+        }
+        self.finish("the goals", run(&mut command, timeout))?;
         Ok(())
     }
 

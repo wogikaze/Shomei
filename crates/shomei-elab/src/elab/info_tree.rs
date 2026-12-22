@@ -36,7 +36,8 @@ pub enum Info {
     /// `CommandInfo`.
     Command { elaborator: Elaborator, stx: Syntax },
     /// `TacticInfo`: the goals and their contexts at both boundaries of the tactic.
-    Tactic { elaborator: Elaborator, stx: Syntax, before: TacticState, after: TacticState },
+    /// `step`: the node's entry in the record of tactic steps, when one is kept (`crate::tactic_dump`).
+    Tactic { elaborator: Elaborator, stx: Syntax, before: TacticState, after: TacticState, step: Option<u32> },
     /// `MacroExpansionInfo`.
     MacroExpansion { lctx: Ctx, stx: Syntax, output: Syntax },
     /// `CompletionInfo.fieldId` for a structure literal field.
@@ -590,6 +591,7 @@ impl<C: Core> Elab<C> {
     /// nodes being recorded too, all in one conversion.
     pub(crate) fn freeze_info_trees(&mut self) {
         crate::tactic_dump::terms(self);
+        crate::tactic_dump::finish(self);
         // The holes' trees are of the declaration too.
         let holes = std::mem::take(&mut self.info.assignment);
         // Trees no code reads once the declaration ends are dropped with it.

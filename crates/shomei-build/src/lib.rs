@@ -5,6 +5,7 @@
 pub mod diff;
 pub mod display;
 pub mod export;
+pub mod goals;
 pub mod kernel;
 pub mod measure;
 pub mod pack_build;

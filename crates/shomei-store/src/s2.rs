@@ -111,7 +111,7 @@ fn difference(store: &Store, a: ExprId, b: ExprId, names: u8, seen: &mut FxHashS
                 store.levels.display(&store.names, u),
                 store.levels.display(&store.names, u2)
             )),
-            (x, y) => Some(format!("{} and {}", shape(&x), shape(&y))),
+            (x, y) => Some(format!("{} `{}` and {} `{}`", shape(&x), show(store, a, 160), shape(&y), show(store, b, 160))),
         };
     fn shape(e: &E) -> &'static str {
         match e {
@@ -133,6 +133,82 @@ fn difference(store: &Store, a: ExprId, b: ExprId, names: u8, seen: &mut FxHashS
     found
 }
 
+/// A term in brief, for a report: applications flat, bound variables by their indices, cut off after about `limit`
+/// characters.
+pub fn show(store: &Store, e: ExprId, limit: usize) -> String {
+    fn go(store: &Store, e: ExprId, limit: usize, nested: bool, out: &mut String) {
+        if out.len() >= limit {
+            if !out.ends_with('…') {
+                out.push('…');
+            }
+            return;
+        }
+        let open = |out: &mut String| {
+            if nested {
+                out.push('(');
+            }
+        };
+        let close = |out: &mut String| {
+            if nested {
+                out.push(')');
+            }
+        };
+        match store.node(e).view() {
+            E::BVar(i) => out.push_str(&format!("#{i}")),
+            E::FVar(_) => out.push_str("<fvar>"),
+            E::MVar(_) => out.push_str("<mvar>"),
+            E::Sort(u) => out.push_str(&format!("Sort {}", store.levels.display(&store.names, u))),
+            E::Const(n, _) => out.push_str(&store.names.display(n)),
+            E::Nat(_) => out.push_str("<number>"),
+            E::Str(_) => out.push_str("<string>"),
+            E::App(..) => {
+                let (mut head, mut args) = (e, Vec::new());
+                while let E::App(f, x) = store.node(head).view() {
+                    args.push(x);
+                    head = f;
+                }
+                open(out);
+                go(store, head, limit, true, out);
+                for x in args.into_iter().rev() {
+                    out.push(' ');
+                    go(store, x, limit, true, out);
+                }
+                close(out);
+            }
+            E::Lam(n, _, _, body) => {
+                open(out);
+                out.push_str(&format!("fun {} => ", store.names.display(n)));
+                go(store, body, limit, false, out);
+                close(out);
+            }
+            E::Pi(n, _, t, body) => {
+                open(out);
+                out.push_str(&format!("∀ {} : ", store.names.display(n)));
+                go(store, t, limit, true, out);
+                out.push_str(", ");
+                go(store, body, limit, false, out);
+                close(out);
+            }
+            E::Let(n, _, v, body, _) => {
+                open(out);
+                out.push_str(&format!("let {} := ", store.names.display(n)));
+                go(store, v, limit, true, out);
+                out.push_str("; ");
+                go(store, body, limit, false, out);
+                close(out);
+            }
+            E::MData(_, x) => go(store, x, limit, nested, out),
+            E::Proj(_, i, x) => {
+                go(store, x, limit, true, out);
+                out.push_str(&format!(".{}", i + 1));
+            }
+        }
+    }
+    let mut out = String::new();
+    go(store, e, limit, false, &mut out);
+    out
+}
+
 /// A comparison of declarations whose terms live in one store.
 pub struct Comparison<'a> {
     store: &'a Store,
@@ -147,11 +223,105 @@ pub struct Comparison<'a> {
     /// Binders agree whatever their names
     /// ([`Comparison::reads_back_closed`]).
     any_names: bool,
+    /// Constants that stand for one another ([`Comparison::pairing`]).
+    pairs: Option<Pairs<'a>>,
+}
+
+/// Constants of the left that stand for constants of the right, one for one.
+struct Pairs<'a> {
+    /// Whether two constants with different names may stand for one another.
+    alike: &'a dyn Fn(NameId, NameId) -> bool,
+    left: FxHashMap<NameId, NameId>,
+    right: FxHashMap<NameId, NameId>,
+    /// The pairs are given ([`Comparison::paired`]): no more are made, and a term that is on both sides agrees
+    /// with itself only when no paired constant is in it.
+    given: bool,
+    /// Whether a term mentions a paired constant.
+    mentions: FxHashMap<ExprId, bool>,
 }
 
 impl<'a> Comparison<'a> {
     pub fn new(store: &'a Store, is_theorem: &'a dyn Fn(NameId) -> bool) -> Self {
-        Self { store, is_theorem, seen: FxHashMap::default(), hygienic_any: false, any_names: false }
+        Self { store, is_theorem, seen: FxHashMap::default(), hygienic_any: false, any_names: false, pairs: None }
+    }
+
+    /// A comparison up to the names of constants that are `alike`: a constant of the left agrees with a constant
+    /// of the right under another name when the two may stand for one another, and from then on with no other.
+    ///
+    /// For the constants a proof makes for itself (a matcher, a lemma for a part of the proof), whose names count
+    /// what the elaborator made before them: nothing outside the proof refers to them.
+    ///
+    /// A term that is on both sides agrees with itself without being looked into, so a constant that is paired
+    /// with another may still have met itself: [`Comparison::paired`] reads again with the pairs found.
+    pub fn pairing(mut self, alike: &'a dyn Fn(NameId, NameId) -> bool) -> Self {
+        self.pairs = Some(Pairs { alike, left: FxHashMap::default(), right: FxHashMap::default(), given: false, mentions: FxHashMap::default() });
+        self
+    }
+
+    /// The pairs a comparison made ([`Comparison::pairing`]), left with right.
+    pub fn pairs(&self) -> Vec<(NameId, NameId)> {
+        self.pairs.as_ref().map(|p| p.left.iter().map(|(&a, &b)| (a, b)).collect()).unwrap_or_default()
+    }
+
+    /// A comparison under the pairs given, and no others: a paired constant agrees with its partner alone, not
+    /// with itself.
+    pub fn paired(mut self, pairs: &[(NameId, NameId)]) -> Self {
+        self.pairs = Some(Pairs {
+            alike: &|_, _| false,
+            left: pairs.iter().copied().collect(),
+            right: pairs.iter().map(|&(a, b)| (b, a)).collect(),
+            given: true,
+            mentions: FxHashMap::default(),
+        });
+        self
+    }
+
+    /// Whether the constants `a` of the left and `b` of the right, of different names, stand for one another.
+    fn stand_for(&mut self, a: NameId, b: NameId) -> bool {
+        let Some(pairs) = &mut self.pairs else { return false };
+        match (pairs.left.get(&a), pairs.right.get(&b)) {
+            (Some(&x), Some(&y)) => x == b && y == a,
+            (None, None) if !pairs.given && (pairs.alike)(a, b) => {
+                pairs.left.insert(a, b);
+                pairs.right.insert(b, a);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether a paired constant is in `e`.
+    fn mentions_paired(&mut self, e: ExprId) -> bool {
+        let store = self.store;
+        let Some(pairs) = &mut self.pairs else { return false };
+        let mut stack = vec![(e, false)];
+        while let Some((x, visited)) = stack.pop() {
+            if pairs.mentions.contains_key(&x) {
+                continue;
+            }
+            let children: Vec<ExprId> = match store.node(x).view() {
+                E::App(f, a) => vec![f, a],
+                E::Lam(_, _, t, body) | E::Pi(_, _, t, body) => vec![t, body],
+                E::Let(_, t, v, body, _) => vec![t, v, body],
+                E::MData(_, y) | E::Proj(_, _, y) => vec![y],
+                E::Const(n, _) => {
+                    pairs.mentions.insert(x, pairs.left.contains_key(&n) || pairs.right.contains_key(&n));
+                    continue;
+                }
+                _ => {
+                    pairs.mentions.insert(x, false);
+                    continue;
+                }
+            };
+            if visited {
+                let found = children.iter().any(|c| pairs.mentions[c]);
+                pairs.mentions.insert(x, found);
+            } else {
+                stack.push((x, true));
+                stack.extend(children.into_iter().filter(|c| !pairs.mentions.contains_key(c)).map(|c| (c, false)));
+            }
+        }
+        pairs.mentions[&e]
     }
 
     /// Whether a term is recognizably a proof: an application of a theorem,
@@ -192,7 +362,7 @@ impl<'a> Comparison<'a> {
     /// to metadata.
     fn agree(&mut self, a: ExprId, b: ExprId, values: bool) -> bool {
         if a == b {
-            return true;
+            return !self.pairs.as_ref().is_some_and(|p| p.given) || !self.mentions_paired(a);
         }
         if let Some(&known) = self.seen.get(&(a, b, values)) {
             return known;
@@ -232,6 +402,7 @@ impl<'a> Comparison<'a> {
             (E::MData(_, x), _) if values => self.agree(x, b, values),
             (_, E::MData(_, y)) if values => self.agree(a, y, values),
             (E::Proj(s, i, x), E::Proj(s2, i2, y)) => s == s2 && i == i2 && self.agree(x, y, values),
+            (E::Const(n, us), E::Const(n2, us2)) => n != n2 && us == us2 && self.stand_for(n, n2),
             // Leaves with the same structure have the same index.
             _ => false,
         }

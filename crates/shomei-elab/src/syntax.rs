@@ -114,6 +114,17 @@ impl Syntax {
         }
     }
 
+    /// Lean's `getTailPos? (canonicalOnly := true)`: the end of the rightmost token or positioned node whose
+    /// information is original or canonical.
+    pub fn tail_pos_canonical(&self) -> Option<u32> {
+        match (&*self.0, self.1) {
+            (Node::Missing, _) => None,
+            (_, Info::Orig { end, .. } | Info::Synth { end, canonical: true, .. }) => Some(end),
+            (Node::Node(_, children), _) => children.iter().rev().find_map(Syntax::tail_pos_canonical),
+            _ => None,
+        }
+    }
+
     /// The end of the tree's tail, its root's or else its last child's that has one.
     pub fn tail_end(&self) -> Option<u32> {
         let own = match self.1 {

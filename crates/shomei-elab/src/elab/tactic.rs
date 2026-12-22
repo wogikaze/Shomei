@@ -380,7 +380,9 @@ impl<C: Core> Elab<C> {
             None => super::info_tree::Elaborator::TacticKind(kind),
         };
         let dump = dump_before.map(|before| (before, crate::tactic_dump::goals(self, &after.goals)));
-        let info = super::info_tree::Info::Tactic { elaborator, stx: stx.clone(), before, after };
+        // For the comparison with Lean's goals: the node's goals, kept with the node.
+        let step = crate::tactic_dump::step(self, stx, &after.goals, r.is_err());
+        let info = super::info_tree::Info::Tactic { elaborator, stx: stx.clone(), before, after, step };
         if let Some((before, after)) = dump {
             let error = r.as_ref().err().map(|e| format!("{e:?}"));
             crate::tactic_dump::record(self, &info, before, after, error);
@@ -567,8 +569,14 @@ impl<C: Core> Elab<C> {
             if erw { cfg.transparency = T::Default; }
             self.tac_rewrite(stx, &stx.arg(2), &stx.arg(3), &cfg, goals)?;
             if k != self.k.tactic_rewrite {
-                // `rw` is `rewrite` followed by `try (with_reducible rfl)`.
-                let _ = self.backtracking(goals, |me, gs| me.with_transparency(T::Reducible, |me| me.tac_rfl(gs)))?;
+                // `rw` is `rewrite` followed by `with_annotate_state rbrak (try (with_reducible rfl))`: the state
+                // after it is recorded at the closing bracket.
+                let rbrak = stx.arg(2).arg(2);
+                let annotate = self.m.n("Lean.Parser.Tactic.withAnnotateState");
+                self.with_tactic_info(&rbrak, annotate, goals, |me, gs| {
+                    let _ = me.backtracking(gs, |me, gs| me.with_transparency(T::Reducible, |me| me.tac_rfl(gs)))?;
+                    Ok(())
+                })?;
             }
             return Ok(());
         }
@@ -960,6 +968,14 @@ impl<C: Core> Elab<C> {
                 let g = main.remove(i);
                 self.m.set_mvar_user_name(g, Name::ANON);
                 let (by_tk, tacs) = (decl.arg(4).arg(0), decl.arg(4).arg(1));
+                // `($tacs*)`: the tactics in a sequence the macro makes, whose nodes have the place of `by` and
+                // none of their own (quoted under `withRef byTk`).
+                let tacs = if tacs.arg(0).kind() == self.k.tactic_seq1 {
+                    let inner = Syntax::node(tacs.arg(0).kind(), tacs.arg(0).args().to_vec()).quoted_at(by_tk.synth_info());
+                    Syntax::node(tacs.kind(), vec![inner]).quoted_at(by_tk.synth_info())
+                } else {
+                    tacs
+                };
                 let at_by = Syntax(by_tk.0.clone(), by_tk.synth_info());
                 let case_tokens = Syntax::node(self.k.null, vec![at_by.clone(), at_by.clone()]);
                 let case_ref = Syntax::node(self.k.null, vec![at_by, by_tk.clone(), tacs.clone()]);
@@ -1231,18 +1247,21 @@ impl<C: Core> Elab<C> {
         let suffix = self.m.n("specialize");
         let new = self.collect_goal_holes(e, mark, parent, suffix, true)?;
         let e = self.m.instantiate_mvars(e);
-        let (head, _) = self.m.st_ref().app_args(e);
+        let mut body = e;
+        while let E::Lam(_, _, b, _) = self.m.st_ref().get(body) {
+            body = b;
+        }
+        let (head, _) = self.m.st_ref().app_args(body);
         let E::FVar(x) = self.m.st_ref().get(head) else {
-            return err("'specialize' requires a term of the form `h x_1 .. x_n` where `h` appears in the local context");
+            return err("`specialize` requires a term of the form `h x_1 .. x_n` where `h` appears in the local context");
         };
         let name = self.m.local_name(self.m.lctx(), x);
         let ty = self.m.infer(e)?;
         let ty = self.m.st().head_beta(ty);
-        let asserted = self.assert_hyp(g, name, ty, e)?;
-        let (_, introduced) = self.intro_n(asserted, 1, &[], false, true)?;
-        let cleared = self.try_clear(introduced, x);
+        // `MVarId.replace`: the hypothesis stays where it was (or where its new type can stand).
+        let (_, replaced) = self.replace_hyp(g, x, name, ty, e)?;
         let mut after = new;
-        after.push(cleared);
+        after.push(replaced);
         goals.splice(0..1, after);
         Ok(())
     }
@@ -2457,7 +2476,11 @@ impl<C: Core> Elab<C> {
     /// Lean's `withRWRulesSeq`: `one` on each rule of `rules` in turn, a definition's name by the
     /// first of its equation lemmas that succeeds.
     pub(super) fn with_rw_rules(&mut self, tactic: &Syntax, rules: &Syntax, goals: &mut Goals, mut one: impl FnMut(&mut Self, &Syntax, bool, &mut Goals) -> R<()>) -> R<()> {
-        let initial = Syntax::node(self.k.null, vec![tactic.arg(0), rules.arg(0)]);
+        // The token is `rewrite`'s: written in the source, or made by the macro of `rw` (and of what expands to
+        // `rw`) with the place of the whole tactic, which is not a place of its own (`SourceInfo.fromRef`).
+        let expanded = tactic.kind() == self.k.tactic_rw || tactic.kind() == self.k.tactic_erw;
+        let token = if expanded { Syntax::atom("rewrite").quoted_at(tactic.synth_info()) } else { tactic.arg(0) };
+        let initial = Syntax::node(self.k.null, vec![token, rules.arg(0)]);
         self.with_tactic_info(&initial, tactic.kind(), goals, |_, _| Ok(()))?;
         let rs = rules.arg(1);
         for pair in rs.args().chunks(2) {
@@ -2695,12 +2718,24 @@ impl<C: Core> Elab<C> {
         let mp = self.m.st().cnst(mp, &[u]);
         let xe = self.m.st().fvar(x);
         let hv = self.m.st().apps(mp, &[xty, t_new, prf, xe]);
+        let (inserted, ng) = self.replace_hyp(g, x, xname, t_new, hv)?;
+        let mut gs = vec![ng];
+        gs.extend(new);
+        goals.splice(0..1, gs);
+        Ok(inserted)
+    }
+
+    /// Lean's `MVarId.replace` in the context of the goal `g`: `val : ty` asserted under `name` in the place of the
+    /// hypothesis `x`, or after the last hypothesis `ty` needs (`assertAfter'`), and `x` cleared when nothing depends
+    /// on it.  The new hypothesis and the new goal, which is entered.
+    pub(super) fn replace_hyp(&mut self, g: u32, x: u32, name: Name, ty: Expr, val: Expr) -> R<(u32, u32)> {
+        let ty = self.m.instantiate_mvars(ty);
         let lctx = self.m.lctx();
         // `assertAfter'`: insert after the last local the type or its metavariables' contexts mention.
         let all = self.m.ctx_fvars(lctx);
         let mut at = all.iter().position(|&y| y == x).expect("the hypothesis is in the goal's context");
-        let mvars = self.m.collect_mvars(t_new);
-        let mut deps = self.fvars_of(t_new);
+        let mvars = self.m.collect_mvars(ty);
+        let mut deps = self.fvars_of(ty);
         for mv in mvars {
             deps.extend(self.m.ctx_fvars(self.m.mdecl(mv).lctx));
         }
@@ -2711,7 +2746,7 @@ impl<C: Core> Elab<C> {
         }
         // `assertAfter` reverts the suffix, retaining ordinary lets even when unused, then introduces it again.
         let (reverted, ng) = self.revert_clearing_aux(g, &all[at + 1..], true)?;
-        let ng = self.assert_hyp(ng, xname, t_new, hv)?;
+        let ng = self.assert_hyp(ng, name, ty, val)?;
         let (inserted, ng) = self.intro_n(ng, 1, &[], false, true)?;
         let (reintroduced, ng) = self.intro_n(ng, reverted.len(), &[], false, true)?;
         let ng_lctx = self.m.mdecl(ng).lctx;
@@ -2721,10 +2756,7 @@ impl<C: Core> Elab<C> {
         }
         self.enter_goal(ng);
         let ng = self.try_clear(ng, x);
-        let mut gs = vec![ng];
-        gs.extend(new);
-        goals.splice(0..1, gs);
-        Ok(inserted[0])
+        Ok((inserted[0], ng))
     }
 
     pub(in crate::elab) fn mk_eq(&mut self, a: Expr, b: Expr) -> R<Expr> {

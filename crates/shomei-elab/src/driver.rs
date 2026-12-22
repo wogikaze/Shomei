@@ -194,6 +194,7 @@ impl FileElab {
         let kept = e.kept_mark();
         let namespaces = (e.file_namespaces.clone(), e.new_namespaces.len());
         let result = e.run_handler_command(HandlerCommand::Elaborate(stx.clone()), None);
+        crate::tactic_dump::finish(e);
         let made: Vec<Const> = e.made_consts().to_vec();
         // For finding where a proof the kernel turns down goes wrong: the elaborator's own check of what it made.
         if let Ok(wanted) = std::env::var("SHOMEI_DEBUG_CHECK") {

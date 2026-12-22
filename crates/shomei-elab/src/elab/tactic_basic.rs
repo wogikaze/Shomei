@@ -318,12 +318,15 @@ impl<C: Core> Elab<C> {
                 self.m.set_mvar_user_name(g, Name::ANON);
             }
             let mut gs = vec![g];
+            // The states of the body are recorded at `case … =>` (`withTacticInfoContext (mkNullNode #[caseTk, arr])`).
+            let shown = Syntax::node(self.k.null, vec![stx.arg(0), stx.arg(2)]);
+            let kind = stx.kind();
             if closed {
                 // `withCaseRef arr tac <| closeUsingOrAdmit (evalTactic tac)`.
                 let r = Syntax::node(self.k.null, vec![stx.arg(2), tac.clone()]);
-                self.with_ref(&r, |me| me.close_using_or_admit(&mut gs, |me, gs| me.eval_tactic(&tac, gs)))?;
+                self.with_ref(&r, |me| me.close_using_or_admit(&mut gs, |me, gs| me.with_tactic_info(&shown, kind, gs, |me, gs| me.eval_tactic(&tac, gs))))?;
             } else {
-                self.eval_tactic(&tac, &mut gs)?;
+                self.with_tactic_info(&shown, kind, &mut gs, |me, gs| me.eval_tactic(&tac, gs))?;
                 self.prune(&mut gs);
                 if let [remaining] = gs.as_slice() {
                     self.m.set_mvar_user_name(*remaining, original_tag);

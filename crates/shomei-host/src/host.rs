@@ -311,6 +311,15 @@ impl Host {
         }
     }
 
+    /// Write the goals after each tactic of the file at `path`, a module of the project named `module`, as the
+    /// official Lean elaborates it with the options `options` (premise V5): see [`HostTool::goals`].
+    pub fn export_goals(&self, workspace: &Workspace, path: &Path, module: &str, options: &[(String, String)], out: &Path, timeout: Duration) -> Result<()> {
+        match self.kind {
+            HostKind::Lean => HostTool::get(&self.lean)?.goals(&workspace.lean_path(&self.lean), path, module, options, out, timeout),
+            HostKind::Leap => err("the goals of a proof are written by the official Lean only"),
+        }
+    }
+
     /// Elaborate, with Leap and inside the project, a file that imports
     /// `roots`, defines the host tool, and runs `body` as a command.
     fn run_leap_driver(&self, workspace: &Workspace, roots: &[String], body: &str, timeout: Duration) -> Result<()> {

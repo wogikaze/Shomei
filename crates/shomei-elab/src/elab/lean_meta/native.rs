@@ -121,9 +121,6 @@ impl<C: Core> Elab<C> {
         self.aux_decls.clear();
     }
 
-    /// Among the constants taken up (`adopt_const`), the matchers and the sparse `casesOn` combinators: a later
-    /// `match` whose matcher would be the same uses the one that is there, as Lean does with those of the module
-    /// (`Match.Extension`, `sparseCasesOnCacheExt`).
     /// Take the auxiliary lemmas among the constants `names` (Lean's `mkAuxLemma`: `decl._simp_i_j`,
     /// `decl._proof_i_j`), which were taken up from the host, for the lemmas of the module: a later declaration
     /// that needs a lemma of the same statement uses the one there is, as Lean does, and makes none of its own.
@@ -154,13 +151,31 @@ impl<C: Core> Elab<C> {
         }
     }
 
+    /// Among the constants taken up (`adopt_const`), the matchers and the sparse `casesOn` combinators: a later
+    /// `match` whose matcher would be the same uses the one that is there, as Lean does with those of the module
+    /// (`Match.Extension`, `sparseCasesOnCacheExt`).
     pub fn adopt_matchers(&mut self, names: &[Name]) {
         use crate::elab::matcher::{ModuleMatcher, ModuleMatcherKind};
         for &name in names {
             let reusable = self.m.info().matchers.contains_key(&name) || self.m.info().sparse_cases_on.contains_key(&name);
-            if reusable && !self.module_matchers.iter().any(|m| m.name == name) {
-                self.module_matchers.push(ModuleMatcher { name, kind: ModuleMatcherKind::Replay });
+            if !reusable || self.module_matchers.iter().any(|m| m.name == name) {
+                continue;
             }
+            // `match_3`, `_sparseCasesOn_2`: made while the declaration itself was elaborated.  One made inside the
+            // proof of a theorem (`match_1_3`: the name generator of the proof's task is a child of the
+            // declaration's) or by a constant made on demand (`f.match_1.splitter._sparseCasesOn_2`) is known there
+            // alone: Lean keeps what a proof or such a constant adds to the matchers apart from the file's main
+            // line (`matcherExt`, `sparseCasesOnCacheExt`: `asyncMode := .local`).
+            let (last, prefix) = {
+                let all = &self.m.st_ref().names;
+                let bare = all.erase_macro_scopes(name);
+                (all.display(bare).rsplit('.').next().unwrap_or_default().to_string(), all.prefix(bare))
+            };
+            let index = last.strip_prefix("match_").or_else(|| last.strip_prefix("_sparseCasesOn_"));
+            if !index.is_some_and(|i| !i.is_empty() && i.bytes().all(|b| b.is_ascii_digit())) || self.reserved_name(prefix).is_some() {
+                continue;
+            }
+            self.module_matchers.push(ModuleMatcher { name, kind: ModuleMatcherKind::Replay });
         }
     }
 

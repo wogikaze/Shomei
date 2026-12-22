@@ -101,6 +101,15 @@ impl<'s> Reader<'s> {
         self.name_at(index).ok()
     }
 
+    /// The term a record of the stream refers to by `index`, when the
+    /// stream has defined it.
+    pub fn expr(&self, index: u64) -> Option<ExprId> {
+        match self.exprs.get(index as usize) {
+            Some(&e) if e != UNSET => Some(ExprId(e)),
+            _ => None,
+        }
+    }
+
     fn name_at(&self, index: u64) -> Result<NameId> {
         match self.names.get(index as usize) {
             Some(&n) if n != UNSET => Ok(NameId(n)),

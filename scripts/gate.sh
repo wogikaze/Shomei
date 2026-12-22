@@ -121,6 +121,10 @@ M2.1)
     # no proof of its making that the kernel turns down.
     scripts/corpus.sh
     cargo test --release -p shomei-build --test proof_gate -- --include-ignored --nocapture --test-threads 1
+    # The goals after each tactic of the proofs Shomei makes are the
+    # host's: as many, in the same order, with the same hypotheses and
+    # targets (premise V5); `simp` takes time in proportion to its rewrites.
+    cargo test --release -p shomei-build --test goal_gate -- --include-ignored --nocapture --test-threads 1
     ;;
 *)
     echo "usage: scripts/gate.sh <sub-goal>, one of: M0.1 M0.2 M0.3 M0.4 M1.1 M1.2 M1.3 M1.4 M2.1" >&2

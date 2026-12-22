@@ -756,9 +756,24 @@ impl<C: Core> Elab<C> {
         Ok(n)
     }
 
-    /// Lean's `evalAlts`.
+    /// Lean's `mkInitialTacticInfoForInduction`: for a tactic with alternatives, the syntax up to `with` and the
+    /// goals before it, for the node the alternatives are recorded in.
+    fn induction_initial_info(&mut self, stx: &Syntax, alts_pos: usize, goals: &Goals) -> Option<(Syntax, super::info_tree::TacticState)> {
+        let opt_alts = stx.arg(alts_pos);
+        if !self.info.enabled || opt_alts.nargs() == 0 {
+            return None;
+        }
+        let mut shown: Vec<Syntax> = stx.args()[..alts_pos].to_vec();
+        shown.push(opt_alts.arg(0).arg(0));
+        let mut before = goals.clone();
+        self.prune(&mut before);
+        Some((Syntax::node(self.k.null, shown), super::info_tree::TacticState::capture(&mut self.m, before)))
+    }
+
+    /// Lean's `evalAlts`.  `initial`: the node of `induction … with` (`induction_initial_info`), which takes the
+    /// trees recorded so far and those of the alternatives, with the goals the alternatives leave.
     #[allow(clippy::too_many_arguments)]
-    fn eval_alts(&mut self, alts: Vec<Alt>, alts_stx: Option<&Syntax>, tac_stx: &Syntax, num_eqs: usize, generalized: usize, to_clear: &[u32], goals: &mut Goals) -> R<()> {
+    fn eval_alts(&mut self, alts: Vec<Alt>, alts_stx: Option<&Syntax>, tac_stx: &Syntax, num_eqs: usize, generalized: usize, to_clear: &[u32], goals: &mut Goals, initial: Option<(Syntax, super::info_tree::TacticState)>) -> R<()> {
         let pre_tactic = alts_stx.map_or_else(Syntax::missing, |stx| stx.arg(1).arg(0));
         let mut pending: Vec<Alt> = alts;
         let mut out: Goals = Vec::new();
@@ -857,6 +872,16 @@ impl<C: Core> Elab<C> {
                     to_admit.splice(0..0, remaining);
                 }
             }
+        }
+        // The goals of the alternatives that were left out are admitted after the node is made, so that it shows them.
+        if let Some((shown, before)) = initial {
+            let mut left = out.clone();
+            self.prune(&mut left);
+            let after = super::info_tree::TacticState::capture(&mut self.m, left);
+            let step = crate::tactic_dump::step(self, &shown, &after.goals, false);
+            let children = std::mem::take(&mut self.info.trees);
+            let info = super::info_tree::Info::Tactic { elaborator: super::info_tree::Elaborator::TacticKind(tac_kind), stx: shown, before, after, step };
+            self.info.trees.push(super::info_tree::Tree::Node(info, children));
         }
         goals.splice(0..0, out);
         for g in to_admit {
@@ -1220,6 +1245,8 @@ impl<C: Core> Elab<C> {
     /// `induction x (generalizing ys)? (with alts)?` (Lean's `evalInduction`).
     pub(super) fn tac_induction(&mut self, stx: &Syntax, goals: &mut Goals) -> R<()> {
         let g = self.main_goal_pub(goals)?;
+        // `focus`: the tactic sees its main goal alone.
+        let initial = self.induction_initial_info(stx, 4, &vec![g]);
         self.goal_type(g);
         let (targets, g) = self.elim_targets(g, &stx.arg(1))?;
         goals[0] = g;
@@ -1262,7 +1289,7 @@ impl<C: Core> Elab<C> {
         let alts_stx = (opt_alts.nargs() > 0).then(|| opt_alts.arg(0));
         let mut new_goals = Vec::new();
         self.with_tactic_context(lctx, |me| {
-            me.eval_alts(app.alts, alts_stx.as_ref(), &stx.arg(0), 0, generalized.len(), &ids, &mut new_goals)
+            me.eval_alts(app.alts, alts_stx.as_ref(), &stx.arg(0), 0, generalized.len(), &ids, &mut new_goals, initial)
         })?;
         new_goals.extend(app.others);
         goals.splice(0..0, new_goals);
@@ -1272,6 +1299,7 @@ impl<C: Core> Elab<C> {
     /// `cases x (with alts)?` (Lean's `evalCases`).
     pub(super) fn tac_cases(&mut self, stx: &Syntax, goals: &mut Goals) -> R<()> {
         let g = self.main_goal_pub(goals)?;
+        let initial = self.induction_initial_info(stx, 3, &vec![g]);
         self.goal_type(g);
         let (targets, g) = self.elim_targets(g, &stx.arg(1))?;
         goals[0] = g;
@@ -1292,7 +1320,11 @@ impl<C: Core> Elab<C> {
         self.m.assign(g, app.app);
         goals.remove(0);
         let alts_stx = (opt_alts.nargs() > 0).then(|| opt_alts.arg(0));
-        self.with_tactic_context(lctx, |me| me.eval_alts(app.alts, alts_stx.as_ref(), &stx.arg(0), ts.len(), 0, &news, goals))
+        // `focus`: the alternatives leave their goals in front of the others.
+        let mut new_goals = Vec::new();
+        self.with_tactic_context(lctx, |me| me.eval_alts(app.alts, alts_stx.as_ref(), &stx.arg(0), ts.len(), 0, &news, &mut new_goals, initial))?;
+        goals.splice(0..0, new_goals);
+        Ok(())
     }
 
     /// Lean's `getElimNameInfo`: the eliminator of `using`, elaborated at its term, or the default one of the
