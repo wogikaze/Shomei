@@ -457,9 +457,15 @@ impl<C: Core> Elab<C> {
         if stx.is_missing() {
             return Ok(());
         }
-        if k == self.k.tactic_rfl || !self.module_macros_for(k).is_empty() {
-            if let Some(result) = self.lean_meta_tactic(stx, goals) {
-                return result;
+        // The macros of the kind come before the elaborator's own tactic of it (Lean's `expandEval`): for `rfl`,
+        // which is macros only, and for a kind a library outside Lean's own has a macro for.  When they all fail,
+        // the elaborator's own tactic is the last to try, and the failure is the first one's.
+        let mut macros_failed = None;
+        if k == self.k.tactic_rfl || !self.module_macros_for(k).is_empty() || self.tactic_macros_first(k) {
+            match self.tactic_macros(stx, goals)? {
+                super::lean_meta::TacticMacros::Done => return Ok(()),
+                super::lean_meta::TacticMacros::Failed(first) => macros_failed = Some(first),
+                super::lean_meta::TacticMacros::None => {}
             }
         }
         // The handler Lean's `expandEval` runs for the kind records its declaration: a macro once it expanded, a
@@ -479,6 +485,9 @@ impl<C: Core> Elab<C> {
         if std::mem::take(&mut self.native_tactic_unhandled) {
             if let Some(s) = before_record {
                 self.restore_elab(&s);
+            }
+            if let Some(first) = macros_failed {
+                return Err(first.raise());
             }
             if let Some(r) = self.lean_meta_tactic(stx, goals) {
                 return r;
@@ -526,6 +535,13 @@ impl<C: Core> Elab<C> {
         }
         if k == kk.tactic_intro_match {
             return self.tac_intro_match(stx, goals);
+        }
+        // `with_annotate_state stx t` (Lean's `evalWithAnnotateState`): `t`, its states recorded at `stx`.
+        if self.m.st_ref().names.display(k) == "Lean.Parser.Tactic.withAnnotateState" {
+            return self.with_tactic_info(&stx.arg(1), k, goals, |me, gs| me.eval_tactic(&stx.arg(2), gs));
+        }
+        if self.m.st_ref().names.display(k) == "Lean.Parser.Tactic.specialize" {
+            return self.tac_specialize(&stx.arg(1), goals);
         }
         if k == kk.tactic_eq_refl {
             return self.tac_eq_refl(goals);
@@ -1196,6 +1212,39 @@ impl<C: Core> Elab<C> {
 
     pub(super) fn tac_refine(&mut self, stx: &Syntax, goals: &mut Goals) -> R<()> {
         self.refine_core(stx, goals, false)
+    }
+
+    /// Lean's `evalSpecialize`: `specialize h a₁ … aₙ` puts `h a₁ … aₙ` in the place of the hypothesis `h`.  The
+    /// term is elaborated with its holes as new goals (natural ones too); it is asserted under the name of `h`,
+    /// introduced, and `h` is cleared when nothing depends on it.  The new goals come before the main one.
+    fn tac_specialize(&mut self, stx: &Syntax, goals: &mut Goals) -> R<()> {
+        let g = self.main_goal(goals)?;
+        self.enter_goal(g);
+        let mark = self.m.num_mvars() as u32;
+        let holes = std::mem::replace(&mut self.holes_as_synthetic_opaque, true);
+        let assign = std::mem::replace(&mut self.m.cfg_mut().assign_synthetic_opaque, true);
+        let result = self.tac_elab_ensuring(stx, None);
+        self.m.cfg_mut().assign_synthetic_opaque = assign;
+        self.holes_as_synthetic_opaque = holes;
+        let e = result?;
+        let parent = self.m.mdecl(g).user_name;
+        let suffix = self.m.n("specialize");
+        let new = self.collect_goal_holes(e, mark, parent, suffix, true)?;
+        let e = self.m.instantiate_mvars(e);
+        let (head, _) = self.m.st_ref().app_args(e);
+        let E::FVar(x) = self.m.st_ref().get(head) else {
+            return err("'specialize' requires a term of the form `h x_1 .. x_n` where `h` appears in the local context");
+        };
+        let name = self.m.local_name(self.m.lctx(), x);
+        let ty = self.m.infer(e)?;
+        let ty = self.m.st().head_beta(ty);
+        let asserted = self.assert_hyp(g, name, ty, e)?;
+        let (_, introduced) = self.intro_n(asserted, 1, &[], false, true)?;
+        let cleared = self.try_clear(introduced, x);
+        let mut after = new;
+        after.push(cleared);
+        goals.splice(0..1, after);
+        Ok(())
     }
 
     fn refine_core(&mut self, stx: &Syntax, goals: &mut Goals, allow_natural: bool) -> R<()> {

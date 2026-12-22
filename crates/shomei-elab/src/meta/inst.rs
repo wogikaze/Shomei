@@ -33,6 +33,8 @@ pub struct SyntacticCaches {
     pub rec_rhs: FxHashMap<(Expr, Levels), Expr>,
     pub delta: FxHashMap<(Name, Expr), Expr>,
     pub sunfold: FxHashMap<Name, Option<Name>>,
+    /// The values of `_sunfold` definitions at given levels with their marks ([`Meta::sunfold_value`]).
+    pub sunfold_marked: FxHashMap<(Name, Levels), Expr>,
     pub rec_dispatch: FxHashMap<Name, Option<RecDispatch>>,
 }
 
@@ -44,6 +46,7 @@ impl SyntacticCaches {
         crate::shared::clear_map(&mut self.rec_rhs);
         crate::shared::clear_map(&mut self.delta);
         crate::shared::clear_map(&mut self.sunfold);
+        crate::shared::clear_map(&mut self.sunfold_marked);
         crate::shared::clear_map(&mut self.rec_dispatch);
     }
 }

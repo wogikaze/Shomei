@@ -548,7 +548,7 @@ impl Worker {
         // The fragments kept before: elaborated again, kept again.
         let everything = View::everything(loaded.env.module_count());
         for command in &parsed.commands {
-            command_of_fragment(&loaded.env, &everything, &mut position, command, &Limits::default(), true);
+            let _ = command_of_fragment(&loaded.env, &everything, &mut position, command, &Limits::default(), true);
         }
         position.passing.clear();
         position.text = data.text.clone();
@@ -591,7 +591,7 @@ fn command_of_fragment(
     command: &shomei_elab::front::Command,
     limits: &Limits,
     commit: bool,
-) -> Declared {
+) -> (Declared, bool) {
     let started = Instant::now();
     let syntax: Syntax = Some(Rc::new(command.syntax.clone()));
     let kind = {
@@ -608,7 +608,7 @@ fn command_of_fragment(
     position.checker.set_fuel(limits.kernel_fuel);
     // What the command adds stays only when the kernel takes all of it.
     let before = position.elab.checkpoint();
-    let (mark, passing) = (commit.then(|| position.checker.mark()), position.passing.len());
+    let (mark, passing) = (position.checker.mark(), position.passing.len());
     let outcome = position.elab.command(&command.stx, syntax);
     let cut = shomei_elab::lsp::was_cut();
     let mut messages: Vec<String> = outcome.errors.iter().map(|e| first_line(e).to_string()).collect();
@@ -633,7 +633,11 @@ fn command_of_fragment(
         // What the command made, to the kernel.
         let decls = position.elab.declarations(&outcome.consts);
         let mut status = Status::Checked;
-        for (constant, decl) in outcome.consts.iter().zip(decls) {
+        let count = decls.len();
+        for (i, (constant, decl)) in outcome.consts.iter().zip(decls).enumerate() {
+            // The declarations a command makes before its last (auxiliary ones) are there for the last to
+            // mention: the kernel keeps them, at least until the command is over.
+            let commit = commit || i + 1 < count;
             names.push(position.elab.display(constant.name));
             let Some(decl) = decl else {
                 messages.push(format!("unsupported: the kernel is not given `{}` (a declaration of this kind is not checked here yet)", position.elab.display(constant.name)));
@@ -682,7 +686,7 @@ fn command_of_fragment(
             for name in position.passing.split_off(passing) {
                 position.axioms.remove(&name);
             }
-            if mark.is_some_and(|mark| position.checker.rewind(&mark).is_err()) {
+            if position.checker.rewind(&mark).is_err() {
                 position.broken = true;
             }
         }
@@ -690,7 +694,9 @@ fn command_of_fragment(
     axioms.sort_by_key(|a| env.store.names.display(*a).to_string());
     axioms.dedup();
     let axioms = axioms.iter().map(|a| env.store.names.display(*a).to_string()).collect();
-    Declared { names, kind, status, origin: "own", axioms, messages, seconds: started.elapsed().as_secs_f64() }
+    // Whether the kernel holds something of the command now.
+    let held = position.passing.len() > passing;
+    (Declared { names, kind, status, origin: "own", axioms, messages, seconds: started.elapsed().as_secs_f64() }, held)
 }
 
 /// The axioms a declaration depends on: those of what it mentions, the proofs included.
@@ -744,8 +750,9 @@ fn check(loaded: &mut Loaded, position: &mut Position, source: &str, limits: &Li
         // The last declaration of a fragment that is not kept is only asked about; the ones before it stay
         // for it to use.
         let commit = keep.is_some() || k + 1 < fragment.len();
-        committed |= commit;
-        commands.push(command_of_fragment(&loaded.env, &everything, position, command, limits, commit));
+        let (declared, held) = command_of_fragment(&loaded.env, &everything, position, command, limits, commit);
+        committed |= held;
+        commands.push(declared);
     }
     shomei_elab::lsp::set_limits(None, None);
     // A snapshot is its text: what the text gives must not depend on the limits of the request that made it.  A

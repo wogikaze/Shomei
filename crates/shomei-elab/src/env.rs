@@ -935,6 +935,44 @@ pub fn decl_of_const(st: &mut Store, c: &Const) -> Option<Decl> {
     })
 }
 
+/// [`decl_of_const`] with the constants `renamed` under other names, where they are declared and where they are
+/// mentioned: a declaration kept apart from the one of its name.
+pub fn decl_of_const_renamed(st: &mut Store, c: &Const, renamed: &rustc_hash::FxHashMap<Name, Name>) -> Option<Decl> {
+    if renamed.is_empty() {
+        return decl_of_const(st, c);
+    }
+    let mut change = |st: &mut Store, e: Expr| -> Expr {
+        st.replace(e, &mut |st, x, _| match st.get(x) {
+            crate::expr::E::Const(n, levels) => renamed.get(&n).map(|&to| st.cnst_l(to, levels)),
+            _ => None,
+        })
+    };
+    let to = |n: Name| renamed.get(&n).copied().unwrap_or(n);
+    let mut c = c.clone();
+    c.name = to(c.name);
+    c.ty = change(st, c.ty);
+    let rename_block = |all: &mut Block| {
+        if let Block::Mutual(names) = all {
+            for n in names {
+                *n = to(*n);
+            }
+        }
+    };
+    match &mut c.kind {
+        Kind::Thm { value, all } => {
+            let ready = value.get_ready()?;
+            *value = change(st, ready).into();
+            rename_block(all);
+        }
+        Kind::Def { value, all, .. } | Kind::Opaque { value, all, .. } => {
+            *value = change(st, *value);
+            rename_block(all);
+        }
+        Kind::Axiom | Kind::Quot(_) | Kind::Induct { .. } | Kind::Ctor { .. } | Kind::Rec { .. } => {}
+    }
+    decl_of_const(st, &c)
+}
+
 pub fn consts_of_decl(decl: &Decl) -> Vec<Const> {
     decl.consts().iter().filter_map(|c| const_of_decl(decl, c.name.into(), false)).collect()
 }

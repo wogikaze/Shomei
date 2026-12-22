@@ -61,6 +61,18 @@ pub fn theorem_without_proof(names: &crate::name::Names, stx: &Stx) -> Option<St
     Some(Stx::Node(*info, *kind, vec![args[0].clone(), theorem].into()))
 }
 
+/// The theorem `stx` declares, with its proof, as a `theorem` declaration (Mathlib's `lemma` is one): what is
+/// elaborated to get a theorem with the proof Shomei makes of it.
+pub fn theorem_with_proof(names: &crate::name::Names, stx: &Stx) -> Option<Stx> {
+    let as_theorem = lemma_as_theorem(names, stx);
+    let stx = as_theorem.as_ref().unwrap_or(stx);
+    if !kind_is(names, stx, "Lean.Parser.Command.declaration") {
+        return None;
+    }
+    let theorem = stx.args().get(1)?;
+    (kind_is(names, theorem, "Lean.Parser.Command.theorem") && theorem.args().len() == 4).then(|| stx.clone())
+}
+
 /// The `example` command `stx` as a theorem named `name`, when it gives a type: what is elaborated to get the
 /// statement of an example, as a theorem's is.  (An example whose type is no proposition is no theorem: its
 /// statement is then refused, which leaves it to the host.)

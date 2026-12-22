@@ -113,8 +113,17 @@ M1.4)
     # snapshot unchanged, a cut-off candidate without effect on the others.
     cargo test --release -p shomei-build --test server_gate -- --nocapture --test-threads 1
     ;;
+M2.1)
+    cargo test --workspace
+    # The proofs Shomei makes itself: a theorem whose statement and proof
+    # are its own is checked by the kernel as Shomei made it.  Over the
+    # corpora: how many theorems are its own, why the others are not, and
+    # no proof of its making that the kernel turns down.
+    scripts/corpus.sh
+    cargo test --release -p shomei-build --test proof_gate -- --include-ignored --nocapture --test-threads 1
+    ;;
 *)
-    echo "usage: scripts/gate.sh <sub-goal>, one of: M0.1 M0.2 M0.3 M0.4 M1.1 M1.2 M1.3 M1.4" >&2
+    echo "usage: scripts/gate.sh <sub-goal>, one of: M0.1 M0.2 M0.3 M0.4 M1.1 M1.2 M1.3 M1.4 M2.1" >&2
     exit 64
     ;;
 esac

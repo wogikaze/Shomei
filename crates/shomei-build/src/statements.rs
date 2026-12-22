@@ -96,6 +96,25 @@ pub struct TheoremRecord {
     pub line: usize,
     pub verdict: Verdict,
     pub seconds: f64,
+    /// What Shomei made of the theorem's proof, and the time that took.
+    pub proof: Proof,
+    pub proof_seconds: f64,
+}
+
+/// What Shomei made of a theorem's proof.
+#[derive(Clone, Debug, Default)]
+pub enum Proof {
+    /// The proof was not elaborated: the statement is not Shomei's, or proofs were not asked for.
+    #[default]
+    NotTried,
+    /// The theorem as its command came to it with its proof, and before it what the proof made for itself that
+    /// the host did not make the same (auxiliary lemmas, matchers: names no source refers to), each under a name
+    /// of its own (`…._shomei`) so that it stands beside the host's.  Whether they stand is the kernel's to say.
+    Own { theorem: Decl, apart: Vec<Decl> },
+    /// The proof needs something Shomei does not support.
+    Unsupported(String),
+    /// The proof ended in an error.
+    Failed(String),
 }
 
 /// The outcome of checking a project's statements.
@@ -353,9 +372,15 @@ pub(crate) fn declared_ident(names: &Names, stx: &Stx) -> Option<Name> {
 /// The theorem `stx` declares with `sorry` for its proof and without attributes or documentation, through
 /// `… in`; none when `stx` declares no theorem.  `examples`: an `example` that gives a type counts as one.
 fn statement_command(names: &Names, stx: &Stx, examples: bool) -> Option<Stx> {
+    theorem_command(names, stx, examples, false)
+}
+
+/// The same with the theorem's proof kept (`proof`): what is elaborated to get the theorem as Shomei proves it.
+fn theorem_command(names: &Names, stx: &Stx, examples: bool, proof: bool) -> Option<Stx> {
     map_innermost(names, stx, &mut |inner| {
         let as_theorem = if examples { catalog::example_as_theorem(names, inner, names.of("example")) } else { None };
-        let stubbed = catalog::theorem_without_proof(names, as_theorem.as_ref().unwrap_or(inner))?;
+        let inner = as_theorem.as_ref().unwrap_or(inner);
+        let stubbed = if proof { catalog::theorem_with_proof(names, inner)? } else { catalog::theorem_without_proof(names, inner)? };
         // declModifiers: the documentation and the attributes say nothing of the statement.
         let Stx::Node(info, kind, args) = &stubbed else { return None };
         let Stx::Node(modifiers_info, modifiers_kind, modifiers) = args.first()? else { return None };
@@ -759,6 +784,8 @@ pub fn check_statements(host: &Host, workspace: &Workspace, options: &StatementO
                 native: false,
                 holes: false,
                 optimistic: before.as_deref(),
+                proofs: false,
+                ahead: &[],
             };
             // A module whose statements are not asked for is elaborated all the same for its scopes: the macros it
             // defines are finished where they are defined.
@@ -805,6 +832,8 @@ pub(crate) fn elaborate_with_holes(
         native: true,
         holes: true,
         optimistic: None,
+                proofs: false,
+                ahead: &[],
     };
     let mut aside = StatementReport::default();
     // The names the elaboration makes are the session's: a copy of the table would name them apart.
@@ -852,6 +881,21 @@ pub(crate) struct ModuleWork<'a> {
     /// What the commands came to in an elaboration with holes (by command): a statement made there stands here
     /// when what it read is not among what has arrived since.
     pub(crate) optimistic: Option<&'a [Option<Optimistic>]>,
+    /// Whether the proofs of the theorems whose statements are Shomei's are elaborated too.
+    pub proofs: bool,
+    /// Declarations written in modules before this one that are not in the environment yet (the order the kernel
+    /// is given the declarations in puts them in a module after this one): the file's elaborator is given the
+    /// ones of the modules the file sees, as Lean has them when it elaborates the file.
+    pub ahead: &'a [Ahead<'a>],
+}
+
+/// A declaration given to a file's elaborator ahead of its place in the environment ([`ModuleWork::ahead`]).
+pub(crate) struct Ahead<'a> {
+    /// The module it is written in, by its index in the environment, and what that module shows its importers
+    /// (none: everything).
+    pub module: u32,
+    pub shown: Option<&'a FxHashMap<NameId, ConstKind>>,
+    pub decl: &'a Decl,
 }
 
 /// What a command came to when the file was elaborated before the host's part of it was there.
@@ -1379,6 +1423,48 @@ impl<'a> Run<'a> {
         Verdict::Differs(format!("{what}\n  shomei: {}\n  host:   {}", self.elab.show(s.ty.into()), self.elab.show((*ty).into())))
     }
 
+    /// What the command `k` came to with its proof, as declarations for the kernel: the theorem `name`, and what
+    /// its proof made besides.  Of the latter, a declaration that is the host's of the same name (S2) is left to
+    /// the host's; one that is not, or that the host did not make, is kept apart under a name of its own when its
+    /// name is one no source refers to, and stands in the way otherwise (the environment would not be the
+    /// host's).
+    fn own_proof(&mut self, k: usize, consts: &[shomei_elab::env::Const], name: String) -> Proof {
+        let (module, store) = (self.work.module, &self.work.env.store);
+        let Some(made) = self.elab.declarations(consts).into_iter().collect::<Option<Vec<Decl>>>() else {
+            return Proof::Unsupported("a declaration of a kind the kernel is not given here".into());
+        };
+        let hosts: FxHashMap<NameId, &Decl> = self.placement.decls_of[k].iter().map(|&i| &module.elab_decls[i]).map(|d| (d.main_name(), d)).collect();
+        let is_theorem = |_: NameId| false;
+        let mut apart: Vec<NameId> = Vec::new();
+        let mut theorem = None;
+        for (index, decl) in made.iter().enumerate() {
+            let this = decl.main_name();
+            if store.names.display(this) == name {
+                theorem = Some(index);
+                continue;
+            }
+            let same = hosts.get(&this).is_some_and(|host| shomei_store::s2::Comparison::new(store, &is_theorem).compare(host, decl).is_empty());
+            if same {
+                continue;
+            }
+            if !self.elab.is_internal_name(this) {
+                return Proof::Unsupported(match hosts.contains_key(&this) {
+                    true => format!("the proof makes `{}` otherwise than the host", store.names.display(this)),
+                    false => format!("the proof makes `{}`, which the host does not make", store.names.display(this)),
+                });
+            }
+            apart.push(this);
+        }
+        let Some(theorem) = theorem else { return Proof::Unsupported("the proof made no theorem of the name".into()) };
+        let Some(mut made) = self.elab.declarations_apart(consts, &apart).into_iter().collect::<Option<Vec<Decl>>>() else {
+            return Proof::Unsupported("a declaration of a kind the kernel is not given here".into());
+        };
+        let theorem = made.remove(theorem);
+        // What is left to the host's is not given to the kernel a second time.
+        let apart: Vec<Decl> = made.into_iter().filter(|d| store.names.display(d.main_name()).ends_with("._shomei")).collect();
+        Proof::Own { theorem, apart }
+    }
+
     /// The statement of the theorem of the command `k`: elaborated, and compared with the host's.
     fn theorem(&mut self, command: &shomei_elab::front::Command, k: usize, line: usize, syntax: &Syntax) {
         let (module, store) = (self.work.module, &self.work.env.store);
@@ -1407,7 +1493,7 @@ impl<'a> Run<'a> {
         let Some(stubbed) = stubbed.filter(|_| left_out.is_none()) else {
             let verdict = Verdict::Unsupported(left_out.unwrap_or_default());
             let name = host_name(self);
-            self.report.theorems.push(TheoremRecord { module: module.display.clone(), name, command: k, line, verdict, seconds: 0.0 });
+            self.report.theorems.push(TheoremRecord { module: module.display.clone(), name, command: k, line, verdict, seconds: 0.0, proof: Proof::NotTried, proof_seconds: 0.0 });
             return;
         };
         // What the command came to with holes stands when nothing it read has arrived since.
@@ -1453,6 +1539,7 @@ impl<'a> Run<'a> {
         // A statement made with an error in it (Lean puts `sorry` where it found one) is no statement.
         let clean = outcome.errors.is_empty() && outcome.unsupported.is_empty();
         let mut judged = false;
+        let mut agreeing = Vec::new();
         for s in stated.iter().filter(|_| clean) {
             // What the elaboration made besides the theorem (auxiliary lemmas) is not a statement of the file.
             let name = store.names.display(s.name).to_string();
@@ -1461,7 +1548,40 @@ impl<'a> Run<'a> {
             }
             judged = true;
             let verdict = self.judge(s);
-            self.report.theorems.push(TheoremRecord { module: module.display.clone(), name, command: k, line, verdict, seconds });
+            if matches!(verdict, Verdict::Agrees) {
+                agreeing.push(self.report.theorems.len());
+            }
+            self.report.theorems.push(TheoremRecord { module: module.display.clone(), name, command: k, line, verdict, seconds, proof: Proof::NotTried, proof_seconds: 0.0 });
+        }
+        // The proof, for a theorem whose statement is Shomei's: the command once more with its proof.  What it
+        // adds to the environment is given up as the statement's was (the host's part of the command is taken up
+        // next); what it made is kept apart for the kernel.
+        if self.work.proofs && !self.work.native && !self.work.holes && declared.is_some() && agreeing.len() == 1 {
+            let with_proof = theorem_command(self.elab.names(), &command.stx, false, true);
+            if let Some(with_proof) = with_proof {
+                let started = Instant::now();
+                let (_, outcome) = self.elab.statement(&with_proof, syntax.clone(), false);
+                let proof = if !outcome.unsupported.is_empty() {
+                    Proof::Unsupported(outcome.unsupported.join("; "))
+                } else if let Some(error) = outcome.errors.first() {
+                    Proof::Failed(error.clone())
+                } else {
+                    self.own_proof(k, &outcome.consts, self.report.theorems[agreeing[0]].name.clone())
+                };
+                if let Ok(wanted) = std::env::var("SHOMEI_DEBUG_THEOREM")
+                    && declared.as_deref().is_some_and(|d| d.ends_with(&wanted))
+                {
+                    for error in outcome.errors.iter().chain(&outcome.unsupported) {
+                        eprintln!("[debug] proof: {error}");
+                    }
+                    for c in &outcome.consts {
+                        eprintln!("[debug] proof made {} : {}", self.elab.display(c.name), self.elab.show(c.ty));
+                    }
+                }
+                let record = &mut self.report.theorems[agreeing[0]];
+                record.proof = proof;
+                record.proof_seconds = started.elapsed().as_secs_f64();
+            }
         }
         if !judged {
             let verdict = if !outcome.unsupported.is_empty() {
@@ -1470,7 +1590,7 @@ impl<'a> Run<'a> {
                 Verdict::Failed(outcome.errors.first().cloned().unwrap_or_else(|| "no theorem was made".into()))
             };
             let name = host_name(self);
-            self.report.theorems.push(TheoremRecord { module: module.display.clone(), name, command: k, line, verdict, seconds });
+            self.report.theorems.push(TheoremRecord { module: module.display.clone(), name, command: k, line, verdict, seconds, proof: Proof::NotTried, proof_seconds: 0.0 });
         }
     }
 }
@@ -1517,6 +1637,33 @@ pub(crate) fn elaborate_module(work: &ModuleWork, names: &mut Names, report: &mu
     for (k, command) in parsed.commands.iter().enumerate() {
         let line = placement.line_of(command.start as usize);
         if k == 0 {
+            // What the modules the file sees declare and the environment does not have yet: in the file's private
+            // scope only (the statements were elaborated without them, and stay what they were), each as the file
+            // sees its module (without what that module does not show, unless the file imports all of it).
+            let mut ahead = Vec::new();
+            for given in work.ahead {
+                let Some(all) = run.elab.sees_module(given.module) else { continue };
+                for constant in given.decl.consts() {
+                    if run.elab.sees(constant.name) {
+                        continue;
+                    }
+                    let hidden = match (all, given.shown) {
+                        (true, _) | (false, None) => false,
+                        (false, Some(kinds)) => match kinds.get(&constant.name) {
+                            None => continue,
+                            Some(kind) => *kind != kind_of(given.decl, constant.name),
+                        },
+                    };
+                    if let Some(c) = shomei_elab::env::const_of_decl(given.decl, constant.name.into(), hidden) {
+                        ahead.push((c, Exported::Absent));
+                    }
+                }
+            }
+            if !ahead.is_empty()
+                && let Err(error) = run.elab.adopt(&command.stx, ahead, &[])
+            {
+                run.report.adoption_errors.push(format!("{}: {}", module.display, first_line(&error)));
+            }
             run.adopt(&command.stx, None, line);
         }
         let syntax: Syntax = Some(Rc::new(command.syntax.clone()));

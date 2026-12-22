@@ -7,7 +7,7 @@ use crate::level::Level;
 use crate::name::Name;
 use num_bigint::BigUint;
 use num_traits::ToPrimitive;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 
 pub enum Matcher {
@@ -1490,10 +1490,177 @@ impl Meta {
     fn smart_unfolding_beta(&mut self, aux: Name, us: crate::level::Levels, args: &[Expr], app: Expr) -> Option<Expr> {
         if let Some(&r) = self.syntactic.delta.get(&(aux, app)) { return Some(r); }
         if self.find(aux)?.lparams.len() != self.st.lv.list_get(us).len() { return None; }
-        let body = self.instantiate_value(aux, us)?;
+        let body = self.sunfold_value(aux, us)?;
         let r = self.st.beta_with(body, args, crate::term::BetaMode::PreserveMData);
         self.syntactic.delta.insert((aux, app), r);
         Some(r)
+    }
+
+    /// The value of the `_sunfold` definition `aux` at the levels `us`, with Lean's marks on it: on the matches the
+    /// recursion goes through (`sunfoldMatch`) and on their alternatives that hold no such match
+    /// (`sunfoldMatchAlt`).  The marks are metadata, and a definition that came through an export of the host has
+    /// none (an export leaves metadata out): there they are put back, as Lean's `addSmartUnfoldingDefAux` puts
+    /// them.  Without them every unfolding would go through, a match that is stuck included.
+    fn sunfold_value(&mut self, aux: Name, us: crate::level::Levels) -> Option<Expr> {
+        let body = self.instantiate_value(aux, us)?;
+        if let Some(&marked) = self.syntactic.sunfold_marked.get(&(aux, us)) {
+            return Some(marked);
+        }
+        let marked = if self.has_sunfold_mark(body) {
+            body
+        } else {
+            // The functions of the definition's block, each with the place of the argument its recursion is on.
+            let f = self.st.names.prefix(aux);
+            let block: Vec<Name> = self.find(f).map(|c| c.all().to_vec()).unwrap_or_else(|| vec![f]);
+            let rec: Vec<(Name, usize)> = block.iter().filter_map(|&g| self.info.structural_rec.get(&g).map(|pos| (g, pos as usize))).collect();
+            if rec.is_empty() { body } else { self.mark_sunfold(&rec, body) }
+        };
+        self.syntactic.sunfold_marked.insert((aux, us), marked);
+        Some(marked)
+    }
+
+    fn has_sunfold_mark(&self, e: Expr) -> bool {
+        let mut seen = FxHashSet::default();
+        let mut stack = vec![e];
+        while let Some(e) = stack.pop() {
+            if !seen.insert(e) {
+                continue;
+            }
+            match self.st.get(e) {
+                E::MData(kv, x) => {
+                    if self.st.annotation_key(kv) == Some("sunfoldMatch") {
+                        return true;
+                    }
+                    stack.push(x)
+                }
+                E::App(f, a) => stack.extend([f, a]),
+                E::Lam(_, _, t, b) | E::Pi(_, _, t, b) => stack.extend([t, b]),
+                E::Let(_, t, v, b, _) => stack.extend([t, v, b]),
+                E::Proj(_, _, x) => stack.push(x),
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Lean's `recArgHasLooseBVarsAt` for the functions `rec` on `root`, a term whose own binders are the only
+    /// ones that count: whether `root` holds an application of one of the functions whose argument at the
+    /// function's place is over a variable that `root` binds.
+    fn sunfold_rec_arg_bound(&self, rec: &[(Name, usize)], root: Expr) -> bool {
+        let mut seen: FxHashSet<(Expr, u32)> = FxHashSet::default();
+        let mut stack = vec![(root, 0u32)];
+        while let Some((e, depth)) = stack.pop() {
+            if !seen.insert((e, depth)) {
+                continue;
+            }
+            match self.st.get(e) {
+                E::App(..) => {
+                    let (f, args) = self.st.app_args(e);
+                    if let E::Const(c, _) = self.st.get(f)
+                        && let Some(&(_, pos)) = rec.iter().find(|(g, _)| *g == c)
+                        && args.len() > pos
+                        && self.st.has_loose_bvar_below(args[pos], depth)
+                    {
+                        return true;
+                    }
+                    stack.push((f, depth));
+                    stack.extend(args.iter().map(|&a| (a, depth)));
+                }
+                E::Lam(_, _, t, b) | E::Pi(_, _, t, b) => stack.extend([(t, depth), (b, depth + 1)]),
+                E::Let(_, t, v, b, _) => stack.extend([(t, depth), (v, depth), (b, depth + 1)]),
+                E::MData(_, x) | E::Proj(_, _, x) => stack.push((x, depth)),
+                _ => {}
+            }
+        }
+        false
+    }
+
+    /// Lean's `addSmartUnfoldingDefAux.visit` on a term with its binders as they are.
+    fn mark_sunfold(&mut self, rec: &[(Name, usize)], e: Expr) -> Expr {
+        self.mark_sunfold_go(rec, e, &mut FxHashMap::default())
+    }
+
+    fn mark_sunfold_go(&mut self, rec: &[(Name, usize)], e: Expr, done: &mut FxHashMap<Expr, Expr>) -> Expr {
+        if let Some(&r) = done.get(&e) {
+            return r;
+        }
+        let r = self.mark_sunfold_node(rec, e, done);
+        done.insert(e, r);
+        r
+    }
+
+    fn mark_sunfold_node(&mut self, rec: &[(Name, usize)], e: Expr, done: &mut FxHashMap<Expr, Expr>) -> Expr {
+        let annotate = |m: &mut Self, kind: &str, e: Expr| -> Expr {
+            let k = m.n(kind);
+            let kv = m.st.kv(&[(k, crate::expr::KVal::Bool(true))]);
+            m.st.mdata(kv, e)
+        };
+        match self.st.get(e) {
+            E::Lam(n, bi, t, b) => {
+                let b = self.mark_sunfold_go(rec, b, done);
+                self.st.mk(E::Lam(n, bi, t, b))
+            }
+            E::Pi(n, bi, t, b) => {
+                let b = self.mark_sunfold_go(rec, b, done);
+                self.st.mk(E::Pi(n, bi, t, b))
+            }
+            E::Let(n, t, v, b, nd) => {
+                let v = self.mark_sunfold_go(rec, v, done);
+                let b = self.mark_sunfold_go(rec, b, done);
+                self.st.mk(E::Let(n, t, v, b, nd))
+            }
+            E::MData(kv, b) => {
+                let b = self.mark_sunfold_go(rec, b, done);
+                self.st.mdata(kv, b)
+            }
+            E::Proj(s, i, b) => {
+                let b = self.mark_sunfold_go(rec, b, done);
+                self.st.mk(E::Proj(s, i, b))
+            }
+            E::App(..) => {
+                let (f, args) = self.st.app_args(e);
+                // A match (the matcher's parameters, the motive, the discriminants, the alternatives, then
+                // whatever it is applied to) that the recursion goes through.
+                let matcher = match self.st.get(f) {
+                    E::Const(c, _) => self.info.matchers.get(&c).map(|mi| (mi.num_params as usize + 1 + mi.num_discrs as usize, mi.alt_num_params.iter().map(|&n| n as usize).collect::<Vec<_>>())),
+                    _ => None,
+                };
+                if let Some((first_alt, alt_params)) = matcher
+                    && args.len() >= first_alt + alt_params.len()
+                    && self.sunfold_rec_arg_bound(rec, e)
+                {
+                    let mut args = args.to_vec();
+                    for (k, &n) in alt_params.iter().enumerate() {
+                        // The alternative under its parameters.
+                        let mut binders = Vec::new();
+                        let mut body = args[first_alt + k];
+                        while binders.len() < n
+                            && let E::Lam(x, bi, t, b) = self.st.get(body)
+                        {
+                            binders.push((x, bi, t));
+                            body = b;
+                        }
+                        if binders.len() != n {
+                            continue;
+                        }
+                        let mut body = self.mark_sunfold_go(rec, body, done);
+                        if !self.has_sunfold_mark(body) {
+                            body = annotate(self, "sunfoldMatchAlt", body);
+                        }
+                        for (x, bi, t) in binders.into_iter().rev() {
+                            body = self.st.mk(E::Lam(x, bi, t, body));
+                        }
+                        args[first_alt + k] = body;
+                    }
+                    let app = self.st.apps(f, &args);
+                    return annotate(self, "sunfoldMatch", app);
+                }
+                let f = self.mark_sunfold_go(rec, f, done);
+                let args: Vec<Expr> = args.iter().map(|&a| self.mark_sunfold_go(rec, a, done)).collect();
+                self.st.apps(f, &args)
+            }
+            _ => e,
+        }
     }
 
     /// Lean's `smartUnfoldingReduce?` visits the term under binders and reduces just the matches

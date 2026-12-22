@@ -121,9 +121,23 @@ fn a_project_is_checked_through_the_module_stage() {
     assert!(report.modules.iter().flat_map(|m| &m.decls).any(|d| d.name == "Demo.by_computation" && d.compiler_trust));
     let totals = report.totals();
     assert_eq!((totals.failed, totals.undecided, totals.unverified, totals.incomplete), (0, 0, 0, 1));
-    assert_eq!(totals.own, 0);
+    // The theorems Shomei proves itself (M2.1): the statement and the proof are its own, and the kernel accepts
+    // them as it made them.  A definition, a structure, an inductive type are the host's still.
+    for d in report.modules.iter().flat_map(|m| &m.decls).filter(|d| !matches!(d.origin.name(), "declaration")) {
+        println!("[project] {:10} {} {}", d.origin.name(), d.name, d.reason.as_deref().unwrap_or(""));
+    }
+    let origin = |name: &str| report.modules.iter().flat_map(|m| &m.decls).find(|d| d.name == name).unwrap().origin.name();
+    for own in ["Demo.two_eq", "Demo.uses_two_eq", "Demo.classical_fact", "Demo.Point.add_x", "Demo.Tree.size_mirror"] {
+        assert_eq!(origin(own), "own", "{own}");
+    }
+    for hosts in ["Demo.Point", "Demo.Tree", "Demo.Tree.size", "Demo.sumTo"] {
+        assert_eq!(origin(hosts), "declaration", "{hosts}");
+    }
+    // `native_decide` is not done here: the theorem takes the host's proof.
+    assert_eq!(origin("Demo.by_computation"), "proofBody");
+    assert!(totals.own >= 5 && totals.own == report.modules.iter().flat_map(|m| &m.decls).filter(|d| d.origin.name() == "own").count());
     assert_eq!(report.exit_code(), 1);
-    assert!(report.to_json().contains("\"selfRate\":{\"byCount\":0.000000"));
+    assert!(report.to_json().contains("\"selfRate\":{\"byCount\":"));
     assert!(report.stages.iter().any(|s| s.name == "kernel: project declarations"));
 
     // Allowed axioms let their dependents through; the hole stays.  The

@@ -92,8 +92,10 @@ impl<C: Core> Elab<C> {
         Ok(())
     }
 
-    pub(in crate::elab) fn constructor_first(&mut self, _cfg: &Stx, _goals: &[u32]) -> R<bool> {
-        Err(unsupported("a `constructor` configuration"))
+    /// `constructor`'s configuration (`Parser.Tactic.ConstructorConfig`): whether the first matching constructor is
+    /// taken without looking at the others.
+    pub(in crate::elab) fn constructor_first(&mut self, cfg: &Stx, _goals: &[u32]) -> R<bool> {
+        Ok(self.native_flags(cfg, "constructor", [("first", false)])?[0])
     }
 
     /// `copyExtraModUses`' entry: added when new to the module's `extraModUses`.
@@ -102,8 +104,15 @@ impl<C: Core> Elab<C> {
     }
 
 
-    pub(in crate::elab) fn decide_config(&mut self, _cfg: &Stx, _goals: &[u32], _native: bool) -> R<crate::elab::tactic_basic::DecideConfig> {
-        Err(unsupported("a `decide` configuration"))
+    /// `decide`'s configuration (`Parser.Tactic.DecideConfig`).
+    pub(in crate::elab) fn decide_config(&mut self, cfg: &Stx, _goals: &[u32], native: bool) -> R<crate::elab::tactic_basic::DecideConfig> {
+        let [kernel, native_code, zeta_reduce, revert] = self.native_flags(cfg, "decide", [("kernel", false), ("native", false), ("zetaReduce", true), ("revert", false)])?;
+        let defaults = (kernel, native_code, zeta_reduce, revert) == (false, false, true, false);
+        // The elaborator's `decide` reduces lets as the default does; `native_decide` with settings is not read here.
+        if !zeta_reduce || (native && !defaults) {
+            return Err(unsupported("a setting of `decide` that is not read here"));
+        }
+        Ok(crate::elab::tactic_basic::DecideConfig { kernel, native: native_code, revert })
     }
 
     /// Query the reserved-name predicates registered in the active environment, including native realizations.
@@ -140,12 +149,20 @@ impl<C: Core> Elab<C> {
     }
 
     /// `norm_cast`'s configuration `stx` (its `optConfig`, with items) as Lean's `elabNormCastConfig` elaborates it on `goals`: the simp configuration its passes run w.
-    pub(in crate::elab) fn elab_norm_cast_config(&mut self, _stx: &crate::syntax::Syntax, _goals: &[u32]) -> crate::meta::R<SimpCfg> {
-        Err(unsupported("a `norm_cast` configuration"))
+    pub(in crate::elab) fn elab_norm_cast_config(&mut self, stx: &crate::syntax::Syntax, _goals: &[u32]) -> crate::meta::R<SimpCfg> {
+        self.native_norm_cast_config(stx)
     }
 
-    pub(in crate::elab) fn elab_simp_config( &mut self, _stx: &crate::syntax::Syntax, _goals: &[u32], _kind: crate::elab::simp_args::SimpKind, ) -> crate::meta::R<(SimpCfg, Option<LeanSimpOptions>)> {
-        Err(unsupported("a `simp` configuration"))
+    /// The configuration of `simp`, `simp_all` or `dsimp` (Lean's `elabSimpConfig`), read from its syntax; no user
+    /// options.
+    pub(in crate::elab) fn elab_simp_config( &mut self, stx: &crate::syntax::Syntax, _goals: &[u32], kind: crate::elab::simp_args::SimpKind, ) -> crate::meta::R<(SimpCfg, Option<LeanSimpOptions>)> {
+        let mut cfg = self.native_simp_config(stx, kind)?;
+        cfg.instances |= self.m.opts().dsimp_instances;
+        if cfg.arith {
+            let support = self.m.n("Nat.Internal.Linear.ExprCnstr.eq_of_toNormPoly_eq");
+            cfg.arith = self.m.find(support).is_some();
+        }
+        Ok((cfg, None))
     }
 
     /// Log a previously constructed message at its reporting location.
@@ -447,8 +464,15 @@ impl<C: Core> Elab<C> {
     }
 
     /// Query the active layer of the scoped reflexivity extension, including local entries.
-    pub(in crate::elab) fn matching_refl_lemmas(&mut self, _rel: crate::expr::Expr) -> R<Vec<Name>> {
-        Ok(Vec::new())
+    /// The `@[refl]` lemmas whose relation matches `rel`, in the order of Lean's table (`reflExt`): the ones of the
+    /// modules in view.  Scoped and local ones are not kept in the elaboration data.
+    pub(in crate::elab) fn matching_refl_lemmas(&mut self, rel: crate::expr::Expr) -> R<Vec<Name>> {
+        let lemmas: Vec<(Name, Vec<crate::meta::discr::Key>)> = self.m.info().refl_lemmas.iter().map(|(name, keys, _)| (*name, keys.clone())).collect();
+        let mut trie = crate::meta::discr::Trie::new();
+        for (i, (_, keys)) in lemmas.iter().enumerate() {
+            trie.insert(keys, i as u32);
+        }
+        Ok(self.m.dt_get_match(&trie, rel)?.into_iter().map(|i| lemmas[i as usize].0).collect())
     }
 
     /// The message composed of `parts`.
@@ -478,8 +502,11 @@ impl<C: Core> Elab<C> {
 
 
 
-    pub(in crate::elab) fn omega_config(&mut self, _cfg: &Stx, _goals: &[u32]) -> R<crate::elab::omega_tac::OmegaConfig> {
-        Err(unsupported("an `omega` configuration"))
+    /// `omega`'s configuration (`Meta.Omega.OmegaConfig`).
+    pub(in crate::elab) fn omega_config(&mut self, cfg: &Stx, _goals: &[u32]) -> R<crate::elab::omega_tac::OmegaConfig> {
+        let [split_disjunctions, split_nat_sub, split_nat_abs, split_min_max] =
+            self.native_flags(cfg, "omega", [("splitDisjunctions", true), ("splitNatSub", true), ("splitNatAbs", true), ("splitMinMax", true)])?;
+        Ok(crate::elab::omega_tac::OmegaConfig { split_disjunctions, split_nat_sub, split_nat_abs, split_min_max })
     }
 
     /// Lean's `ppExpr` followed by `Format.pretty`.
@@ -575,8 +602,9 @@ impl<C: Core> Elab<C> {
     }
 
     /// `elabRewriteConfig` runs the registered configuration evaluators, including their completion info, field references and per-item error recovery.
-    pub(in crate::elab) fn rw_config(&mut self, _cfg: &Stx, _goals: &[u32]) -> R<crate::elab::tactic::RewriteConfig> {
-        Err(unsupported("a `rw` configuration"))
+    /// The configuration of `rw` and its kin (`Rewrite.Config`).
+    pub(in crate::elab) fn rw_config(&mut self, cfg: &Stx, _goals: &[u32]) -> R<crate::elab::tactic::RewriteConfig> {
+        self.native_rw_config(cfg)
     }
 
     pub(in crate::elab) fn search_library_for_term(&mut self, _goal: u32) -> R<Option<bool>> {

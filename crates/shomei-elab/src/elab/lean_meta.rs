@@ -389,6 +389,7 @@ pub fn partial_fixpoint_eqn_info<C: Core>(_e: &mut Elab<C>, _c: Name) -> Option<
 pub mod catalog;
 mod native;
 mod stubs;
+pub(in crate::elab) use native::TacticMacros;
 pub use native::{KeptMark, SyntaxView, begin_file_macros, set_syntax_view};
 
 thread_local! {

@@ -83,6 +83,7 @@ pub mod structinst;
 pub mod sym;
 pub mod syntax_cmds;
 pub mod tactic;
+mod tactic_config;
 pub mod tactic_basic;
 pub mod unsafe_partial;
 mod wrap_instance;

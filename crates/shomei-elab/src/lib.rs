@@ -43,3 +43,7 @@ pub mod syntax;
 pub mod tactic_dump;
 pub mod term;
 pub mod units;
+
+/// What the elaborator can do, as a number that changes when it does: a result kept from an earlier run (a
+/// module's artifact) is not taken for what this elaborator would find.
+pub const REVISION: u32 = 1;

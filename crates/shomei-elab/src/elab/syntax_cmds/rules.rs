@@ -371,8 +371,13 @@ pub fn native<H: Host>(h: &mut H, kind: Kind, k: Name, decl: Name, alts: &[(Pat,
         }
         Ok(native)
     })();
-    if let Ok(alts) = built {
-        out.native_macros.push((kind, super::native_macro::NativeMacro { kind: k, decl, alts }));
+    match built {
+        Ok(alts) => out.native_macros.push((kind, super::native_macro::NativeMacro { kind: k, decl, alts })),
+        Err(e) => {
+            if std::env::var_os("SHOMEI_DEBUG_MACROS").is_some() {
+                eprintln!("[macros] {} is not a template: {e:?}", h.st_ref().names.display(k));
+            }
+        }
     }
 }
 

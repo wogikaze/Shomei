@@ -71,9 +71,13 @@ fn the_commands_check_export_and_report() {
     let (code, out, err) = shomei(&dir, &["check", "--host", "lean", "Demo.Proofs", "--report", "json"]);
     assert_eq!(code, 0, "{err}");
     assert!(out.starts_with("{\"project\":\"demo\",\"host\":\"lean\"") && out.contains("\"failed\":0"), "{out}");
-    // The statement of a theorem is Shomei's, its proof the host's.
-    assert!(out.contains("\"name\":\"Demo.Tree.size_mirror\",\"kind\":\"thm\",\"origin\":\"proofBody\",\"status\":\"checked\""), "{out}");
+    // A theorem Shomei proves is its own; a definition is the host's.
+    assert!(out.contains("\"name\":\"Demo.Tree.size_mirror\",\"kind\":\"thm\",\"origin\":\"own\",\"status\":\"checked\""), "{out}");
     assert!(out.contains("\"name\":\"Demo.Tree.size\",\"kind\":\"def\",\"origin\":\"declaration\",\"status\":\"checked\""), "{out}");
+    // Without proofs, the statement of a theorem is Shomei's and its proof the host's.
+    let (code, out, err) = shomei(&dir, &["check", "--host", "lean", "Demo.Proofs", "--report", "json", "--no-proofs", "--no-reuse"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("\"name\":\"Demo.Tree.size_mirror\",\"kind\":\"thm\",\"origin\":\"proofBody\",\"status\":\"checked\""), "{out}");
     // With every module taken whole from the host, as with a host that writes no elaboration data.
     let (code, out, err) = shomei(&dir, &["check", "--host", "lean", "Demo.Proofs", "--report", "json", "--module-stage", "--no-reuse"]);
     assert_eq!(code, 0, "{err}");

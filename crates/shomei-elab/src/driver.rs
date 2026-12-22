@@ -195,6 +195,33 @@ impl FileElab {
         let namespaces = (e.file_namespaces.clone(), e.new_namespaces.len());
         let result = e.run_handler_command(HandlerCommand::Elaborate(stx.clone()), None);
         let made: Vec<Const> = e.made_consts().to_vec();
+        // For finding where a proof the kernel turns down goes wrong: the elaborator's own check of what it made.
+        if let Ok(wanted) = std::env::var("SHOMEI_DEBUG_CHECK") {
+            for c in &made {
+                let name = e.m.st.names.display(c.name).to_string();
+                if !name.ends_with(&wanted) {
+                    continue;
+                }
+                let value = match &c.kind {
+                    crate::env::Kind::Thm { value, .. } => value.get_ready(),
+                    crate::env::Kind::Def { value, .. } => Some(*value),
+                    _ => None,
+                };
+                let Some(value) = value else { continue };
+                let found = match e.m.check(value) {
+                    Err(x) => format!("its value does not check: {}", e.ex_text(&x)),
+                    Ok(()) => match e.m.infer(value) {
+                        Err(x) => format!("its value has no type: {}", e.ex_text(&x)),
+                        Ok(ty) => match e.m.with_transparency(crate::meta::Transparency::All, |m| m.is_def_eq(ty, c.ty)) {
+                            Ok(true) => "its value checks and has its type".to_string(),
+                            Ok(false) => format!("its value has the type\n  {}\nnot\n  {}", crate::pp::pp(&e.m, ty, 400), crate::pp::pp(&e.m, c.ty, 400)),
+                            Err(x) => format!("the types could not be compared: {}", e.ex_text(&x)),
+                        },
+                    },
+                };
+                eprintln!("[check] {name}: {found}");
+            }
+        }
         for c in &made {
             // A theorem whose type is not closed is no statement (its declaration was refused).
             let closed = !e.m.st.ex.has_fvar(c.ty) && !e.m.st.ex.has_any_mvar(c.ty);
@@ -243,10 +270,18 @@ impl FileElab {
             e.m.add_entry(record);
         }
         e.adopt_matchers(&names);
+        e.adopt_aux_lemmas(&names);
         let effects = e.take_effects();
         e.module_records.extend(effects.entries.into_records());
         e.leave_top_level_command();
         failure.map_or(Ok(()), Err)
+    }
+
+    /// How the file sees the module with the index `module` of the environment: not at all, its exported part
+    /// (`Some(false)`), or all of it (`Some(true)`: the file imports all of it).
+    pub fn sees_module(&self, module: u32) -> Option<bool> {
+        let visible = self.e.m.visible.as_ref()?;
+        visible.contains(module).then(|| visible.private(module))
     }
 
     /// Whether the file sees a constant named `name` (through its imports, or among what was taken up or made).
@@ -401,6 +436,27 @@ impl FileElab {
     /// inductive type, or whose terms are not closed.
     pub fn declarations(&mut self, consts: &[Const]) -> Vec<Option<shomei_store::Decl>> {
         consts.iter().map(|c| crate::env::decl_of_const(&mut self.e.m.st, c)).collect()
+    }
+
+    /// [`FileElab::declarations`] with the constants `scratch` (by name) kept apart from the ones of their names:
+    /// each is declared, and mentioned in the others, under its name with `_shomei` after it.
+    pub fn declarations_apart(&mut self, consts: &[Const], scratch: &[shomei_store::name::NameId]) -> Vec<Option<shomei_store::Decl>> {
+        let st = &mut self.e.m.st;
+        let renamed: rustc_hash::FxHashMap<Name, Name> = scratch.iter().map(|&n| (Name::from(n), st.names.str(Name::from(n), "_shomei"))).collect();
+        consts.iter().map(|c| crate::env::decl_of_const_renamed(st, c, &renamed)).collect()
+    }
+
+    /// Whether the name is one of Lean's own making that no source refers to: a private name, one with a part
+    /// that begins with `_` (`_simp_1_2`, `_proof_3`), a matcher (`match_1`, `match_1_2`).  Two elaborations of a
+    /// declaration need not make the same of these (S2 is about what a user can name).
+    pub fn is_internal_name(&self, name: shomei_store::name::NameId) -> bool {
+        let names = &self.e.m.st.names;
+        let n = Name::from(name);
+        if names.is_private(n) || names.is_internal(n) {
+            return true;
+        }
+        let matcher = |part: &str| part.strip_prefix("match_").is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit() || b == b'_'));
+        names.display(n).split('.').any(matcher)
     }
 
     /// What the file sees of the constant named `name`: its kind, its universe parameters, its type.

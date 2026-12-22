@@ -90,16 +90,20 @@ fn origins(report: &shomei_build::project::ProjectReport) -> Vec<(String, &'stat
 }
 
 /// M1.3: a project goes through the stages of the fallback.  A theorem whose statement Shomei makes takes its
-/// proof from the host; every other declaration is the host's; the kernel accepts them all.
+/// proof from the host; every other declaration is the host's; the kernel accepts them all.  M2.1: with proofs
+/// asked for, a theorem whose proof Shomei makes too, and the kernel accepts as Shomei made it, is Shomei's own.
 #[test]
 fn a_project_goes_through_the_stages() {
     let Some(host) = host() else { return };
     let dir = fixture("stages");
     let ws = Workspace::resolve(&dir, &host.lean).unwrap();
-    for optimistic in [false, true] {
-        let options = ProjectOptions { optimistic, reuse_modules: false, ..ProjectOptions::default() };
+    for (optimistic, proofs) in [(false, false), (true, false), (false, true), (true, true)] {
+        let options = ProjectOptions { optimistic, proofs, reuse_modules: false, ..ProjectOptions::default() };
         let report = check_project(&host, &ws, &options).unwrap();
-        println!("[stages] project (optimistic: {optimistic}):\n{}", report.summary());
+        println!("[stages] project (optimistic: {optimistic}, proofs: {proofs}):\n{}", report.summary());
+        for decl in report.modules.iter().flat_map(|m| &m.decls).filter(|d| d.origin.name() != "declaration") {
+            println!("[stages]   {:10} {} {}", decl.origin.name(), decl.name, decl.reason.as_deref().unwrap_or(""));
+        }
         assert!(report.staged);
         assert!(report.discrepancies.is_empty(), "{:?}", report.discrepancies);
         assert_eq!(report.exit_code(), 0, "{:?}", report.problems());
@@ -109,13 +113,14 @@ fn a_project_goes_through_the_stages() {
         // The theorems written in the files: their statements are Shomei's.
         let origins = origins(&report);
         let origin_of = |name: &str| origins.iter().find(|(n, ..)| n == name).unwrap_or_else(|| panic!("no declaration {name}")).1;
+        // (Their proofs are terms and `rfl`: Shomei makes them all.)
         for theorem in ["before_all", "apart", "on_base", "on_tag", "on_default", "on_shifted", "double_eq", "double_zero", "double_comm", "double_two", "named_nat", "quadruple_eq"] {
-            assert_eq!(origin_of(theorem), "proofBody", "{theorem}");
+            assert_eq!(origin_of(theorem), if proofs { "own" } else { "proofBody" }, "{theorem}");
         }
         for other in ["base", "Tag", "instTagNat", "preferred", "shifted", "double", "Named", "quadruple"] {
             assert_eq!(origin_of(other), "declaration", "{other}");
         }
-        assert_eq!(totals.proof_body, 15);
+        assert_eq!((totals.own, totals.proof_body), if proofs { (15, 0) } else { (0, 15) });
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

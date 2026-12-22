@@ -450,6 +450,8 @@ pub fn check_mutants(host: &Host, workspace: &Workspace, options: &StatementOpti
                         native: false,
                         holes: false,
                         optimistic: None,
+                proofs: false,
+                ahead: &[],
                     };
                     elaborate_module(&work, &mut prepared.names, &mut aside)?.macros
                 }
@@ -467,6 +469,8 @@ pub fn check_mutants(host: &Host, workspace: &Workspace, options: &StatementOpti
                         native: false,
                         holes: false,
                         optimistic: None,
+                proofs: false,
+                ahead: &[],
                     };
                     elaborate_module(&work, &mut prepared.names, &mut aside)?.macros
                 }
@@ -668,7 +672,7 @@ fn official_file(prepared: &mut Prepared, shown: &str, text: &str, messages: &[M
     }
     let name = prepared.names.of(MODULE).id();
     let module = HostModule::empty(name, MODULE.to_string(), parsed.is_module, imports);
-    let work = ModuleWork { env: &prepared.env, info: &prepared.info, module: &module, text, parsed: &parsed, records_bytes: &[], options: &[], judge: true, marked: None, native: true, holes: false, optimistic: None };
+    let work = ModuleWork { env: &prepared.env, info: &prepared.info, module: &module, text, parsed: &parsed, records_bytes: &[], options: &[], judge: true, marked: None, native: true, holes: false, optimistic: None, proofs: false, ahead: &[] };
     let mut report = StatementReport::default();
     elaborate_module(&work, &mut prepared.names, &mut report)?;
     // Where a line begins, to turn a message's line and column into a place in the file.

@@ -60,6 +60,7 @@ Options:
                         writes no elaboration data, such as Leap, gives anyway)
   --optimistic          Elaborate each file once before the host's part of it
                         is taken up, and keep what stands
+  --no-proofs           Do not elaborate proofs: every theorem takes the host's
   --no-check            (env build) Do not check the dependencies with the kernel
   --format FORMAT       (export) ndjson or susz (default: by the file name)
   --verify              (export) Check the written file with the kernel as a whole
@@ -102,6 +103,7 @@ struct Args {
     no_reuse: bool,
     module_stage: bool,
     optimistic: bool,
+    no_proofs: bool,
     no_check: bool,
     jobs: Option<usize>,
     verify: bool,
@@ -182,6 +184,7 @@ fn parse(raw: &[String]) -> Result<Args, Failure> {
             "--no-reuse" => args.no_reuse = true,
             "--module-stage" => args.module_stage = true,
             "--optimistic" => args.optimistic = true,
+            "--no-proofs" => args.no_proofs = true,
             "--no-check" => args.no_check = true,
             "--verify" => args.verify = true,
             "--json" => args.json = true,
@@ -220,6 +223,7 @@ fn project_options(args: &Args, targets: &[String]) -> ProjectOptions {
         reuse_modules: !args.no_reuse,
         stages: !args.module_stage,
         optimistic: args.optimistic,
+        proofs: !args.no_proofs,
         kernel: args.kernel.unwrap_or_default(),
         fuel: args.fuel,
         ..ProjectOptions::default()

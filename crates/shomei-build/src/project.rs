@@ -130,6 +130,9 @@ pub struct ProjectOptions {
     /// Keep what is found of each module, and do not process again a
     /// module whose source and upstream interfaces are the same.
     pub reuse_modules: bool,
+    /// Elaborate the proofs of the theorems whose statements Shomei makes, and take the theorems the kernel
+    /// accepts as Shomei proved them for its own.
+    pub proofs: bool,
 }
 
 impl Default for ProjectOptions {
@@ -149,6 +152,7 @@ impl Default for ProjectOptions {
             stages: true,
             optimistic: false,
             reuse_modules: true,
+            proofs: true,
         }
     }
 }
@@ -266,6 +270,9 @@ pub struct ProjectReport {
     /// Statements Shomei made that are not the host's (candidates for a
     /// violation of S2): the declarations are the host's.
     pub discrepancies: Vec<String>,
+    /// The theorems as Shomei proved them that the kernel turned down (each is among the discrepancies): kept
+    /// for asking another kernel why.
+    pub rejected: Vec<Decl>,
     /// The stages and what each cost.
     pub stages: Vec<Stage>,
     /// The host's files of an earlier run were used.
@@ -930,6 +937,9 @@ fn check_on_this_thread(host: &Host, workspace: &Workspace, options: &ProjectOpt
     // first listed in.)
     let mut mentions: Vec<Vec<NameId>> = Vec::with_capacity(stream.len());
     let mut home_of: FxHashMap<NameId, usize> = FxHashMap::default();
+    // The declarations that are units of a module after the one they are written in: the stage each is written
+    // in, the stage it is a unit of, its index.
+    let mut late: Vec<(usize, usize, usize)> = Vec::new();
     for (index, (block, decl)) in stream.iter().enumerate() {
         let (mut seen, mut names) = (FxHashSet::default(), Vec::new());
         for e in decl.exprs() {
@@ -948,11 +958,36 @@ fn check_on_this_thread(host: &Host, workspace: &Workspace, options: &ProjectOpt
         {
             home = lists_it;
         }
+        if std::env::var("SHOMEI_DEBUG_HOME").is_ok_and(|w| w == "ROOTS")
+            && let Some(&written) = stage_of_block.get(block)
+            && home != written
+            && !names.iter().any(|n| home_of.get(n).is_some_and(|&h| h > written))
+        {
+            let listers: Vec<String> = stages.iter().filter(|s| s.lists.contains(&main)).map(|s| s.display.clone()).collect();
+            eprintln!("[debug] root: {} ({}): written in {}, a unit of {}; listed by {listers:?}", store.names.display(main), decl.kind(), stages[written].display, stages[home].display);
+        }
+        if let Ok(wanted) = std::env::var("SHOMEI_DEBUG_HOME")
+            && store.names.display(main).ends_with(&wanted)
+        {
+            let written = stage_of_block.get(block).copied();
+            let later: Vec<String> = names.iter().filter(|n| home_of.get(n).is_some_and(|&h| Some(h) > written)).map(|n| format!("{} (in {})", store.names.display(*n), stages[home_of[n]].display)).collect();
+            eprintln!(
+                "[debug] {}: written in {:?}, a unit of {}; mentions of later modules: {later:?}",
+                store.names.display(main),
+                written.map(|s| stages[s].display.clone()),
+                stages.get(home).map(|s| s.display.clone()).unwrap_or_default()
+            );
+        }
         for constant in decl.consts() {
             home_of.insert(constant.name, home);
         }
         if let Some(stage) = stages.get_mut(home) {
             stage.planned.push(index);
+        }
+        if let Some(&written) = stage_of_block.get(block)
+            && home > written
+        {
+            late.push((written, home, index));
         }
         mentions.push(names);
     }
@@ -1007,6 +1042,8 @@ fn check_on_this_thread(host: &Host, workspace: &Workspace, options: &ProjectOpt
     let mut module_indices: Vec<u32> = Vec::new();
     let mut shown_kinds: Vec<Option<FxHashMap<NameId, ConstKind>>> = Vec::new();
     let mut discrepancies: Vec<String> = Vec::new();
+    // The theorems as Shomei proved them that the kernel turned down.
+    let mut rejected: Vec<Decl> = Vec::new();
     let (mut elaboration, mut kernel_work) = (Duration::ZERO, Duration::ZERO);
     // What Shomei made of the statements of the theorems so far, by name.  (A declaration is a unit of the
     // module its theorem is written in, or of a later one: see above.)
@@ -1068,6 +1105,13 @@ fn check_on_this_thread(host: &Host, workspace: &Workspace, options: &ProjectOpt
                 None => {
                     let host_module = &prepared.modules[m];
                     let judge = !stage.is_dependency;
+                    // The declarations written in the modules before this one that are units of this module or
+                    // of one after it: not in the environment yet.
+                    let ahead: Vec<crate::statements::Ahead> = late
+                        .iter()
+                        .filter(|&&(written, home, _)| written < position && home >= position)
+                        .map(|&(written, _, index)| crate::statements::Ahead { module: module_indices[written], shown: shown_kinds[written].as_ref(), decl: &stream[index].1 })
+                        .collect();
                     let before = match options.optimistic && judge {
                         true => Some(crate::statements::elaborate_with_holes(prepared, host_module, text, &parsed, &lean)?),
                         false => None,
@@ -1085,6 +1129,8 @@ fn check_on_this_thread(host: &Host, workspace: &Workspace, options: &ProjectOpt
                         native: false,
                         holes: false,
                         optimistic: before.as_deref(),
+                        proofs: options.proofs,
+                        ahead: &ahead,
                     };
                     let mut report = crate::statements::StatementReport::default();
                     let finished = crate::statements::elaborate_module(&work, &mut prepared.names, &mut report)?.macros;
@@ -1121,7 +1167,58 @@ fn check_on_this_thread(host: &Host, workspace: &Workspace, options: &ProjectOpt
                 (Some(then), ..) => (then.origin, then.elab_time, then.reason.clone()),
                 (None, None, _) | (None, Some(_), true) => (Origin::ModuleFallback, Duration::ZERO, None),
                 (None, Some(_), false) => match statement.map(|s| (&s.verdict, s.seconds)) {
-                    Some((crate::statements::Verdict::Agrees, seconds)) => (Origin::ProofFallback, Duration::from_secs_f64(seconds), None),
+                    Some((crate::statements::Verdict::Agrees, seconds)) => {
+                        // The proof Shomei made, when it made one: the theorem is its own when the kernel accepts
+                        // it as Shomei proved it.  What the proof needs besides (auxiliary declarations) must be
+                        // what the host made under the same names: the environment is the host's.
+                        let statement = statement.expect("a statement that agrees");
+                        let time = Duration::from_secs_f64(seconds + statement.proof_seconds);
+                        match &statement.proof {
+                            crate::statements::Proof::NotTried => (Origin::ProofFallback, time, None),
+                            crate::statements::Proof::Unsupported(why) => (Origin::ProofFallback, time, Some(format!("unsupported: {}", crate::statements::first_line(why)))),
+                            crate::statements::Proof::Failed(why) => (Origin::ProofFallback, time, Some(format!("failed: {}", crate::statements::first_line(why)))),
+                            crate::statements::Proof::Own { theorem, apart } => match checker.as_mut() {
+                                None => (Origin::ProofFallback, time, Some("the kernel is not asked".to_string())),
+                                Some(checker) => {
+                                    // What the proof made for itself goes to the kernel under names of its own,
+                                    // and stays there beside the host's; the theorem is only asked about (the
+                                    // host's is what the environment gets).
+                                    let mut refused = None;
+                                    for extra in apart {
+                                        match checker.check(&everything, extra) {
+                                            Outcome::Accepted => {}
+                                            Outcome::Undecided(message) => refused = Some(format!("the kernel has no verdict on what the proof Shomei made needs: {}", crate::statements::first_line(&message))),
+                                            Outcome::Rejected(message) => {
+                                                discrepancies.push(format!("{}: {name}: the kernel rejects {}, which the proof Shomei made needs: {}", stage.display, store.names.display(extra.main_name()), crate::statements::first_line(&message)));
+                                                refused = Some("the kernel rejects what the proof Shomei made needs".to_string());
+                                            }
+                                            Outcome::Refused(Refusal::NotVisible(constant)) => {
+                                                refused = Some(format!("what the proof Shomei made needs mentions `{}`, which is not in the environment", store.names.display(constant)));
+                                            }
+                                        }
+                                        if refused.is_some() {
+                                            break;
+                                        }
+                                    }
+                                    match refused {
+                                        Some(why) => (Origin::ProofFallback, time, Some(why)),
+                                        None => match checker.check_dry(&everything, theorem) {
+                                            Outcome::Accepted => (Origin::Own, time, None),
+                                            Outcome::Undecided(message) => (Origin::ProofFallback, time, Some(format!("the kernel has no verdict on the proof Shomei made: {}", crate::statements::first_line(&message)))),
+                                            Outcome::Rejected(message) => {
+                                                rejected.push(theorem.clone());
+                                                discrepancies.push(format!("{}: {name}: the kernel rejects the proof Shomei made: {}", stage.display, crate::statements::first_line(&message)));
+                                                (Origin::ProofFallback, time, Some("the kernel rejects the proof Shomei made".to_string()))
+                                            }
+                                            Outcome::Refused(Refusal::NotVisible(constant)) => {
+                                                (Origin::ProofFallback, time, Some(format!("the proof Shomei made mentions `{}`, which is not in the environment", store.names.display(constant))))
+                                            }
+                                        },
+                                    }
+                                }
+                            },
+                        }
+                    }
                     Some((verdict, seconds)) => {
                         let reason = match verdict {
                             crate::statements::Verdict::Unsupported(why) => format!("unsupported: {}", crate::statements::first_line(why)),
@@ -1279,6 +1376,7 @@ fn check_on_this_thread(host: &Host, workspace: &Workspace, options: &ProjectOpt
         staged,
         modules: records,
         discrepancies,
+        rejected,
         stages: meter.stages,
         reused_exports,
         dependency_units,
@@ -1418,7 +1516,7 @@ fn module_key(
     put(host.kind.name());
     put(&pack.identity_hex());
     put(options.kernel.name());
-    put(&format!("{:?} {staged}", options.fuel));
+    put(&format!("{:?} {staged} {} {}", options.fuel, options.proofs, shomei_elab::REVISION));
     for (name, value) in lean {
         put(name);
         put(value);

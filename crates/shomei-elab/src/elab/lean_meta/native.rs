@@ -53,6 +53,16 @@ pub(in crate::elab) fn syntax_view() -> Option<Rc<dyn SyntaxView>> {
     SYNTAX_VIEW.with(|v| v.borrow().clone())
 }
 
+/// What trying the macros of a tactic's kind came to ([`Elab::tactic_macros`]).
+pub(in crate::elab) enum TacticMacros {
+    /// The expansion of one ran through.
+    Done,
+    /// Every one that took the tactic failed: the failure of the first.
+    Failed(crate::meta::Caught),
+    /// None took the tactic.
+    None,
+}
+
 impl<C: Core> Elab<C> {
     // What a driver outside the elaborator needs of it.
 
@@ -114,6 +124,36 @@ impl<C: Core> Elab<C> {
     /// Among the constants taken up (`adopt_const`), the matchers and the sparse `casesOn` combinators: a later
     /// `match` whose matcher would be the same uses the one that is there, as Lean does with those of the module
     /// (`Match.Extension`, `sparseCasesOnCacheExt`).
+    /// Take the auxiliary lemmas among the constants `names` (Lean's `mkAuxLemma`: `decl._simp_i_j`,
+    /// `decl._proof_i_j`), which were taken up from the host, for the lemmas of the module: a later declaration
+    /// that needs a lemma of the same statement uses the one there is, as Lean does, and makes none of its own.
+    pub fn adopt_aux_lemmas(&mut self, names: &[Name]) {
+        for &name in names {
+            let last = {
+                let all = &self.m.st_ref().names;
+                all.display(all.erase_macro_scopes(name)).rsplit('.').next().unwrap_or_default().to_string()
+            };
+            // `_simp_3`, `_proof_1`: made while the declaration itself was elaborated.  A lemma made inside the proof
+            // of a theorem (`_simp_1_3`: the name generator of the proof's task is a child of the declaration's) is
+            // known to that proof alone: Lean elaborates proofs apart from the file's main line, and what a proof
+            // adds to the lemmas is not there for the declarations after it.
+            let index = last.strip_prefix("_simp_").or_else(|| last.strip_prefix("_proof_"));
+            if !index.is_some_and(|i| !i.is_empty() && i.bytes().all(|b| b.is_ascii_digit())) || self.module_aux_lemmas.iter().any(|l| l.name == name) {
+                continue;
+            }
+            let Some(constant) = self.m.env_get(name) else { continue };
+            if !matches!(constant.kind, crate::env::Kind::Thm { .. }) {
+                continue;
+            }
+            let ty = constant.ty;
+            let private = self.m.st_ref().names.is_private(name);
+            // The lemma Lean asked for as one to tag `@[defeq]` is tagged; so is one it found to be a `rfl`
+            // theorem without being asked, which is taken for the former here.
+            let defeq = self.m.info().defeq.contains(&name);
+            self.module_aux_lemmas.push(crate::elab::AuxLemma { name, ty, private, defeq });
+        }
+    }
+
     pub fn adopt_matchers(&mut self, names: &[Name]) {
         use crate::elab::matcher::{ModuleMatcher, ModuleMatcherKind};
         for &name in names {
@@ -547,11 +587,76 @@ impl<C: Core> Elab<C> {
         Some(Err(unsupported(format!("a term elaborator for `{kind}` whose definition is code"))))
     }
 
-    /// A tactic the elaborator does not take itself.  In leap-elab that is a tactic written in Lean; here the
-    /// tactic is unsupported.
-    pub(in crate::elab) fn lean_meta_tactic(&mut self, stx: &Stx, _goals: &mut crate::elab::tactic::Goals) -> Option<R<()>> {
-        let kind = self.m.st_ref().names.display(stx.kind()).to_string();
-        Some(Err(unsupported(format!("the tactic `{kind}`"))))
+    /// A tactic the elaborator does not take itself: the macros of its kind, as [`Elab::tactic_macros`] tries them.
+    /// In leap-elab what is left is a tactic written in Lean; here it is unsupported.
+    pub(in crate::elab) fn lean_meta_tactic(&mut self, stx: &Stx, goals: &mut crate::elab::tactic::Goals) -> Option<R<()>> {
+        Some(match self.tactic_macros(stx, goals) {
+            Ok(TacticMacros::Done) => Ok(()),
+            Ok(TacticMacros::Failed(first)) => Err(first.raise()),
+            Ok(TacticMacros::None) => {
+                let kind = self.m.st_ref().names.display(stx.kind()).to_string();
+                Err(unsupported(format!("the tactic `{kind}`")))
+            }
+            Err(e) => Err(e),
+        })
+    }
+
+    /// Whether the macros of the tactic kind `k` are tried before the elaborator's own tactic of the kind: a
+    /// library outside Lean's own declares one (Lean tries the macros of a kind, the newest first, before its
+    /// builtin elaborators).
+    pub(in crate::elab) fn tactic_macros_first(&self, k: Name) -> bool {
+        syntax_view().is_some_and(|view| view.outside_toolchain(k))
+    }
+
+    /// Lean's `expandEval` over the macros of the kind of the tactic `stx`: each macro in force, the newest first,
+    /// expands the tactic (by the first of its alternatives whose pattern takes it; a macro none of whose patterns
+    /// does is passed over), and the expansion runs; one that fails is undone, and the next macro is tried.  The
+    /// first that succeeds decides.  When all fail, the failure is the first one's.  A macro whose definition is
+    /// code cannot be tried: the tactic is unsupported then (a macro before it that succeeded has decided already).
+    pub(in crate::elab) fn tactic_macros(&mut self, stx: &Stx, goals: &mut crate::elab::tactic::Goals) -> R<TacticMacros> {
+        let crate::syntax::Node::Node(kind, _) = &*stx.0 else { return Ok(TacticMacros::None) };
+        let kind = *kind;
+        let defs = syntax_view().map(|view| view.macros(kind)).unwrap_or_default();
+        let null = self.m.st().names.of("null");
+        let mut first: Option<crate::meta::Caught> = None;
+        let mut tried = false;
+        for def in &defs {
+            let def = &finished(def);
+            let Some(native) = &def.native else {
+                let kind = self.m.st_ref().names.display(kind);
+                return Err(unsupported(format!("a macro for `{kind}` whose definition is code")));
+            };
+            let scope = self.fresh_macro_scope();
+            let mut expansion = None;
+            for (pat, template) in &native.alts {
+                let mut binds = Vec::new();
+                if !crate::elab::syntax_cmds::native_macro::matches(&mut self.m.st().names, pat, stx, &mut binds) {
+                    continue;
+                }
+                let mut scoped = |n: Name| self.add_scope(n, scope);
+                match crate::elab::syntax_cmds::native_macro::instantiate(template, &binds, stx.synth_info(), null, &mut scoped) {
+                    Some(made) => expansion = Some(made),
+                    None => {
+                        let kind = self.m.st_ref().names.display(kind);
+                        return Err(unsupported(format!("a macro for `{kind}` whose template does not fit its pattern")));
+                    }
+                }
+                break;
+            }
+            let Some(expansion) = expansion else { continue };
+            tried = true;
+            match self.backtracking(goals, |me, gs| me.with_macro_scope(scope, |me| me.eval_tactic(&expansion, gs)))? {
+                Ok(()) => return Ok(TacticMacros::Done),
+                Err(caught) => {
+                    first.get_or_insert(caught);
+                }
+            }
+        }
+        Ok(match first {
+            Some(first) => TacticMacros::Failed(first),
+            None if tried => TacticMacros::Failed(crate::meta::Caught::Error("the tactic failed".into())),
+            None => TacticMacros::None,
+        })
     }
 
     /// A match the compilation of which is stuck: an error.

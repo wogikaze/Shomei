@@ -196,6 +196,8 @@ pub fn check_display(host: &Host, workspace: &Workspace, options: &StatementOpti
                 native: false,
                 holes: false,
                 optimistic: None,
+                proofs: false,
+                ahead: &[],
             };
             if wanted {
                 // The theorems the file declares, as they are written.

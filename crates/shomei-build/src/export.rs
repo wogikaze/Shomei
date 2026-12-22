@@ -268,6 +268,19 @@ pub fn write_environment(
     out: &Path,
     format: Format,
 ) -> Result<ExportSummary> {
+    write_environment_with(report, dependencies, out, format, &[])
+}
+
+/// [`write_environment`] with the declarations `instead` in the places of the declarations of their names: for
+/// asking another kernel what it has to say of a declaration that is not in the environment (a proof the bundled
+/// kernel turned down).
+pub fn write_environment_with(
+    report: &ProjectReport,
+    dependencies: &Path,
+    out: &Path,
+    format: Format,
+    instead: &[shomei_store::Decl],
+) -> Result<ExportSummary> {
     let ndjson_path = match format {
         Format::Ndjson => out.to_path_buf(),
         Format::Susz => out.with_extension("ndjson.partial"),
@@ -308,7 +321,11 @@ pub fn write_environment(
     for &module in &report.module_indices {
         let row = env.module(module);
         for unit in row.first_unit..row.first_unit + row.units {
-            records.decl(&env.decl(unit), &mut buffer);
+            let decl = env.decl(unit);
+            match instead.iter().find(|other| other.main_name() == decl.main_name()) {
+                Some(other) => records.decl(other, &mut buffer),
+                None => records.decl(&decl, &mut buffer),
+            }
             project_decls += 1;
             if buffer.len() >= 1 << 20 {
                 writer.write_all(&buffer).map_err(write_error)?;
