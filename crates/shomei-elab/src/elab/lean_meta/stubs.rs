@@ -280,6 +280,10 @@ impl<C: Core> Elab<C> {
 
     /// Run an interpreted builtin command on the native environment and retain its extension entries.
     pub(in crate::elab) fn lean_builtin_command(&mut self, decl: &str, label: &str, _core_tactic: bool, _stx: &crate::parse::stx::Stx) -> R<()> {
+        // The doc strings of the constructors and fields: no declaration depends on them.
+        if decl == "Leap.inductiveDocs" {
+            return Ok(());
+        }
         Err(unsupported(format!("the command elaborator `{decl}` ({label})")))
     }
 

@@ -1180,6 +1180,50 @@ impl<C: Core> Elab<C> {
         self.default_elim(g, targets[0], induction)
     }
 
+    /// Lean's `induction_eliminator` and `cases_eliminator` attributes (`mkCustomEliminator`): the eliminator `decl`
+    /// under the head constants of the types of its explicit targets.
+    pub(super) fn custom_eliminator_attr(&mut self, decl: Name, inst: &Syntax, induction: bool) -> R<()> {
+        use super::instances::AttrKind;
+        use crate::meta::msg_data::MsgData;
+        let kind = AttrKind::of(&inst.arg(0));
+        if kind != AttrKind::Global {
+            return Err(super::lean_meta::unsupported("a local or scoped eliminator attribute"));
+        }
+        let elim = self.const_fresh(decl);
+        let info = self.tac_elim_info(elim)?;
+        let ty = self.m.find(decl).expect("a declaration").ty;
+        let saved = self.m.lctx();
+        let r = (|| {
+            let (xs, _) = self.m.forall_telescope_reducing(ty)?;
+            let mut type_names = Vec::new();
+            for (i, &p) in info.targets_pos.iter().enumerate() {
+                let x = self.m.fvar_id(xs[p]);
+                let mut implicit = false;
+                for &q in &info.targets_pos[i + 1..] {
+                    let t = self.m.infer(xs[q])?;
+                    if self.depends_on(t, x) {
+                        implicit = true;
+                        break;
+                    }
+                }
+                if implicit {
+                    continue;
+                }
+                let t = self.m.infer(xs[p])?;
+                match self.m.st_ref().const_name(self.m.st_ref().app_fn(t)) {
+                    Some(c) => type_names.push(c),
+                    None => return self.throw_msg(crate::md!["Unexpected eliminator target type", MsgData::indent_expr(t)]),
+                }
+            }
+            Ok(type_names)
+        })();
+        self.m.set_lctx(saved);
+        let rec = crate::record::Record::CustomEliminator { name: decl, induction, type_names: r?, scope: None };
+        self.m.add_entry(&rec);
+        self.effects.entries.push(rec);
+        Ok(())
+    }
+
     /// Lean's `getCustomEliminator?`: the eliminator registered for the head constants of the targets' types.
     fn custom_eliminator(&mut self, targets: &[Expr], induction: bool) -> R<Option<Expr>> {
         let mut key = Vec::with_capacity(targets.len());

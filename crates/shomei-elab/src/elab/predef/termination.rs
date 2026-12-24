@@ -57,7 +57,7 @@ impl<C: Core> Elab<C> {
             }
             let body = self.elab_ensuring(&hint.body, None)?;
             self.synthesize(Postpone::No)?;
-            let body = self.m.instantiate_mvars(body);
+            let body = if hint.structural { self.m.instantiate_mvars(body) } else { body };
             let mut all = ys.clone();
             all.extend(xs.iter().copied());
             if hint.structural && !all.contains(&body) {
@@ -77,13 +77,15 @@ impl<C: Core> Elab<C> {
             }
             let (zs, _) = self.forall_bounded(t, extra_params - hint.vars.len())?;
             all.extend(zs);
-            let f = self.m.mk_lambda(&all, body)?;
-            Ok(self.m.instantiate_mvars(f))
+            self.m.mk_lambda(&all, body)
         })();
         self.err_to_sorry = outer;
         self.m.set_lctx(saved);
+        // The measure keeps its assigned metavariables, as Lean's does: the level of its type (`getLevel` in
+        // `elabWFRel`) is then built by `instantiateMVars`, `max 1 (u+1)` where instantiation of parameters gives `u+1`.
         let f = r?;
-        if self.m.st_ref().ex.has_any_mvar(f) {
+        let whole = self.m.instantiate_mvars(f);
+        if self.m.st_ref().ex.has_any_mvar(whole) {
             return err("termination_by: the measure has unassigned metavariables");
         }
         if !self.m.is_type_correct(f) {

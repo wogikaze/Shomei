@@ -153,8 +153,15 @@ impl<C: Core> Elab<C> {
             if m != motive {
                 let mt = self.m.fdecl(self.m.fvar_id(m)).ty;
                 let inner = self.m.lctx();
+                // `mk_fun_unit`: explicit binders whatever the motive's.
                 let (ys, _) = self.telescope_locals(mt);
-                let lam = self.lctx_binding(true, &ys, punit);
+                let mut lam = punit;
+                for &y in ys.iter().rev() {
+                    let (n, t) = { let d = self.m.fdecl(self.m.fvar_id(y)); (d.name, d.ty) };
+                    let id = self.m.fvar_id(y);
+                    let b = self.m.st().abstract_fvars(lam, &[id]);
+                    lam = self.m.st().lam(n, crate::expr::BI::Default, t, b);
+                }
                 self.m.set_lctx(inner);
                 others.push((self.m.fvar_id(m), lam));
             }

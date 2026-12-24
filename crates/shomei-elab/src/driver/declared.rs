@@ -94,11 +94,15 @@ fn shown_form(m: &crate::meta::Meta, name: Name) -> Exported {
     modules.current.and_then(|current| modules.exported_form(current, index)).unwrap_or(Exported::AsIs)
 }
 
-/// The constants `consts` as declarations for the kernel: the parts of an inductive type together.
+/// The constants `consts` as declarations for the kernel: the parts of an inductive type together.  Unsafe and partial
+/// ones (what the compiler runs for a recursive function, `f._unsafe_rec`) are none of the kernel's, and the host leaves
+/// them out.
 fn decls_of_consts(st: &mut Store, consts: &[Const]) -> Vec<Result<Decl, Name>> {
     let mut out = Vec::new();
     for c in consts {
         match &c.kind {
+            _ if c.unsafe_ => {}
+            Kind::Def { partial: true, .. } => {}
             Kind::Induct { all, .. } if all.first() == Some(&c.name) => out.push(inductive(st, consts, all).ok_or(c.name)),
             // With the first type of its block.
             Kind::Induct { .. } | Kind::Ctor { .. } | Kind::Rec { .. } => {}

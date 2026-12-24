@@ -68,7 +68,7 @@ struct NameState {
 }
 
 /// Lean's `String.capitalize` and `decapitalize`: the first character's ASCII case changed.
-fn recase(s: &str, upper: bool) -> String {
+pub(super) fn recase(s: &str, upper: bool) -> String {
     let mut cs = s.chars();
     match cs.next() {
         Some(c) => (if upper { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() }).to_string() + cs.as_str(),

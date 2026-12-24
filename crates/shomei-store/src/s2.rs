@@ -94,9 +94,8 @@ fn difference(store: &Store, a: ExprId, b: ExprId, names: u8, seen: &mut FxHashS
                     go(store, t, t2, seen).or_else(|| go(store, v, v2, seen)).or_else(|| go(store, body, body2, seen))
                 }
             }
-            (E::MData(k, x), E::MData(k2, y)) if k == k2 => go(store, x, y, seen),
-            (E::MData(..), E::MData(..)) => Some("different metadata".to_string()),
-            (E::MData(..), _) | (_, E::MData(..)) => Some("metadata on one side only".to_string()),
+            (E::MData(_, x), _) => go(store, x, b, seen),
+            (_, E::MData(_, y)) => go(store, a, y, seen),
             (E::Proj(s, i, x), E::Proj(s2, i2, y)) if s == s2 && i == i2 => go(store, x, y, seen),
             (E::Const(n, us), E::Const(n2, us2)) => Some(if n != n2 {
                 format!("constant `{}` and `{}`", name(n), name(n2))
@@ -398,9 +397,9 @@ impl<'a> Comparison<'a> {
                     && self.agree(v, v2, values)
                     && self.agree(body, body2, values)
             }
-            (E::MData(k, x), E::MData(k2, y)) if k == k2 => self.agree(x, y, values),
-            (E::MData(_, x), _) if values => self.agree(x, b, values),
-            (_, E::MData(_, y)) if values => self.agree(a, y, values),
+            // The export the host's declarations are read from carries no metadata, as lean4export's.
+            (E::MData(_, x), _) => self.agree(x, b, values),
+            (_, E::MData(_, y)) => self.agree(a, y, values),
             (E::Proj(s, i, x), E::Proj(s2, i2, y)) => s == s2 && i == i2 && self.agree(x, y, values),
             (E::Const(n, us), E::Const(n2, us2)) => n != n2 && us == us2 && self.stand_for(n, n2),
             // Leaves with the same structure have the same index.

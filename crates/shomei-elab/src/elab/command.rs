@@ -2173,6 +2173,10 @@ impl<C: Core> Elab<C> {
                     self.set_inline(impl_name, 4);
                     self.compile_later(&[impl_name]);
                     self.set_implemented_by(n, impl_name);
+                } else {
+                    // The implementation is an unsafe constant, which no pack holds; its records are the module's.
+                    let impl_name = self.m.st().names.str(n, "_impl");
+                    self.tag_construction(impl_name, &["completionBlackList", "protected"]);
                 }
             }
             self.compile_later(&[n]);
@@ -2847,6 +2851,11 @@ impl<C: Core> Elab<C> {
                 return Ok(());
             }
             "ext" => return self.ext_attr(decl, inst),
+            "mkIff" => return self.mk_iff_attr(decl, inst),
+            "induction_eliminator" | "cases_eliminator" => {
+                self.ensure_attr_no_args(&inst.arg(1))?;
+                return self.custom_eliminator_attr(decl, inst, name == "induction_eliminator");
+            }
             "partial_fixpoint_monotone" => return self.monotone_attr(decl, inst),
             "norm_cast" => return self.norm_cast_attr(decl, inst),
             "grind" | "grind!" | "grind?" | "grind!?" | "lia" | "lia!" | "lia?" | "lia!?" => return self.grind_attr(decl, inst, &name),

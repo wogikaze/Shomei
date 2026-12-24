@@ -22,6 +22,14 @@ struct Shape {
     neqs: Option<usize>,
 }
 
+/// `∀ xs, ind xs ↔ ⋁ᵢ ∃ bs, ⋀ eqs` with its proof, and the right-hand side as a function of `xs`.
+struct InductiveIff {
+    ty: Expr,
+    proof: Expr,
+    existential_ty: Expr,
+    existential: Expr,
+}
+
 impl<C: Core> Elab<C> {
     fn rewrite_coinductive_type(&mut self, ty: Expr, eq: Expr, symm: bool) -> R<(Expr, Expr, super::tactic::Goals)> {
         let hole = self.m.new_mvar(ty, crate::meta::MKind::SyntheticOpaque);
@@ -442,17 +450,67 @@ impl<C: Core> Elab<C> {
         use crate::meta::{msg_data::MsgData, trace::Class};
         self.m.trace_data(Class::MkIffOfInductiveProp, crate::md!["Generating existential form of ", MsgData::Name(ind)]);
         let k = self.m.env_get(ind).cloned().expect("an inductive type");
-        let Kind::Induct { nparams, ctors, .. } = k.kind.clone() else { return err("Needs to be a definition") };
+        if !matches!(k.kind, Kind::Induct { .. }) {
+            return err("Needs to be a definition");
+        }
+        let f = self.iff_of_inductive(&k, true)?;
+        let name = self.m.st().names.str(ind, "existential_equiv");
+        self.add_derived(Const { name, lparams: k.lparams.clone(), ty: f.ty, kind: Kind::Thm { value: f.proof.into(), all: Block::Alone }, unsafe_: false }, exported, &[])?;
+        let name = self.m.st().names.str(ind, "existential");
+        self.add_opaque_def(name, k.lparams.clone(), f.existential_ty, f.existential, exported)
+    }
+
+    /// Mathlib's `mk_iff` attribute (`mkIffOfInductivePropImpl`): the theorem `∀ ps is, ind ps is ↔ ⋁ⱼ ∃ cs, is = cs` of
+    /// an inductive proposition, named by the attribute's identifier or after the type (`foo_iff` for `Foo`).
+    pub(super) fn mk_iff_attr(&mut self, ind: Name, inst: &Syntax) -> R<()> {
+        let attr = inst.arg(1);
+        let (name, at) = if attr.arg(1).nargs() > 0 {
+            let id = attr.arg(1).arg(0);
+            let n = id.ident_name().expect("an identifier");
+            let ns = self.scope.ns;
+            let root = self.m.k().root_prefix;
+            let n = match self.m.st().names.strip_prefix(root, n) {
+                Some(rest) => rest,
+                None => self.m.st().names.append(ns, n),
+            };
+            if self.module_file {
+                return Err(super::lean_meta::unsupported("a named `mk_iff` in a module file"));
+            }
+            (n, id)
+        } else {
+            let (base, scopes) = self.split_macro_scopes(ind);
+            let Some(last) = self.m.st_ref().names.last_str(base) else { return Err(super::lean_meta::unsupported("`mk_iff` of a numbered name")) };
+            let last = format!("{}_iff", super::instances::recase(last, false));
+            let p = self.m.st_ref().names.prefix(base);
+            let n = self.m.st().names.str(p, &last);
+            (self.review(n, scopes), attr)
+        };
+        let k = self.m.env_get(ind).cloned().ok_or_else(|| crate::meta::Ex::error("unknown constant"))?;
+        if !matches!(k.kind, Kind::Induct { .. }) {
+            return err("mk_iff only applies to inductive declarations");
+        }
+        let f = self.iff_of_inductive(&k, false)?;
+        self.add_handler_const(Const { name, lparams: k.lparams.clone(), ty: f.ty, kind: Kind::Thm { value: f.proof.into(), all: Block::Alone }, unsafe_: false })?;
+        let reference = self.get_ref().clone();
+        self.add_declaration_ranges(name, &reference, &at);
+        Ok(())
+    }
+
+    /// The equivalence of the inductive proposition `k` with its constructors' disjunction, and the disjunction as a
+    /// function of the parameters and indices; `reducing` as the telescope of the type is taken.
+    fn iff_of_inductive(&mut self, k: &Const, reducing: bool) -> R<InductiveIff> {
+        use crate::meta::trace::Class;
+        let Kind::Induct { nparams, ctors, .. } = k.kind.clone() else { unreachable!("an inductive type") };
         let us: Vec<Level> = k.lparams.iter().map(|&p| self.m.st().lv.param(p)).collect();
         let lctx = self.m.lctx();
         let r = (|| {
-            let (fvars, body) = self.m.forall_telescope_reducing(k.ty)?;
+            let (fvars, body) = if reducing { self.m.forall_telescope_reducing(k.ty)? } else { self.m.forall_telescope(k.ty) };
             if !matches!(self.m.st_ref().get(body), E::Sort(l) if l == LevelStore::ZERO) {
                 return err("mk_iff only applies to prop-valued declarations");
             }
             let params = fvars[..nparams as usize].to_vec();
             let idxs = fvars[nparams as usize..].to_vec();
-            let lhs = self.m.st().cnst(ind, &us);
+            let lhs = self.m.st().cnst(k.name, &us);
             let lhs = self.m.st().apps(lhs, &fvars);
             let mut shapes = Vec::new();
             let mut rhss = Vec::new();
@@ -465,23 +523,22 @@ impl<C: Core> Elab<C> {
             let existential = self.m.mk_lambda(&fvars, or_list)?;
             let existential_ty = self.m.infer(existential)?;
             let iff = self.mk_const_app("Iff", &[], &[lhs, or_list]);
-            let thm_ty = self.m.mk_forall(&fvars, iff)?;
-            self.m.trace_data(Class::MkIffOfInductiveProp, crate::md!["Existential form is: ", existential]);
-            self.m.trace_data(Class::MkIffOfInductiveProp, crate::md!["The type of proof of equivalence: ", thm_ty]);
-            let proof = self.iff_of_inductive_proof(&k, &us, &params, lhs, or_list, &shapes)?;
+            let ty = self.m.mk_forall(&fvars, iff)?;
+            if reducing {
+                self.m.trace_data(Class::MkIffOfInductiveProp, crate::md!["Existential form is: ", existential]);
+                self.m.trace_data(Class::MkIffOfInductiveProp, crate::md!["The type of proof of equivalence: ", ty]);
+            }
+            let proof = self.iff_of_inductive_proof(k, &us, &params, lhs, or_list, &shapes)?;
             let proof = self.m.mk_lambda(&fvars, proof)?;
-            Ok((thm_ty, proof, existential_ty, existential))
+            Ok(InductiveIff { ty, proof, existential_ty, existential })
         })();
         self.m.set_lctx(lctx);
-        let (thm_ty, proof, ex_ty, ex) = r?;
-        let proof = self.m.instantiate_mvars(proof);
-        if self.m.st_ref().ex.has_any_mvar(proof) {
+        let mut f = r?;
+        f.proof = self.m.instantiate_mvars(f.proof);
+        if self.m.st_ref().ex.has_any_mvar(f.proof) {
             return err("mk_iff: the equivalence proof has unassigned metavariables");
         }
-        let name = self.m.st().names.str(ind, "existential_equiv");
-        self.add_derived(Const { name, lparams: k.lparams.clone(), ty: thm_ty, kind: Kind::Thm { value: proof.into(), all: Block::Alone }, unsafe_: false }, exported, &[])?;
-        let name = self.m.st().names.str(ind, "existential");
-        self.add_opaque_def(name, k.lparams.clone(), ex_ty, ex, exported)
+        Ok(f)
     }
 
     /// Lean's `mkOpList op empty`: `op x1 (op x2 ...)`, `empty` for none.
