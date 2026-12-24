@@ -998,6 +998,7 @@ fn attributes_of(names: &Names, record: &Record) -> Vec<String> {
         }
         Record::LibEntry { set, .. } => match names.display(*set).to_string().as_str() {
             "Lean.Meta.Symm.symmExt" => one("symm"),
+            "Batteries.Tactic.transExt" => one("trans"),
             "Mathlib.Tactic.GCongr.gcongrExt" => one("gcongr"),
             "Mathlib.Tactic.GCongr.forwardExt" => one("gcongr_forward"),
             _ => one("fun_prop"),

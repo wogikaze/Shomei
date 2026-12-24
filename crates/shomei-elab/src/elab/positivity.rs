@@ -298,7 +298,9 @@ impl<C: Core> Elab<C> {
                 let st = self.m.st_ref();
                 st.names.display(table.names[i as usize]).to_string()
             };
-            r = self.sign_or_else(pt, e, r, |me| me.sign_extension(run, &name, pt, e))?;
+            // The extensions match up to unfolding: a redex is taken as what it reduces to.
+            let reduced = self.m.st().head_beta(e);
+            r = self.sign_or_else(pt, e, r, |me| me.sign_extension(run, &name, pt, reduced))?;
         }
         if pt.order.is_some() {
             r = self.sign_or_else(pt, e, r, |me| me.sign_by_norm_num(pt, e))?;

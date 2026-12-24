@@ -279,6 +279,40 @@ impl TrieRead for Trie {
 
 trait InstTrieVis: TrieRead {
     fn node_vis(&self, m: &mut Meta, n: u32) -> u8;
+    /// Whether the values are indices of instances, of which only the visible ones count.
+    fn instances(&self) -> bool {
+        true
+    }
+}
+
+/// A trie all of whose entries count.
+struct Every<'a>(&'a Trie);
+
+impl TrieRead for Every<'_> {
+    fn vals(&self, n: u32) -> &[u32] {
+        self.0.vals(n)
+    }
+    fn star(&self, n: u32) -> Option<u32> {
+        self.0.star(n)
+    }
+    fn children(&self, n: u32) -> impl Iterator<Item = (Key, u32)> + '_ {
+        self.0.children(n)
+    }
+    fn child(&self, n: u32, k: Key) -> Option<u32> {
+        self.0.child(n, k)
+    }
+    fn is_leaf(&self, n: u32) -> bool {
+        self.0.is_leaf(n)
+    }
+}
+
+impl InstTrieVis for Every<'_> {
+    fn node_vis(&self, _: &mut Meta, _: u32) -> u8 {
+        VIS_SUBTREE | VIS_CHILDREN
+    }
+    fn instances(&self) -> bool {
+        false
+    }
 }
 
 impl InstTrieVis for FlatTrie<'_> {
@@ -2101,6 +2135,20 @@ impl Meta {
         Ok(())
     }
 
+    /// Lean's `getUnify`: the values of the entries that may unify with `e`.
+    pub fn dt_get_unify(&mut self, trie: &Trie, e: Expr) -> R<Vec<u32>> {
+        self.dt_get_unify_vis(&Every(trie), e)
+    }
+
+    /// The values of the node `n`.
+    fn dt_push_vals<Tr: InstTrieVis>(&self, trie: &Tr, n: u32, out: &mut Vec<u32>) {
+        if trie.instances() {
+            self.dt_push_leaf(trie.vals(n), out);
+        } else {
+            out.extend_from_slice(trie.vals(n));
+        }
+    }
+
     /// Candidates of a single instance trie that may unify with `e`, pruned to visible subtrees.
     fn dt_get_unify_vis<Tr: InstTrieVis>(&mut self, trie: &Tr, e: Expr) -> R<Vec<u32>> {
         if trie.node_vis(self, 0) & VIS_SUBTREE == 0 {
@@ -2115,7 +2163,7 @@ impl Meta {
                 return Ok(out);
             }
             if let Some(s) = trie.star(0) {
-                m.dt_push_leaf(trie.vals(s), &mut out);
+                m.dt_push_vals(trie, s, &mut out);
             }
             if let Some(c) = trie.child(0, k) && trie.node_vis(m, c) & VIS_SUBTREE != 0 {
                 let mut todo = args;
@@ -2154,7 +2202,7 @@ impl Meta {
     }
     fn dt_all<Tr: InstTrieVis>(&mut self, trie: &Tr, n: u32, out: &mut Vec<u32>) {
         crate::units::unit(crate::units::Path::Traverse);
-        self.dt_push_leaf(trie.vals(n), out);
+        self.dt_push_vals(trie, n, out);
         if let Some(s) = trie.star(n) && trie.node_vis(self, s) & VIS_SUBTREE != 0 {
             self.dt_all(trie, s, out);
         }
@@ -2215,7 +2263,7 @@ impl Meta {
             return Ok(());
         }
         if todo.is_empty() {
-            self.dt_push_leaf(trie.vals(n), out);
+            self.dt_push_vals(trie, n, out);
             return Ok(());
         }
         if trie.node_vis(self, n) & VIS_CHILDREN == 0 {

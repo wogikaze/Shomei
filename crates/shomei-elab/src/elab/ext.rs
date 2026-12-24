@@ -100,7 +100,7 @@ impl<C: Core> Elab<C> {
 
     /// `applyExtTheoremAt`: the first `@[ext]` theorem for the equation's type, highest priority
     /// first, whose conclusion unifies with the target, applied with every new goal.
-    fn apply_ext_theorem_at(&mut self, g: u32) -> R<Goals> {
+    pub(super) fn apply_ext_theorem_at(&mut self, g: u32) -> R<Goals> {
         let tgt = self.goal_type(g);
         let tgt = self.m.whnf(tgt)?;
         let Some((alpha, _, _)) = self.match_eq(tgt)? else { return err("ext: the target is not an equation") };

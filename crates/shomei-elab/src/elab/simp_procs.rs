@@ -128,6 +128,10 @@ impl<C: Core> Elab<C> {
 
     /// A simproc Shomei does not run, on a term its keys match: passed over when it cannot apply to the term.
     pub(crate) fn lean_meta_simproc(&mut self, h: &LeanSimproc, _ctx: &mut SimpCtx, e: Expr) -> R<Step> {
+        // Mathlib's `existsAndEq` is Shomei's own; `dsimp` does not run it.
+        if self.simproc_name(h.name) == "ExistsAndEq.existsAndEq" {
+            return self.exists_and_eq(e);
+        }
         if self.may_apply(h, e) {
             return Err(unsupported(format!("the simproc `{}`", self.simproc_name(h.name))));
         }
@@ -135,6 +139,9 @@ impl<C: Core> Elab<C> {
     }
 
     pub(crate) fn lean_meta_dsimproc(&mut self, h: &LeanSimproc, ctx: &mut SimpCtx, e: Expr) -> R<Step> {
+        if self.simproc_name(h.name) == "ExistsAndEq.existsAndEq" {
+            return Ok(Step::Continue(None));
+        }
         self.lean_meta_simproc(h, ctx, e)
     }
 

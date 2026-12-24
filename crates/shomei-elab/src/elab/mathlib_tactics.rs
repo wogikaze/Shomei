@@ -207,7 +207,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `elabTermEnsuringType` in a tactic.
-    fn elab_term_ensuring(&mut self, stx: &Syntax, ty: Expr) -> R<Expr> {
+    pub(super) fn elab_term_ensuring(&mut self, stx: &Syntax, ty: Expr) -> R<Expr> {
         let e = self.elab_tactic_term(stx, Some(ty), Postpone::No)?;
         let et = self.m.infer(e)?;
         if !self.m.is_def_eq(et, ty)? {

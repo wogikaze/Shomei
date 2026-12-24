@@ -714,6 +714,7 @@ pub trait Core: 'static {
     /// number of trailing arguments of `e` left out.
     /// Lean's `DiscrTree.getMatch`: the values whose keys match `e`.
     fn dt_get_match<T: crate::meta::discr::TrieRead + ?Sized>(&mut self, trie: &T, e: Expr) -> R<Vec<u32>>;
+    fn dt_get_unify(&mut self, trie: &crate::meta::discr::Trie, e: Expr) -> R<Vec<u32>>;
     fn dt_get_match_with_extra<T: crate::meta::discr::MatchTree + ?Sized>(&mut self, trie: &T, e: Expr) -> R<Vec<(T::Value, u32)>>;
     fn dt_get_match_liberal<T: crate::meta::discr::MatchTree + ?Sized>(&mut self, trie: &T, e: Expr) -> R<Vec<(T::Value, u32)>>;
     /// `DiscrTree.mkPath` for a pattern, with wildcard application arguments when `no_index_at_args`.
@@ -2215,6 +2216,9 @@ impl Core for Meta {
     }
     fn is_constructor_app(&mut self, e: Expr) -> Option<Name> {
         Meta::is_constructor_app(self, e)
+    }
+    fn dt_get_unify(&mut self, trie: &crate::meta::discr::Trie, e: Expr) -> R<Vec<u32>> {
+        Meta::dt_get_unify(self, trie, e)
     }
     fn dt_get_match<T: crate::meta::discr::TrieRead + ?Sized>(&mut self, trie: &T, e: Expr) -> R<Vec<u32>> {
         Meta::dt_get_match(self, trie, e)

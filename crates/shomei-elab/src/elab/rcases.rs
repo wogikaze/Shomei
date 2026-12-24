@@ -296,7 +296,7 @@ impl<C: Core> Elab<C> {
     /// Lean's `RCases.rcases`: the targets elaborated, those that are not variables or are named
     /// `h : e` generalized (`generalizeExceptFVar`, the variable named by its pattern), then the
     /// patterns matched.
-    fn rcases_targets(&mut self, g: u32, tgts: &[(Option<Name>, Syntax)], pat: Pat) -> R<Goals> {
+    pub(super) fn rcases_targets(&mut self, g: u32, tgts: &[(Option<Name>, Syntax)], pat: Pat) -> R<Goals> {
         // Lean's `rcases` runs in one `withSynthesize`: the targets are elaborated, generalized and matched before
         // their pending problems are synthesized (a postponed term in a target is not abstracted from the goal).
         self.with_synthesize(|me| me.rcases_targets_core(g, tgts, pat))

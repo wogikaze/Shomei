@@ -10,3 +10,6 @@ import MTac.GCongr
 import MTac.FunProp
 import MTac.Cases
 import MTac.FieldSimp
+import MTac.Exists
+import MTac.Split
+import MTac.Goals

@@ -119,7 +119,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `mkAppMArgs`: the binders of `f`'s type `t` taken in order until every explicit argument is placed.
-    fn mk_app_m_args(&mut self, f: Expr, t: Expr, xs: &[Expr]) -> R<Outcome> {
+    pub(super) fn mk_app_m_args(&mut self, f: Expr, t: Expr, xs: &[Expr]) -> R<Outcome> {
         let mut t = t;
         let mut args = Vec::new();
         let mut from = Vec::new();

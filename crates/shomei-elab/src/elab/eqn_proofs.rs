@@ -361,7 +361,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `mkArrow`: its binder named by `mkFreshUserName`.
-    fn mk_arrow_fresh(&mut self, a: Expr, b: Expr) -> Expr {
+    pub(super) fn mk_arrow_fresh(&mut self, a: Expr, b: Expr) -> Expr {
         let x = self.fresh_size_of_name("x");
         let b = self.m.st().lift_loose(b, 0, 1);
         self.m.st().pi(x, BI::Default, a, b)

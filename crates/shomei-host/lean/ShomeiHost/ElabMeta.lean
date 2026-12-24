@@ -518,6 +518,10 @@ def emitLibraryEntries (o : MetaOut) (env : Environment) (i : ModuleIdx) : IO Un
   for e in Meta.Symm.symmExt.ext.getModuleEntries env i do
     let (scope, (n, keys)) := scopeOf e
     emit `Lean.Meta.Symm.symmExt n #[] #[] keys scope
+  let trans := `Batteries.Tactic.transExt
+  for e in entriesAt (ScopedEnvExtension.Entry (Name × Array Meta.DiscrTree.Key)) env i trans do
+    let (scope, (n, keys)) := scopeOf e
+    emit trans n #[] #[] keys scope
   let push := `Mathlib.Tactic.Push.pushExt
   for e in entriesAt (ScopedEnvExtension.Entry Meta.SimpTheorem) env i push do
     let (scope, t) := scopeOf e

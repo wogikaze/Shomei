@@ -3727,6 +3727,9 @@ impl<C: Core> Elab<C> {
             // Its unifications are not simp's (`withSimpMetaConfig`): they run in the caller's `zetaDelta`, so a
             // hypothesis about a let variable proves the condition about its value.
             let (on, set) = self.caller_zeta(ctx);
+            // `split_ifs` makes the discharger anew each time: the variables simp has introduced count.
+            let hs = if *use_true { self.m.ctx_fvars(self.m.lctx()) } else { hs.clone() };
+            let use_true = *use_true;
             for &x in hs.iter().rev() {
                 let decl = self.m.fdecl(x);
                 if matches!(decl.kind, crate::meta::LocalKind::AuxDecl(_)) {
@@ -3743,7 +3746,7 @@ impl<C: Core> Elab<C> {
                     return Ok(Some(self.mk_const_app("not_not_intro", &[], &[a, xe])));
                 }
             }
-            if *use_true && self.is_true(prop) {
+            if use_true && self.is_true(prop) {
                 return Ok(Some(self.mk_const_app("True.intro", &[], &[])));
             }
             return Ok(None);
@@ -5008,14 +5011,23 @@ impl<C: Core> Elab<C> {
     /// Lean's `abstractMVars`: the unassigned metavariables of `e` as the binders of `fun xs => e`, each after
     /// those its type mentions; `e` itself when there are none.
     pub(super) fn abstract_expr_mvars(&mut self, e: Expr) -> R<Expr> {
+        let saved = self.m.lctx();
+        let (body, _, xs) = self.mvars_to_locals(e)?;
+        let xs: Vec<Expr> = xs.into_iter().map(|x| self.m.st().fvar(x)).collect();
+        let r = self.m.mk_lambda(&xs, body);
+        self.m.set_lctx(saved);
+        r
+    }
+
+    /// `e` with its unassigned metavariables, which are returned, replaced by new variables of the local context.
+    pub(super) fn mvars_to_locals(&mut self, e: Expr) -> R<(Expr, Vec<Expr>, Vec<u32>)> {
         let e = self.m.instantiate_mvars(e);
         let ms = self.occurring_mvars(e);
         if ms.is_empty() {
-            return Ok(e);
+            return Ok((e, Vec::new(), Vec::new()));
         }
-        let saved = self.m.lctx();
         let mut map: FxHashMap<u32, Expr> = FxHashMap::default();
-        let mut xs = Vec::new();
+        let (mut xs, mut mvars) = (Vec::new(), Vec::new());
         let mut todo: Vec<(u32, bool)> = ms.iter().rev().map(|&m| (m, false)).collect();
         while let Some((m, ready)) = todo.pop() {
             if map.contains_key(&m) {
@@ -5038,12 +5050,11 @@ impl<C: Core> Elab<C> {
             let xn = if user.is_anon() { self.m.n(&format!("x_{}", xs.len())) } else { user };
             let x = self.m.push_local(xn, ty, None, BI::Default, false);
             map.insert(m, x);
+            let E::FVar(x) = self.m.st_ref().get(x) else { unreachable!("a variable") };
             xs.push(x);
+            mvars.push(self.m.st().mvar(m));
         }
-        let body = self.replace_mvars(e, &map);
-        let r = self.m.mk_lambda(&xs, body);
-        self.m.set_lctx(saved);
-        r
+        Ok((self.replace_mvars(e, &map), mvars, xs))
     }
 
     /// The metavariables occurring in the instantiated `e`, left to right. A delayed-assigned one whose pending
