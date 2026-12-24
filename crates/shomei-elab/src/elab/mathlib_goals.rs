@@ -42,6 +42,69 @@ impl<C: Core> Elab<C> {
         if goals.is_empty() { Ok(()) } else { err("unsolved goals") }
     }
 
+    /// Mathlib's `letI` and `haveI`, which run Lean's own and look at the goal for a linter.
+    pub(super) fn tac_let_i(&mut self, stx: &Syntax, kind: &'static str, goals: &mut Goals) -> R<()> {
+        let kind = self.m.st().names.of(kind);
+        let args = vec![stx.arg(0).clone().quoted_at(stx.synth_info()), stx.arg(1), stx.arg(2)];
+        self.eval_tactic(&Syntax::node(kind, args).quoted_at(stx.synth_info()), goals)
+    }
+
+    /// `apply t at h` (`Mathlib/Tactic/ApplyAt.lean`): `h` replaced by what `t` makes of it.
+    pub(super) fn tac_apply_at(&mut self, stx: &Syntax, goals: &mut Goals) -> R<()> {
+        let g = self.main_goal(goals)?;
+        let new = self.with_synthesize(|me| {
+            me.enter_goal(g);
+            let f = me.elab_term_for_apply(&stx.arg(1), Postpone::Yes)?;
+            let name = stx.arg(3).ident_name();
+            let lctx = me.m.lctx();
+            let found = me.m.ctx_fvars(lctx).into_iter().rev().find(|&x| Some(me.m.local_name(lctx, x)) == name);
+            let Some(h) = found else { return err("Identifier not found") };
+            let hx = me.m.st().fvar(h);
+            let want = me.m.infer(hx)?;
+            // `forallMetaTelescopeReducingUntilDefEq`.
+            let mut out = me.m.infer(f)?;
+            let (mut mvs, mut bis) = (Vec::new(), Vec::new());
+            loop {
+                let (ms, bs, rest) = me.meta_telescope(out, 1)?;
+                let &[mv] = &ms[..] else { return err("no parameter of the type of the hypothesis") };
+                mvs.push(mv);
+                bis.extend(bs);
+                out = rest;
+                let ty = me.m.infer(mv)?;
+                if me.m.is_def_eq(ty, want)? {
+                    break;
+                }
+            }
+            for (&mv, &bi) in mvs.iter().zip(&bis) {
+                let id = me.mvar_id(mv);
+                if bi != BI::Inst || me.m.is_assigned(id) {
+                    continue;
+                }
+                let ty = me.m.infer(mv)?;
+                match me.m.synth_instance(ty) {
+                    Ok(Some(inst)) => me.m.assign(id, inst),
+                    Ok(None) => {}
+                    Err(ex) => drop(ex.into_caught().map_err(crate::meta::Runtime::raise)?),
+                }
+            }
+            mvs.pop();
+            let args: Vec<Option<Expr>> = mvs.iter().copied().chain([hx]).map(Some).collect();
+            let proof = me.mk_app_opt_m_term(f, &args)?;
+            let ty = me.m.infer(proof)?;
+            let user = me.m.local_name(lctx, h);
+            let g = me.assert_hyp(g, user, ty, proof)?;
+            let (_, g) = me.intro_n(g, 1, &[], false, true)?;
+            me.enter_goal(g);
+            let g = me.try_clear(g, h);
+            let mut new = vec![g];
+            new.extend(mvs.iter().map(|&m| me.mvar_id(m)));
+            Ok(new)
+        })?;
+        goals.splice(0..1, new);
+        self.prune(goals);
+        Ok(())
+    }
+
     /// `nth_rw cfg n… rules loc` and `nth_rewrite`: `rw cfg (occs := .pos [n, …]) rules loc`.
     pub(super) fn tac_nth_rewrite(&mut self, stx: &Syntax, rfl: bool, goals: &mut Goals) -> R<()> {
         let n = stx.nargs();

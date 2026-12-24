@@ -97,7 +97,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// The value a term of a configuration stands for, when it is a literal.
-    fn config_value(&self, term: &Stx) -> Option<CfgVal> {
+    pub(super) fn config_value(&self, term: &Stx) -> Option<CfgVal> {
         let k = &self.k;
         let kind = term.kind();
         let names = &self.m.st_ref().names;
@@ -156,7 +156,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// One setting on a `simp` configuration.  `None`: a field or a value that is not read here.
-    fn set_simp_field(cfg: &mut SimpCfg, field: &str, value: &CfgVal) -> Option<()> {
+    pub(super) fn set_simp_field(cfg: &mut SimpCfg, field: &str, value: &CfgVal) -> Option<()> {
         let flag = |value: &CfgVal| match value {
             CfgVal::Bool(b) => Some(*b),
             _ => None,

@@ -1,7 +1,7 @@
 //! Syntax trees as literals, for the commands and terms native code builds as Lean code builds them with quotations
 //! (a deriving handler's `elabCommand`). A template is a tree in s-expression form: `(kind arg…)` a node, `"…"` an
 //! atom (Rust string escapes), `` `name `` an identifier, `$x` the tree bound to `x`, and `$x*` the trees bound to
-//! `x` spliced among the node's arguments.
+//! `x` spliced among the node's arguments.  A name with parentheses is in `«»`.
 use super::Elab;
 use crate::core::Core;
 use crate::syntax::{Info, Node, Syntax};
@@ -42,12 +42,15 @@ fn skip_ws(cs: &mut std::iter::Peekable<std::str::Chars>) {
 }
 
 fn word(cs: &mut std::iter::Peekable<std::str::Chars>) -> String {
-    let mut w = String::new();
+    let (mut w, mut quoted) = (String::new(), false);
     while let Some(&c) = cs.peek() {
-        if c.is_whitespace() || c == '(' || c == ')' {
+        if !quoted && (c.is_whitespace() || c == '(' || c == ')') {
             break;
         }
-        w.push(c);
+        match c {
+            '«' | '»' => quoted = c == '«',
+            _ => w.push(c),
+        }
         cs.next();
     }
     w

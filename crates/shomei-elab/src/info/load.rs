@@ -385,8 +385,25 @@ impl Info {
                 self.simprocs.push(SimprocEntry { name: *name, set: *set, post: *post, keys, scope: *scope, module });
             }
             Record::LibEntry { name, set, names: ns, nums, keys: ks, scope } => {
-                let keys = keys(names, &mut self.big_lits, ks);
-                self.lib_entries.push(LibEntry { name: *name, set: *set, names: ns.clone(), nums: nums.clone(), keys, scope: *scope, module });
+                let mut modes = Vec::new();
+                let mut own: Vec<_> = Vec::with_capacity(ks.len());
+                for k in ks {
+                    let mode = match AsRef::<str>::as_ref(k) {
+                        "@unindexed" => super::RuleIndex::Unindexed,
+                        "@target" => super::RuleIndex::Target,
+                        "@hyp" => super::RuleIndex::Hyp,
+                        _ => {
+                            if let Some((_, n)) = modes.last_mut() {
+                                *n += 1;
+                            }
+                            own.push(k.clone());
+                            continue;
+                        }
+                    };
+                    modes.push((mode, 0));
+                }
+                let keys = keys(names, &mut self.big_lits, &own);
+                self.lib_entries.push(LibEntry { name: *name, set: *set, names: ns.clone(), nums: nums.clone(), keys, modes, scope: *scope, module });
             }
             Record::Instance { name, class, priority, synth_order, scope, keys: ks } => {
                 let e = InstEntry {

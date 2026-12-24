@@ -2409,7 +2409,7 @@ impl<C: Core> Elab<C> {
         let dsimp_args = lemma_args(self, &["Vector.size"]);
         let field = Syntax::ident(self.m.n("zetaDelta"));
         let config = Syntax::node(self.k.pos_config_item, vec![Syntax::atom("+"), field]);
-        let config = Syntax::node(self.k.null, vec![Syntax::node(self.k.null, vec![Syntax::node(self.k.null, vec![config])])]);
+        let config = Syntax::node(self.k.opt_config, vec![Syntax::node(self.k.null, vec![config])]);
         let only = Syntax::node(self.k.null, vec![Syntax::atom("only")]);
         let dsimp = Syntax::node(self.k.tactic_dsimp, vec![Syntax::atom("dsimp"), config, none.clone(), only.clone(), dsimp_args, loc.clone()]);
         let _ = self.backtracking(&mut main, |me, gs| me.tac_dsimp(&dsimp, gs))?;

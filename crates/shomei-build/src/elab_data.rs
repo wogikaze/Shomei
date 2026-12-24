@@ -62,11 +62,17 @@ pub fn open(pack: &Path, info: &PackInfo) -> Result<Info> {
     let stamp = crate::pack_build::manifest_field(info, "elabData")
         .and_then(|s| u64::from_str_radix(&s, 16).ok())
         .ok_or_else(|| HostError(format!("{}: the pack records no elaboration data", pack.display())))?;
-    Info::try_read(&dir, stamp).ok_or_else(|| HostError(format!("{}: the elaboration data is missing or of another pack", dir.display())))
+    Info::try_read(&dir, stamp).map_err(|e| HostError(format!("{}: the elaboration data is missing or of another pack: {e}", dir.display())))
 }
 
-/// Whether the data of the pack at `pack` is there.
+/// Whether the data of the pack at `pack` is there, in the layout of this version.
 pub fn is_present(pack: &Path, info: &PackInfo) -> bool {
+    use std::io::Read;
     let dir = dir_of(pack);
-    crate::pack_build::manifest_field(info, "elabData").is_some() && ["elab.bin", "inst.bin", "simp.bin"].iter().all(|f| dir.join(f).is_file())
+    let mut header = [0; 16];
+    let read = std::fs::File::open(dir.join("elab.bin")).and_then(|mut f| f.read_exact(&mut header));
+    crate::pack_build::manifest_field(info, "elabData").is_some()
+        && ["inst.bin", "simp.bin"].iter().all(|f| dir.join(f).is_file())
+        && read.is_ok()
+        && header[8..] == shomei_elab::info::schema().to_le_bytes()
 }

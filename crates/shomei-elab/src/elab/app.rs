@@ -98,7 +98,7 @@ pub(crate) struct CommandElabSnapshot {
 pub struct ElabSaved<C: Core> {
     meta: C::Saved,
     messages: super::log::MessageLog,
-    env: EnvSaved,
+    pub(super) env: EnvSaved,
     pending: super::Pending,
     level_errors: super::level_errors::LevelErrors,
     synth: super::Synth,

@@ -1832,8 +1832,26 @@ pub struct LibEntry {
     pub names: Vec<Name>,
     pub nums: Vec<u32>,
     pub keys: Vec<crate::meta::discr::Key>,
+    /// For a rule of `aesop`: how it is found, each with the number of `keys` that are its own.
+    pub modes: Vec<(RuleIndex, u32)>,
     pub scope: Option<Name>,
     pub module: u32,
+}
+
+/// `Aesop.IndexingMode`.
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub enum RuleIndex {
+    Unindexed,
+    Target,
+    Hyp,
+}
+
+impl LibEntry {
+    /// The ways a rule of `aesop` is found, with their keys.
+    pub fn modes(&self) -> Vec<(RuleIndex, Vec<crate::meta::discr::Key>)> {
+        let mut keys = self.keys.iter().cloned();
+        self.modes.iter().map(|&(mode, n)| (mode, keys.by_ref().take(n as usize).collect())).collect()
+    }
 }
 
 /// An entry a module adds to the environment, for its own declarations or imported ones: a declaration sees it
@@ -2134,8 +2152,8 @@ impl Info {
         flat::read_elab(dir, stamp, SCHEMA)
     }
     /// Fallibly load and deeply validate `elab.bin`, `simp.bin`, and `inst.bin` in `dir` against `(stamp, SCHEMA)`.
-    pub fn try_read(dir: &std::path::Path, stamp: u64) -> Option<Info> {
-        flat::try_read_elab(dir, stamp, SCHEMA, true).ok()
+    pub fn try_read(dir: &std::path::Path, stamp: u64) -> Result<Info, String> {
+        flat::try_read_elab(dir, stamp, SCHEMA, true)
     }
     pub fn red(&self, n: Name) -> Red {
         self.red.lookup(n)

@@ -63,6 +63,13 @@ impl<K: LeanHash + Eq, V> LeanMap<K, V> {
             self.insert(x, v);
         }
     }
+    /// `erase`.
+    pub fn remove(&mut self, x: &K) {
+        let i = self.index(x);
+        let before = self.buckets[i].len();
+        self.buckets[i].retain(|(k, _)| k != x);
+        self.size -= before - self.buckets[i].len();
+    }
     /// The entries in Lean's iteration order.
     pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
         self.buckets.iter().flat_map(|b| b.iter().rev().map(|(k, v)| (k, v)))

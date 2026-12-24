@@ -83,6 +83,7 @@ impl<C: Core> Elab<C> {
             return None;
         }
         Some(match self.kind_name(stx).as_str() {
+            "Lean.Parser.Term.structInst" if shown.contains("Mathlib_Tactic_Spread") => Ok(self.expand_spread(stx)),
             "BigOperators.bigsum" => self.big_operator(stx, "Finset.sum", "0"),
             "BigOperators.bigprod" => self.big_operator(stx, "Finset.prod", "1"),
             "Mathlib.Notation3.termExpand_binders%(_=>_)_,_" => self.expand_binders(stx),
@@ -95,6 +96,82 @@ impl<C: Core> Elab<C> {
             "Matrix.matrixNotation" | "Matrix.matrixNotationRx0" | "Matrix.matrixNotation0xC" => self.matrix_notation(stx),
             _ => return None,
         })
+    }
+
+    /// Mathlib's rule for structure instances (`Mathlib/Tactic/Spread.lean`): the fields `__ := e` of an instance
+    /// whose fields are all of the form `name := e` become sources, each bound by `let_impl_detail`.
+    fn expand_spread(&mut self, stx: &Syntax) -> Option<Syntax> {
+        let underscores = self.m.n("__");
+        let list = stx.arg(2).arg(0);
+        if !stx.arg(3).arg(0).is_missing() && stx.arg(3).arg(0).nargs() > 0 {
+            return None;
+        }
+        let (mut spreads, mut fields) = (Vec::new(), Vec::new());
+        for field in list.args().iter().step_by(2) {
+            // `structInstField| $name:ident := $arg`.
+            let (lval, rest) = (field.arg(0), field.arg(1));
+            let def = rest.arg(2);
+            let plain = lval.arg(0).is_ident()
+                && lval.arg(1).nargs() == 0
+                && rest.arg(0).nargs() == 0
+                && rest.arg(1).nargs() == 0
+                && self.kind_name(&def) == "Lean.Parser.Term.structInstFieldDef"
+                && def.arg(1).nargs() == 0;
+            if !plain {
+                return None;
+            }
+            let name = lval.arg(0).ident_name().expect("an identifier");
+            if self.m.st_ref().names.erase_macro_scopes(name) == underscores {
+                spreads.push(def.arg(2));
+            } else {
+                fields.push(field.clone());
+            }
+        }
+        if spreads.is_empty() {
+            return None;
+        }
+        let comma = || Syntax::atom(",");
+        let separated = |xs: Vec<Syntax>| xs.into_iter().enumerate().flat_map(|(i, x)| (i > 0).then(comma).into_iter().chain([x])).collect::<Vec<_>>();
+        let scope = self.fresh_macro_scope();
+        let base = self.m.n("__spread");
+        let ids: Vec<Name> = (0..spreads.len())
+            .map(|i| {
+                let n = self.m.st().names.num(base, i as u64);
+                self.add_scope(n, scope)
+            })
+            .collect();
+        let mut sources: Vec<Syntax> = stx.arg(1).arg(0).args().iter().step_by(2).cloned().collect();
+        sources.extend(ids.iter().map(|&n| Syntax::ident(n)));
+        let binds = [("sources", Bind::Many(separated(sources))), ("fields", Bind::Many(separated(fields))), ("ty", Bind::One(stx.arg(4)))];
+        let mut body = self.stx(
+            r#"(Lean.Parser.Term.structInst "{" (null (null $sources*) "with") (Lean.Parser.Term.structInstFields (null $fields*)) (Lean.Parser.Term.optEllipsis (null)) $ty "}")"#,
+            &binds,
+        );
+        for (id, val) in ids.into_iter().zip(spreads).rev() {
+            let binds = [("id", Bind::One(Syntax::ident(id))), ("val", Bind::One(val)), ("body", Bind::One(body))];
+            body = self.stx(r#"(letImplDetailStx "let_impl_detail " $id " := " $val "; " $body)"#, &binds);
+        }
+        Some(body)
+    }
+
+    /// `let_impl_detail x := v; b`: a `let` whose variable is a local instance if it is one, and an implementation
+    /// detail in `b`.
+    fn elab_let_impl_detail(&mut self, stx: &Syntax, expected: Option<Expr>) -> R<Expr> {
+        let (id, val, body) = (stx.arg(1), stx.arg(3), stx.arg(5));
+        let val = self.elab(&val, None)?;
+        let ty = self.m.infer(val)?;
+        let lctx = self.m.lctx();
+        let r = (|| {
+            let x = self.m.push_binder(id.ident_name().expect("an identifier"), ty, Some(val), BI::Default, false);
+            self.add_local_var_info(&id, x);
+            let xid = self.m.fvar_id(x);
+            self.m.set_local_kind(xid, crate::meta::LocalKind::ImplDetail);
+            let b = self.elab_ensuring(&body, expected)?;
+            let b = self.m.instantiate_mvars(b);
+            self.m.mk_let_fvars(&[xid], b, false)
+        })();
+        self.m.set_lctx(lctx);
+        r
     }
 
     /// `processBigOpBinder`: the pattern and the finset of a binder.  Its quotations are not hygienic.
@@ -306,6 +383,7 @@ impl<C: Core> Elab<C> {
             return Some(self.set_or_order_notation(stx, expected, rel, (order, order_class), (set, set_class)));
         }
         Some(match kind {
+            "letImplDetailStx" => self.elab_let_impl_detail(stx, expected),
             "finsetStx" => self.elab_finset_of(stx, expected),
             "Mathlib.Meta.setBuilder" => self.elab_set_builder(stx, expected),
             "Filter.eventuallyEqStx" => self.elab_eventually(stx, expected, "Filter.EventuallyEqSet", "Filter.EventuallyEq"),

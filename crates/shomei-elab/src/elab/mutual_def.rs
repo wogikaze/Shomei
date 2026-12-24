@@ -267,7 +267,6 @@ impl<C: Core> Elab<C> {
             binder_ids.push(ids);
             let mut ty = ty;
             let bfvars = self.add_auto_bound_inferring_names(autos, bfvars, std::slice::from_mut(&mut ty))?;
-            let ty = self.m.instantiate_mvars(ty);
             let header = self.m.mk_forall(&bfvars, ty)?;
             let header = self.m.instantiate_mvars(header);
             if ty_stx.is_some() {

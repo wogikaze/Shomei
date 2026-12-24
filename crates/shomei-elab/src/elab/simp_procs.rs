@@ -17,8 +17,9 @@ use crate::core::Core;
 use crate::expr::{E, Expr};
 use crate::meta::R;
 use crate::name::Name;
-use num_bigint::BigUint;
-use num_traits::{One, ToPrimitive};
+use num_bigint::{BigInt, BigUint};
+use num_integer::Integer;
+use num_traits::{One, Signed, ToPrimitive, Zero};
 use std::hash::{Hash, Hasher};
 
 /// Whether Shomei runs the simproc `name` (as displayed, without what a macro added to it) itself.
@@ -127,10 +128,17 @@ impl<C: Core> Elab<C> {
     }
 
     /// A simproc Shomei does not run, on a term its keys match: passed over when it cannot apply to the term.
-    pub(crate) fn lean_meta_simproc(&mut self, h: &LeanSimproc, _ctx: &mut SimpCtx, e: Expr) -> R<Step> {
+    pub(crate) fn lean_meta_simproc(&mut self, h: &LeanSimproc, ctx: &mut SimpCtx, e: Expr) -> R<Step> {
         // Mathlib's `existsAndEq` is Shomei's own; `dsimp` does not run it.
         if self.simproc_name(h.name) == "ExistsAndEq.existsAndEq" {
             return self.exists_and_eq(e);
+        }
+        if self.simproc_name(h.name) == "Matrix.cons_val" {
+            return self.matrix_cons_val(e);
+        }
+        let shown = self.simproc_name(h.name);
+        if super::width_procs::is_width_proc(&shown) {
+            return self.width_proc(&shown, ctx, e);
         }
         if self.may_apply(h, e) {
             return Err(unsupported(format!("the simproc `{}`", self.simproc_name(h.name))));
@@ -143,6 +151,85 @@ impl<C: Core> Elab<C> {
             return Ok(Step::Continue(None));
         }
         self.lean_meta_simproc(h, ctx, e)
+    }
+
+    /// Mathlib's `Matrix.cons_val` (`Mathlib/Data/Fin/VecNotation.lean`): the entry of `![a, b, …] i` at a literal.
+    fn matrix_cons_val(&mut self, e: Expr) -> R<Step> {
+        fn cons<C: Core>(me: &mut Elab<C>, e: Expr) -> R<Option<Vec<Expr>>> {
+            let e = me.m.whnf_r(e)?;
+            let (head, args) = me.head_name_args(e);
+            Ok((head == "Matrix.vecCons").then_some(args))
+        }
+        let pass = Ok(Step::Continue(None));
+        let Some(args) = cons(self, e)? else { return pass };
+        let &[_, n, x, xs, i] = &args[..] else { return pass };
+        let Some(i) = self.int_numeral(i) else { return pass };
+        // `matchVecConsPrefix`.
+        let (mut elems, mut tail_len, mut tail) = (vec![x], n, xs);
+        while let Some(args) = cons(self, tail)? {
+            let &[_, n, x, xs] = &args[..] else { break };
+            elems.push(x);
+            (tail_len, tail) = (n, xs);
+        }
+        let len = self.whnf_d(tail_len)?;
+        let (known, variadic, tail_len) = if let Some(v) = self.raw_nat_lit(len) {
+            (v, false, self.of_nat_nat(len))
+        } else if let Some((base, offset)) = self.is_offset(len)? {
+            let k = self.m.st().nat_lit(offset);
+            let k = self.of_nat_nat(k);
+            let nat = self.mk_const_app("Nat", &[], &[]);
+            let inst = self.mk_const_app("instAddNat", &[], &[]);
+            let zero = crate::level::LevelStore::ZERO;
+            let inst = self.mk_const_app("instHAdd", &[zero], &[nat, inst]);
+            (BigUint::from(offset), true, self.mk_const_app("HAdd.hAdd", &[zero, zero, zero], &[nat, nat, nat, inst, base, k]))
+        } else {
+            (BigUint::default(), true, tail_len)
+        };
+        let total = BigInt::from(known + BigUint::from(elems.len()));
+        let at = if variadic {
+            if i.is_negative() || i >= total {
+                return pass;
+            }
+            i
+        } else {
+            i.mod_floor(&total)
+        };
+        let at = at.magnitude().clone();
+        if at < BigUint::from(elems.len()) {
+            let found = elems[at.to_usize().expect("an index below a length")];
+            return Ok(Step::Continue(Some(SRes::same(found))));
+        }
+        let zero = crate::level::LevelStore::ZERO;
+        let nat = self.mk_const_app("Nat", &[], &[]);
+        let inst = self.mk_const_app("Nat.instMulZeroClass", &[], &[]);
+        let inst = self.mk_const_app("MulZeroClass.toZero", &[zero], &[nat, inst]);
+        let ne_zero = self.mk_const_app("NeZero", &[zero], &[nat, inst, tail_len]);
+        let Some(ne_zero) = self.m.synth_instance(ne_zero)? else { return crate::meta::err("failed to synthesize") };
+        let lit = self.m.mk_nat_big(at - BigUint::from(elems.len()));
+        let fin = self.mk_const_app("Fin", &[], &[tail_len]);
+        let inst = self.mk_const_app("Fin.instOfNat", &[], &[tail_len, ne_zero, lit]);
+        let index = self.mk_const_app("OfNat.ofNat", &[zero], &[fin, lit, inst]);
+        Ok(Step::Continue(Some(SRes::same(self.m.st().app(tail, index)))))
+    }
+
+    /// The numeral of a raw literal of `Nat`.
+    fn of_nat_nat(&mut self, lit: Expr) -> Expr {
+        let nat = self.mk_const_app("Nat", &[], &[]);
+        let inst = self.mk_const_app("instOfNatNat", &[], &[lit]);
+        self.mk_const_app("OfNat.ofNat", &[crate::level::LevelStore::ZERO], &[nat, lit, inst])
+    }
+
+    /// `Expr.int?`: a numeral, or the negation of a positive one, of any type.
+    fn int_numeral(&self, e: Expr) -> Option<BigInt> {
+        let nat = |e: Expr| {
+            let (head, a) = self.head_name_args(e);
+            if head == "OfNat.ofNat" && a.len() == 3 { self.raw_nat_lit(a[1]) } else { None }
+        };
+        let (head, a) = self.head_name_args(e);
+        if head == "Neg.neg" && a.len() == 3 {
+            return nat(a[2]).filter(|n| !n.is_zero()).map(|n| -BigInt::from(n));
+        }
+        nat(e).map(BigInt::from)
     }
 
     /// Whether the simproc `h`, which Shomei does not run, could apply to `e`.  One of Lean's own on the literals
@@ -238,14 +325,7 @@ impl<C: Core> Elab<C> {
             if m < n {
                 return done(e);
             }
-            // `toExpr`: `OfNat.ofNat (Fin n) v (Fin.instOfNat n (Nat.instNeZeroSucc (n - 1)) v)`.
-            let raw = self.m.mk_nat_big(&m % &n);
-            let size = self.nat_expr(n.clone());
-            let fin = self.mk_const_app("Fin", &[], &[size]);
-            let pred = self.nat_expr(n - 1u32);
-            let nonzero = self.mk_const_app("Nat.instNeZeroSucc", &[], &[pred]);
-            let inst = self.mk_const_app("Fin.instOfNat", &[], &[size, nonzero, raw]);
-            return done(self.mk_const_app("OfNat.ofNat", &[crate::level::LevelStore::ZERO], &[fin, raw, inst]));
+            return done(self.fin_expr(n.clone(), m % n));
         }
         let Some(width) = n.to_usize() else { return Ok(None) };
         let value = self.nat_expr(m % (BigUint::one() << width));

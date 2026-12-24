@@ -55,6 +55,7 @@ mod linarith;
 mod mathlib_tactics;
 mod fun_prop;
 mod abel;
+mod aesop;
 mod exists_eq;
 mod linear_combination;
 mod search;
@@ -95,6 +96,7 @@ pub mod simp_args;
 pub mod simp_attr;
 pub mod simp_lit;
 mod simp_procs;
+mod width_procs;
 pub mod simp_stats;
 pub mod size_of;
 pub mod split;
@@ -731,6 +733,8 @@ pub struct Elab<C: Core> {
     pub(in crate::elab) norm_nums: [Option<std::rc::Rc<norm_num::NormNums>>; 2],
     /// The tables of `Elab::lib_table`, by the extension.
     pub(in crate::elab) lib_tables: rustc_hash::FxHashMap<Name, std::rc::Rc<norm_num::LibTable>>,
+    /// The rule sets of `aesop`, by the entries that make them.
+    pub(in crate::elab) aesop_sets: aesop::RuleSets,
     /// The keys `fun_prop` finds a theorem by, on a morphism or from one property to another.
     pub(in crate::elab) fun_prop_keys: rustc_hash::FxHashMap<Name, std::rc::Rc<Vec<Vec<fun_prop::RKey>>>>,
     pub(in crate::elab) inst_paths: rustc_hash::FxHashMap<(&'static str, &'static str), std::rc::Rc<[Name]>>,
@@ -1173,6 +1177,7 @@ impl<C: Core> Elab<C> {
             simproc_tables: Default::default(),
             norm_nums: [None, None],
             lib_tables: Default::default(),
+            aesop_sets: Default::default(),
             fun_prop_keys: Default::default(),
             inst_paths: Default::default(),
             extra_mod_uses_of: Default::default(),
@@ -2273,8 +2278,10 @@ impl<C: Core> Elab<C> {
             self.fresh_macro_scope();
             return Ok(None);
         }
-        if let Some(result) = self.lean_meta_expand_dependency_macro(stx) {
-            return result;
+        // Where no macro of a dependency takes the syntax, Lean's own of the kind are next.
+        match self.lean_meta_expand_dependency_macro(stx) {
+            None | Some(Ok(None)) => {}
+            Some(result) => return result,
         }
 
         // A builtin macro that rewrites a binder or a show term must surround elaboration
@@ -3121,7 +3128,7 @@ impl<C: Core> Elab<C> {
             _ => {}
         }
     }
-    fn level_mvars_of(&self, l: Level, out: &mut Vec<u32>) {
+    pub(in crate::elab) fn level_mvars_of(&self, l: Level, out: &mut Vec<u32>) {
         use crate::level::LNode;
         match self.m.st_ref().lv.get(l) {
             LNode::MVar(m) => {

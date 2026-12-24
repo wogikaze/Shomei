@@ -514,7 +514,7 @@ impl<C: Core> Elab<C> {
 
     /// Lean's `getBitVecValue?`: `BitVec.ofNat w k`, `BitVec.ofNatLT w k _` or `OfNat.ofNat (BitVec w) k _` with `w`
     /// reducing to a literal, as `(w, k mod 2^w)`.
-    fn bitvec_value(&mut self, e: Expr) -> R<Option<(u64, u64)>> {
+    pub(super) fn bitvec_value(&mut self, e: Expr) -> R<Option<(u64, u64)>> {
         let e = self.m.st().strip_mdata(e);
         let (f, args) = self.m.st_ref().app_args(e);
         let head = self.m.st_ref().const_name(f);
@@ -532,7 +532,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// Lean's `getCharValue?`: `Char.ofNat n`.
-    fn char_value(&mut self, e: Expr) -> R<Option<u64>> {
+    pub(super) fn char_value(&mut self, e: Expr) -> R<Option<u64>> {
         let e = self.m.st().strip_mdata(e);
         let (f, args) = self.m.st_ref().app_args(e);
         let c = self.m.n("Char.ofNat");
@@ -543,7 +543,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// Lean's `getUIntNValue?`: `OfNat.ofNat UIntN k _`, with the type's name.
-    fn uint_value(&mut self, e: Expr) -> R<Option<(&'static str, u64)>> {
+    pub(super) fn uint_value(&mut self, e: Expr) -> R<Option<(&'static str, u64)>> {
         for t in ["UInt8", "UInt16", "UInt32", "UInt64"] {
             if let Some((n, _)) = self.of_nat_lit_value(e, t)? {
                 return Ok(Some((t, n)));

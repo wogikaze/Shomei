@@ -632,6 +632,8 @@ pub trait Core: 'static {
     fn unfold_definition_any(&mut self, e: Expr) -> R<Option<Expr>>;
     /// Lean's `reduceMatcher?`.
     fn reduce_matcher(&mut self, e: Expr) -> R<crate::meta::whnf::Matcher>;
+    /// The expression of Lean's `abstractMVars`.
+    fn abstract_mvars_expr(&mut self, e: Expr) -> R<Expr>;
     /// Lean's `reduceRecMatcher?`, one matcher, recursor, quotient or auxiliary recursor step.
     fn reduce_rec_matcher(&mut self, e: Expr) -> R<Option<Expr>>;
     fn infer(&mut self, e: Expr) -> R<Expr>;
@@ -2074,6 +2076,9 @@ impl Core for Meta {
     }
     fn unfold_definition_any(&mut self, e: Expr) -> R<Option<Expr>> {
         Meta::unfold_definition_any(self, e)
+    }
+    fn abstract_mvars_expr(&mut self, e: Expr) -> R<Expr> {
+        Ok(Meta::abstract_mvars(self, e)?.expr)
     }
     fn reduce_matcher(&mut self, e: Expr) -> R<crate::meta::whnf::Matcher> {
         Meta::reduce_matcher(self, e)

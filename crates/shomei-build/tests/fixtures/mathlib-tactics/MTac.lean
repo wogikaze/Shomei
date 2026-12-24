@@ -4,6 +4,7 @@ import MTac.Ring
 import MTac.Linarith
 import MTac.Positivity
 import MTac.Small
+import MTac.Literals
 import MTac.Convert
 import MTac.Notation
 import MTac.GCongr
@@ -15,3 +16,4 @@ import MTac.Split
 import MTac.Goals
 import MTac.Linear
 import MTac.GRewrite
+import MTac.Aesop

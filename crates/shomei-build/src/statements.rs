@@ -1001,6 +1001,7 @@ fn attributes_of(names: &Names, record: &Record) -> Vec<String> {
             "Batteries.Tactic.transExt" => one("trans"),
             "Mathlib.Tactic.GCongr.gcongrExt" => one("gcongr"),
             "Mathlib.Tactic.GCongr.forwardExt" => one("gcongr_forward"),
+            set if set.starts_with("Aesop.ruleSet.") => ["aesop", "bound", "bound_forward", "measurability", "continuity"].map(str::to_string).to_vec(),
             _ => one("fun_prop"),
         },
         Record::SimpThm { set, .. } | Record::SimpUnfold { set, .. } | Record::SimpUnfoldThms { set, .. } => one(&names.display(*set)),

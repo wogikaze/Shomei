@@ -45,7 +45,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// Lean's `getIntValue?`: `OfNat.ofNat Int n _` or its `Neg.neg`.
-    fn lit_int(&self, e: Expr) -> Option<BigInt> {
+    pub(super) fn lit_int(&self, e: Expr) -> Option<BigInt> {
         let k = self.m.k();
         if let Some(n) = self.of_nat_lit(e, k.int) {
             return Some(BigInt::from(n));
@@ -82,7 +82,7 @@ impl<C: Core> Elab<C> {
         }
     }
 
-    fn bool_expr(&mut self, b: bool) -> Expr {
+    pub(super) fn bool_expr(&mut self, b: bool) -> Expr {
         self.mk_const_app(if b { "Bool.true" } else { "Bool.false" }, &[], &[])
     }
 
@@ -327,7 +327,11 @@ impl<C: Core> Elab<C> {
         } else {
             return Ok(None);
         };
-        // Lean's `evalPropStep`: `eq_true_of_decide p inst rfl` or `eq_false_of_decide p inst rfl`.
+        self.eval_prop(e, result)
+    }
+
+    /// Lean's `evalPropStep`: `eq_true_of_decide p inst rfl` or `eq_false_of_decide p inst rfl`.
+    pub(super) fn eval_prop(&mut self, e: Expr, result: bool) -> R<Option<SRes>> {
         let dec = self.mk_const_app("Decidable", &[], &[e]);
         let Some(inst) = self.m.synth_instance(dec)? else { return Ok(None) };
         let b = self.bool_expr(result);
@@ -924,6 +928,71 @@ impl<C: Core> Elab<C> {
         st.mk(E::Str(i))
     }
 
+    /// `toExpr` of a list of characters.
+    fn chars_expr(&mut self, chars: &[char]) -> Expr {
+        let char_ty = self.mk_const_app("Char", &[], &[]);
+        let mut list = self.mk_const_app("List.nil", &[LevelStore::ZERO], &[char_ty]);
+        for &c in chars.iter().rev() {
+            let c = self.char_expr(c as u32);
+            list = self.mk_const_app("List.cons", &[LevelStore::ZERO], &[char_ty, c, list]);
+        }
+        list
+    }
+
+    /// Lean's `mkStringLitNeProof`: `x ≠ y` for two different literals, from the lists of their characters: by the
+    /// first place where they differ, or, when one starts with the other, by what is left of the longer one.
+    fn string_ne_proof(&mut self, x: &str, y: &str) -> Expr {
+        let (x, y): (Vec<char>, Vec<char>) = (x.chars().collect(), y.chars().collect());
+        let (lx, ly) = (self.chars_expr(&x), self.chars_expr(&y));
+        let zero = LevelStore::ZERO;
+        let one = self.m.st().lv.succ(zero);
+        let char_ty = self.mk_const_app("Char", &[], &[]);
+        let list_ty = self.mk_const_app("List", &[zero], &[char_ty]);
+        let shorter = x.len().min(y.len());
+        let differ = (0..shorter).find(|&i| x[i] != y[i]);
+        let at = self.nat_expr(BigUint::from(differ.unwrap_or(shorter)));
+        let of = |me: &mut Self, l: Expr| match differ {
+            Some(_) => {
+                let inst = me.mk_const_app("Char.instInhabited", &[], &[]);
+                let c = me.mk_const_app("List.get!Internal", &[zero], &[char_ty, inst, l, at]);
+                me.mk_const_app("Char.toNat", &[], &[c])
+            }
+            None => me.mk_const_app("List.drop", &[zero], &[char_ty, at, l]),
+        };
+        let var = self.m.st().bvar(0);
+        let body = of(self, var);
+        let name = self.m.n("l");
+        let f = self.m.st().lam(name, crate::expr::BI::Default, list_ty, body);
+        let (px, py) = (of(self, lx), of(self, ly));
+        let to = if differ.is_some() { self.mk_const_app("Nat", &[], &[]) } else { list_ty };
+        let ne = if differ.is_some() {
+            let bool_ty = self.mk_const_app("Bool", &[], &[]);
+            let no = self.bool_expr(false);
+            let refl = self.mk_const_app("Eq.refl", &[one], &[bool_ty, no]);
+            self.mk_const_app("Nat.ne_of_beq_eq_false", &[], &[px, py, refl])
+        } else {
+            let rest = if x.len() <= y.len() { &y[shorter..] } else { &x[shorter..] };
+            let (head, tail) = (self.char_expr(rest[0] as u32), self.chars_expr(&rest[1..]));
+            let ne = self.mk_const_app("List.cons_ne_nil", &[zero], &[char_ty, head, tail]);
+            if x.len() <= y.len() {
+                let cons = self.mk_const_app("List.cons", &[zero], &[char_ty, head, tail]);
+                let nil = self.mk_const_app("List.nil", &[zero], &[char_ty]);
+                self.mk_const_app("Ne.symm", &[one], &[list_ty, cons, nil, ne])
+            } else {
+                ne
+            }
+        };
+        let list_eq = self.mk_const_app("Eq", &[one], &[list_ty, lx, ly]);
+        let image_eq = self.mk_const_app("Eq", &[one], &[to, px, py]);
+        let congr = self.mk_const_app("congrArg", &[one, one], &[list_ty, to, lx, ly, f]);
+        let lists = self.mk_const_app("mt", &[], &[list_eq, image_eq, congr, ne]);
+        let string = self.mk_const_app("String", &[], &[]);
+        let (sx, sy) = (self.mk_const_app("String.ofList", &[], &[lx]), self.mk_const_app("String.ofList", &[], &[ly]));
+        let string_eq = self.mk_const_app("Eq", &[one], &[string, sx, sy]);
+        let injective = self.mk_const_app("String.ofList_injective", &[], &[lx, ly]);
+        self.mk_const_app("mt", &[], &[string_eq, list_eq, injective, lists])
+    }
+
     /// The `dsimproc`s of `Char` and `String` on `e` that run after its parts are simplified.
     pub(super) fn text_dsimproc(&mut self, ctx: &SimpCtx, e: Expr) -> Option<Expr> {
         let (f, a) = {
@@ -1024,13 +1093,8 @@ impl<C: Core> Elab<C> {
             }
             ("String.toList", 1) if self.simproc_on(ctx, "String.reduceToList") => {
                 let s = self.lit_str(a[0])?;
-                let char_ty = self.mk_const_app("Char", &[], &[]);
-                let mut list = self.mk_const_app("List.nil", &[LevelStore::ZERO], &[char_ty]);
-                for c in s.chars().rev() {
-                    let c = self.char_expr(c as u32);
-                    list = self.mk_const_app("List.cons", &[LevelStore::ZERO], &[char_ty, c, list]);
-                }
-                Some(list)
+                let chars: Vec<char> = s.chars().collect();
+                Some(self.chars_expr(&chars))
             }
             ("String.push", 2) if self.simproc_on(ctx, "String.reducePush") => {
                 let mut s = self.lit_str(a[0])?;
@@ -1046,7 +1110,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// The comparison `simproc`s of `Char` and `String` literals: `True` or `False` (`evalPropStep`, and for an
-    /// equation of strings `evalEqPropStep`).  An unsupported error where Lean's proof is one Shomei does not make.
+    /// equation of strings `evalEqPropStep`).
     pub(super) fn text_simproc(&mut self, ctx: &SimpCtx, e: Expr) -> R<Option<SRes>> {
         let (f, a) = {
             let (f, a) = self.m.st_ref().app_args(e);
@@ -1083,28 +1147,28 @@ impl<C: Core> Elab<C> {
             _ => ordering != Equal,
         };
         if ty == "String" {
-            // An equation of two equal literals is `eq_true rfl`.  The others Lean proves from the lists of the
-            // characters (`mkStringLitNeProof`) or by evaluating the comparison, which Shomei does not do here.
-            if op == "Eq" && result {
+            // `evalEqPropStep` and `evalNePropStep`; the order is `evalPropStep`'s.
+            if matches!(op, "Eq" | "Ne") {
                 let string = self.mk_const_app("String", &[], &[]);
                 let one = self.m.st().lv.succ(LevelStore::ZERO);
-                let refl = self.mk_const_app("Eq.refl", &[one], &[string, x]);
-                let proof = self.mk_const_app("eq_true", &[], &[e, refl]);
-                let tru = self.mk_const_app("True", &[], &[]);
-                return Ok(Some(SRes::new(tru, Some(proof))));
+                let equal = ordering == Equal;
+                let proof = if !equal {
+                    let (x, y) = (self.lit_str(x).unwrap_or_default(), self.lit_str(y).unwrap_or_default());
+                    self.string_ne_proof(&x, &y)
+                } else {
+                    let refl = self.mk_const_app("Eq.refl", &[one], &[string, x]);
+                    if op == "Eq" {
+                        refl
+                    } else {
+                        let eq = self.mk_const_app("Eq", &[one], &[string, x, x]);
+                        self.mk_const_app("not_not_intro", &[], &[eq, refl])
+                    }
+                };
+                let proof = self.mk_const_app(if result { "eq_true" } else { "eq_false" }, &[], &[e, proof]);
+                let r = self.mk_const_app(if result { "True" } else { "False" }, &[], &[]);
+                return Ok(Some(SRes::new(r, Some(proof))));
             }
-            return Err(super::lean_meta::unsupported(format!("the simproc `String.reduce{op}` on literals that differ")));
         }
-        // Lean's `evalPropStep`.
-        let dec = self.mk_const_app("Decidable", &[], &[e]);
-        let Some(inst) = self.m.synth_instance(dec)? else { return Ok(None) };
-        let b = self.bool_expr(result);
-        let bool_ty = self.mk_const_app("Bool", &[], &[]);
-        let one = self.m.st().lv.succ(LevelStore::ZERO);
-        let refl = self.mk_const_app("Eq.refl", &[one], &[bool_ty, b]);
-        let (lemma, res) = if result { ("eq_true_of_decide", "True") } else { ("eq_false_of_decide", "False") };
-        let proof = self.mk_const_app(lemma, &[], &[e, inst, refl]);
-        let expr = self.mk_const_app(res, &[], &[]);
-        Ok(Some(SRes::new(expr, Some(proof))))
+        self.eval_prop(e, result)
     }
 }

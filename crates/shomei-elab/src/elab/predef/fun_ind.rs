@@ -475,7 +475,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// Lean's `MVarId.tryClearMany'`: from the last in context order.
-    fn try_clear_many(&mut self, g: u32, xs: &[u32]) -> u32 {
+    pub(in crate::elab) fn try_clear_many(&mut self, g: u32, xs: &[u32]) -> u32 {
         self.goal_type(g);
         let order = self.m.ctx_fvars(self.m.lctx());
         let mut xs: Vec<u32> = xs.iter().copied().filter(|x| order.contains(x)).collect();

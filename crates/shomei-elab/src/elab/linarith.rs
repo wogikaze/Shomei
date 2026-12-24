@@ -215,6 +215,11 @@ impl<C: Core> Elab<C> {
         (st.const_name(f).map(|c| st.names.display(c).to_string()).unwrap_or_default(), a.to_vec())
     }
 
+    /// `Linarith.linarith` with nothing asked for.
+    pub(in crate::elab) fn linarith_default(&mut self, g: u32) -> R<()> {
+        self.linarith_goal(&Call { only: false, bang: false, products: false }, &[], g)
+    }
+
     /// `linarithUsedHyps`: the goal `g` proved.
     fn linarith_goal(&mut self, call: &Call, args: &[Expr], g: u32) -> R<()> {
         let target = self.enter_goal(g);

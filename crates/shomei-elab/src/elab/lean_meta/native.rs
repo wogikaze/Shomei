@@ -476,8 +476,6 @@ impl<C: Core> Elab<C> {
     /// way Shomei does not follow.  `None` for a macro Shomei does not know.
     ///
     /// - Qq's rule for `match` (`Qq/Match.lean`) takes a `match` one of whose patterns has `~q(…)` in it.
-    /// - Mathlib's rule for structure instances (`Mathlib/Tactic/Spread.lean`) takes an instance with a field
-    ///   `__ := e`, whose fields are all of the form `name := e`.
     fn known_term_macro(&mut self, decl: Name, stx: &Stx) -> Option<R<()>> {
         fn any_node(stx: &Stx, f: &mut dyn FnMut(&Stx) -> bool) -> bool {
             f(stx) || stx.args().iter().any(|a| any_node(a, f))
@@ -489,12 +487,6 @@ impl<C: Core> Elab<C> {
             let names = &self.m.st_ref().names;
             let quoted = any_node(&alts, &mut |s| matches!(&*s.0, crate::syntax::Node::Node(k, _) if names.display(*k).starts_with("Qq.")));
             return Some(if quoted { Err(unsupported("a `match` on `~q(…)`")) } else { Ok(()) });
-        }
-        if shown.contains("_aux_Mathlib_Tactic_Spread___macroRules_Lean_Parser_Term_structInst") {
-            let spread = self.m.n("__");
-            let names = &self.m.st_ref().names;
-            let has_spread = any_node(stx, &mut |s| s.ident_name().is_some_and(|n| names.erase_macro_scopes(n) == spread));
-            return Some(if has_spread { Err(unsupported("a structure instance with a field `__ := e`")) } else { Ok(()) });
         }
         None
     }
@@ -681,6 +673,9 @@ impl<C: Core> Elab<C> {
                     "Mathlib.Tactic.wlog" => self.tac_wlog(stx, false, goals),
                     "Mathlib.Tactic.wlog!" => self.tac_wlog(stx, true, goals),
                     "Mathlib.Tactic.lift" => self.tac_lift(stx, goals),
+                    "Mathlib.Linter.HaveILetI.tacticLetI__" => self.tac_let_i(stx, "Lean.Parser.Tactic.tacticLetI__", goals),
+                    "Mathlib.Linter.HaveILetI.tacticHaveI__" => self.tac_let_i(stx, "Lean.Parser.Tactic.tacticHaveI__", goals),
+                    "Mathlib.Tactic.tacticApply_At_" => self.tac_apply_at(stx, goals),
                     "Lean.Elab.Tactic.finCases" => self.tac_fin_cases(stx, goals),
                     "Mathlib.Tactic.splitIfs" => self.tac_split_ifs(stx, goals),
                     "Mathlib.Tactic.failIfNoProgress" => self.tac_fail_if_no_progress(stx, goals),
@@ -692,6 +687,7 @@ impl<C: Core> Elab<C> {
                     "Mathlib.Tactic.casesM" => self.tac_cases_matching(stx, false, goals),
                     "Mathlib.Tactic.constructorM" => self.tac_cases_matching(stx, true, goals),
                     "Mathlib.Tactic.Tauto.tauto" => self.tac_tauto(stx, goals),
+                    "Aesop.Frontend.Parser.aesopTactic" | "Aesop.Frontend.Parser.aesopTactic?" => self.tac_aesop(stx, goals),
                     "Mathlib.Tactic.linarith" => self.tac_linarith(stx, false, goals),
                     "Mathlib.Tactic.nlinarith" => self.tac_linarith(stx, true, goals),
                     "Batteries.Tactic.tacticPick_goal_" => self.tac_pick_goal(stx, goals),
@@ -767,6 +763,11 @@ impl<C: Core> Elab<C> {
                 "Mathlib.Tactic.GRewrite.tacticNth_grw_____" => self.tac_grewrite(stx, Form::Nth, true, goals)?,
                 "Mathlib.Tactic.GRewrite.tacticNth_grewrite_____" => self.tac_grewrite(stx, Form::Nth, false, goals)?,
                 "Mathlib.Tactic.tacticNth_rewrite_____" => self.tac_nth_rewrite(stx, false, goals)?,
+                "Mathlib.Tactic.measurability" | "Mathlib.Tactic.measurability?" => self.tac_aesop_in("Measurable", goals)?,
+                "tacticContinuity" | "tacticContinuity?" => self.tac_aesop_in("Continuous", goals)?,
+                "tacticBound[_]" => self.tac_bound(stx, goals)?,
+                "finiteness" | "finiteness?" => self.tac_finiteness(stx, true, goals)?,
+                "finiteness_nonterminal" => self.tac_finiteness(stx, false, goals)?,
                 "Mathlib.Tactic.ByCases.byCases!" => self.tac_by_cases_push(stx, goals)?,
                 "Mathlib.Tactic.ByContra.byContra!" => self.tac_by_contra_push(stx, goals)?,
                 _ => return Err(unsupported(format!("a macro for `{kind}` whose definition is code"))),

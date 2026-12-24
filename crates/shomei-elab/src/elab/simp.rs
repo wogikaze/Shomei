@@ -304,6 +304,8 @@ pub(super) enum ToolStep {
     Field(std::rc::Rc<super::field_simp::FieldStep>),
     /// `abel_nf`'s evaluation, likewise.
     Abel(std::rc::Rc<super::abel::AbelStep>),
+    /// `aesop`'s unfolding, in place of all of simp's: the definitions with the theorems that unfold them.
+    Unfold(std::rc::Rc<FxHashMap<Name, Option<Name>>>),
 }
 
 /// What `simp` rewrites with, and its state during one call.
@@ -1007,6 +1009,10 @@ impl<C: Core> Elab<C> {
                 let step = step.clone();
                 self.abel_step(ctx, &step, e)
             }
+            ToolStep::Unfold(rules) => {
+                let rules = rules.clone();
+                self.aesop_unfold_step(ctx, &rules, e)
+            }
             &ToolStep::Push(step) => self.push_step(ctx, step, e),
             ToolStep::NormNum(false) => self.try_norm_num(ctx, e),
             // `andThen`.
@@ -1019,6 +1025,48 @@ impl<C: Core> Elab<C> {
                 step => Ok(step),
             },
         }
+    }
+
+    /// The step before the parts of `unfoldManyCore` (`Aesop/Util/Unfold.lean`).
+    fn aesop_unfold_step(&mut self, ctx: &mut SimpCtx, rules: &FxHashMap<Name, Option<Name>>, e: Expr) -> R<Step> {
+        let mut head = e;
+        loop {
+            head = match self.m.st_ref().get(head) {
+                E::App(f, _) => f,
+                E::MData(_, f) => f,
+                _ => break,
+            };
+        }
+        let Some(decl) = self.m.st_ref().const_name(head) else { return Ok(Step::Continue(None)) };
+        match rules.get(&decl) {
+            None => Ok(Step::Continue(None)),
+            Some(None) => {
+                let new = self.delta_head(e, decl)?;
+                Ok(new.map_or(Step::Continue(None), |e| Step::Done(SRes::same(e))))
+            }
+            Some(&Some(thm)) => {
+                let label = ThmLabel::decl(thm);
+                let found = self.at_transparency(T::Reducible, |me| me.try_theorem_pub(ctx, e, LocalProof::Const(thm), false, &label))?;
+                let Some(r) = found else { return Ok(Step::Continue(None)) };
+                Ok(Step::Done(match self.m.reduce_matcher(r.expr)? {
+                    crate::meta::whnf::Matcher::Reduced(expr) => SRes { expr, ..r },
+                    _ => r,
+                }))
+            }
+        }
+    }
+
+    /// `delta?` for the constant `decl` at the head of `e`.
+    fn delta_head(&mut self, e: Expr, decl: Name) -> R<Option<Expr>> {
+        let e = self.m.st().strip_mdata(e);
+        let (f, args) = self.m.st_ref().app_args(e);
+        let E::Const(_, us) = self.m.st_ref().get(f) else { return Ok(None) };
+        let Some(c) = self.m.find(decl).cloned() else { return Ok(None) };
+        let Some(v) = self.m.const_value(&c) else { return Ok(None) };
+        let us = self.m.st_ref().lv.list_get(us).to_vec();
+        let args = args.to_vec();
+        let v = self.m.st().instantiate_lparams(v, &c.lparams, &us);
+        Ok(Some(self.m.st().beta(v, &args)))
     }
 
     fn simp_pre_core(&mut self, ctx: &mut SimpCtx, e: Expr) -> R<Step> {
@@ -1249,6 +1297,7 @@ impl<C: Core> Elab<C> {
     pub(crate) fn simp_post(&mut self, ctx: &mut SimpCtx, e: Expr) -> R<Step> {
         match &ctx.tool {
             ToolStep::Push(_) => Ok(Step::Continue(None)),
+            ToolStep::Unfold(_) => Ok(Step::Done(SRes::same(e))),
             ToolStep::None | ToolStep::Ring(_) | ToolStep::Field(_) | ToolStep::Abel(_) => self.simp_post_core(ctx, e),
             ToolStep::NormNum(false) => self.try_norm_num(ctx, e),
             // `andThen`.

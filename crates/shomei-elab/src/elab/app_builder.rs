@@ -65,7 +65,22 @@ impl<C: Core> Elab<C> {
     /// determine the type of an earlier instance, so synthesis follows argument checking.
     pub(super) fn mk_app_opt_m(&mut self, c: Name, xs: &[Option<Expr>]) -> R<Expr> {
         self.with_new_mctx_depth(|me| {
-            let (f, mut ty) = me.app_builder_const(c)?;
+            let (f, ty) = me.app_builder_const(c)?;
+            me.mk_app_opt_m_args(f, ty, xs)
+        })
+    }
+
+    /// Lean's `mkAppOptM' f xs`: of the term `f`, whose type is inferred before the new depth.
+    pub(super) fn mk_app_opt_m_term(&mut self, f: Expr, xs: &[Option<Expr>]) -> R<Expr> {
+        let ty = self.m.infer(f)?;
+        self.with_new_mctx_depth(|me| me.mk_app_opt_m_args(f, ty, xs))
+    }
+
+    /// `mkAppOptMAux`.
+    fn mk_app_opt_m_args(&mut self, f: Expr, ty: Expr, xs: &[Option<Expr>]) -> R<Expr> {
+        let me = self;
+        {
+            let mut ty = ty;
             let mut args = Vec::with_capacity(xs.len());
             let mut insts = Vec::new();
             for &x in xs {
@@ -97,7 +112,7 @@ impl<C: Core> Elab<C> {
             }
             let (head, args) = me.app_builder_final("mkAppOptM", f, args, insts)?;
             Ok(me.m.st().apps(head, &args))
-        })
+        }
     }
 
     fn app_builder_mismatch<T>(&mut self, f: Expr, args: &[Expr], x: Expr) -> R<T> {

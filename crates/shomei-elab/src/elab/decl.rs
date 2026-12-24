@@ -1917,9 +1917,14 @@ impl<C: Core> Elab<C> {
         })?;
         let mut ty = ty;
         let mut bfvars = self.add_auto_bound_inferring_names(autos, bfvars, std::slice::from_mut(&mut ty))?;
-        let mut ty = self.m.instantiate_mvars(ty);
+        // The type is bound as it is: `elimMVarDeps` applies what its metavariables were assigned to by beta alone,
+        // so that a `let` there stays around the value (`(let f := v; fun h => b) h`), as in Lean.
         if kind == DeclKind::Instance {
-            ty = self.cleanup_of_nat(ty);
+            let whole = self.m.instantiate_mvars(ty);
+            let clean = self.cleanup_of_nat(whole);
+            if clean != whole {
+                ty = clean;
+            }
         }
         let header = self.m.mk_forall(&bfvars, ty)?;
         let mut header = self.m.instantiate_mvars(header);

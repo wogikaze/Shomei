@@ -6,6 +6,7 @@
 //! unsupported where it could apply (`language/subset-guarantee.md`, S1).  The proofs are the applications of
 //! Mathlib's lemmas that Mathlib's code makes.
 
+mod big_ops;
 mod extensions;
 mod result;
 

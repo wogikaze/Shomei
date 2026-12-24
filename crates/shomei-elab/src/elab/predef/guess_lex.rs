@@ -605,7 +605,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// Lean's `mkNatLit`: `OfNat.ofNat Nat n (instOfNatNat n)`.
-    pub(super) fn mk_nat_lit_of(&mut self, n: u64) -> Expr {
+    pub(in crate::elab) fn mk_nat_lit_of(&mut self, n: u64) -> Expr {
         let r = self.m.st().nat_lit(n);
         let nat = self.m.k().nat;
         let nat = self.cnst(nat, &[]);

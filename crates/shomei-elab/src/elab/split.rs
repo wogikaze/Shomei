@@ -238,7 +238,7 @@ impl<C: Core> Elab<C> {
 
     /// Lean's `splitLocalDecl?`: after failed discriminant generalization, an asserted copy keeps
     /// the selected hypothesis available to the goal and its dependent hypotheses.
-    fn split_local(&mut self, g: u32, x: u32) -> R<Option<Goals>> {
+    pub(super) fn split_local(&mut self, g: u32, x: u32) -> R<Option<Goals>> {
         self.commit_split(|el| el.split_local_core(g, x))
     }
 

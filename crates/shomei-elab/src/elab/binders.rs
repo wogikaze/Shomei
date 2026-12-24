@@ -611,13 +611,7 @@ impl<C: Core> Elab<C> {
                 }
                 let b = self.elab_let_body(&body, expected, &cfg, x, val)?;
                 if cfg.zeta {
-                    // Shomei: where the body still has a metavariable to be assigned later (a postponed instance
-                    // problem), Lean's term keeps the shape of the abstraction over the variable (a `let` under the
-                    // metavariable's assignment), which the code below does not reproduce: declined (S2).
                     let b = self.m.instantiate_mvars(b);
-                    if self.m.st_ref().ex.has_mvar(b) {
-                        return Err(super::lean_meta::unsupported("`letI` or `haveI` whose body leaves a problem for later"));
-                    }
                     let b = self.m.elim_mvar_deps(&[xid], b)?;
                     let b = self.m.st().abstract_fvars(b, &[xid]);
                     return Ok(self.m.st().instantiate1(b, val));
@@ -635,9 +629,6 @@ impl<C: Core> Elab<C> {
                 let refl = self.mk_eq_refl(val)?;
                 if cfg.zeta {
                     let b = self.m.instantiate_mvars(b);
-                    if self.m.st_ref().ex.has_mvar(b) {
-                        return Err(super::lean_meta::unsupported("`letI` or `haveI` whose body leaves a problem for later"));
-                    }
                     let b = self.m.elim_mvar_deps(&ids, b)?;
                     let b = self.m.st().abstract_fvars(b, &ids);
                     return Ok(self.m.st().instantiate_rev(b, &[val, refl]));

@@ -3632,7 +3632,7 @@ mod tests {
         // Verify double round-trip (save -> read -> mutate -> save -> read).
         branch.red.insert(Name(300), Red::ImplicitReducible);
         branch.coes.insert(Name(400), CoeInfo { kind: CoeKind::Coe, num_args: 1, coercee: 0 });
-        assert!(Info::try_read(&dir1, 99).is_some(), "round-trip fixture must pass deep Info::try_read");
+        assert!(Info::try_read(&dir1, 99).is_ok(), "round-trip fixture must pass deep Info::try_read");
         // All-zero map hash table on a populated map (matchers) must fail Info::try_read.
         let bad_zero_map = tmp_dir("r1-zero-map");
         for f in ["elab.bin", "simp.bin", "inst.bin"] {
@@ -3643,12 +3643,12 @@ mod tests {
         let mt_len = u32::from_le_bytes(eb_zm[28 + 8 * SEC_MAP_TABLES..32 + 8 * SEC_MAP_TABLES].try_into().unwrap()) as usize;
         eb_zm[mt_off..mt_off + mt_len].fill(0);
         std::fs::write(bad_zero_map.join("elab.bin"), &eb_zm).unwrap();
-        assert!(Info::try_read(&bad_zero_map, 99).is_none());
+        assert!(Info::try_read(&bad_zero_map, 99).is_err());
         let _ = std::fs::remove_dir_all(&bad_zero_map);
 
         let dir2 = tmp_dir("r2");
         branch.save(&dir2, 100).unwrap();
-        assert!(Info::try_read(&dir2, 100).is_some(), "double round-trip fixture must pass deep Info::try_read");
+        assert!(Info::try_read(&dir2, 100).is_ok(), "double round-trip fixture must pass deep Info::try_read");
         let mut r2 = Info::read(&dir2, 100);
         assert!(!r2.protected.contains(&Name(2)));
         assert!(r2.protected.contains(&Name(5000)));
@@ -3960,7 +3960,7 @@ mod tests {
         assert_eq!(e.coes.len(), f.coes.len());
         assert_eq!(e.simp_sets.get(&n_simp).unwrap().len(), f.simp_sets.get(&n_simp).unwrap().len());
         // Check stamp mismatch returns None from try_read.
-        assert!(Info::try_read(&base_dir, 999).is_none());
+        assert!(Info::try_read(&base_dir, 999).is_err());
 
         // Malformed elab.bin / simp.bin / inst.bin with valid stamp+schema headers must return None instead of panicking.
         let copy_base = |sub: &str| {
@@ -3975,19 +3975,19 @@ mod tests {
         let mut eb = std::fs::read(bad_elab.join("elab.bin")).unwrap();
         eb[24..28].copy_from_slice(&0xffff_ff00u32.to_le_bytes());
         std::fs::write(bad_elab.join("elab.bin"), &eb).unwrap();
-        assert!(Info::try_read(&bad_elab, 42).is_none());
+        assert!(Info::try_read(&bad_elab, 42).is_err());
 
         let bad_inst = copy_base("bad-inst-magic");
         let mut ib = std::fs::read(bad_inst.join("inst.bin")).unwrap();
         ib[0..8].copy_from_slice(b"BADMAGIC");
         std::fs::write(bad_inst.join("inst.bin"), &ib).unwrap();
-        assert!(Info::try_read(&bad_inst, 42).is_none());
+        assert!(Info::try_read(&bad_inst, 42).is_err());
 
         let bad_simp = copy_base("bad-simp-off");
         let mut sb = std::fs::read(bad_simp.join("simp.bin")).unwrap();
         sb[16..20].copy_from_slice(&0xffff_ff00u32.to_le_bytes());
         std::fs::write(bad_simp.join("simp.bin"), &sb).unwrap();
-        assert!(Info::try_read(&bad_simp, 42).is_none());
+        assert!(Info::try_read(&bad_simp, 42).is_err());
 
         // Bad AddedRec tag inside valid section bounds must fail try_read cleanly.
         let bad_added = copy_base("bad-added-tag");
@@ -3995,7 +3995,7 @@ mod tests {
         let added_off = u32::from_le_bytes(eb2[24 + 8 * SEC_ADDED_RECS..28 + 8 * SEC_ADDED_RECS].try_into().unwrap()) as usize;
         eb2[added_off + 4..added_off + 8].copy_from_slice(&0xffu32.to_le_bytes());
         std::fs::write(bad_added.join("elab.bin"), &eb2).unwrap();
-        assert!(Info::try_read(&bad_added, 42).is_none());
+        assert!(Info::try_read(&bad_added, 42).is_err());
 
         // Self-cyclic RedLinkRec must fail try_read cleanly (no infinite loop).
         let bad_red_cyc = copy_base("bad-red-cycle");
@@ -4006,7 +4006,7 @@ mod tests {
         // Set prev = 0 on link 0 -> self-cycle.
         eb3[rl_off + 8..rl_off + 12].copy_from_slice(&0u32.to_le_bytes());
         std::fs::write(bad_red_cyc.join("elab.bin"), &eb3).unwrap();
-        assert!(Info::try_read(&bad_red_cyc, 42).is_none());
+        assert!(Info::try_read(&bad_red_cyc, 42).is_err());
 
         // Self-referential star child in inst.bin trie must fail try_read cleanly.
         let bad_inst_cyc = copy_base("bad-inst-cycle");
@@ -4015,7 +4015,7 @@ mod tests {
         // FlatNode.star is at byte offset 8 within node 0: set star = 0 (self-loop).
         ib2[nodes_off + 8..nodes_off + 12].copy_from_slice(&0u32.to_le_bytes());
         std::fs::write(bad_inst_cyc.join("inst.bin"), &ib2).unwrap();
-        assert!(Info::try_read(&bad_inst_cyc, 42).is_none());
+        assert!(Info::try_read(&bad_inst_cyc, 42).is_err());
 
         // Out-of-bounds ThmRec.chain in simp.bin must fail try_read cleanly.
         let bad_simp_chain = copy_base("bad-simp-chain");
@@ -4024,14 +4024,14 @@ mod tests {
         let thms_off = u32::from_le_bytes(sb2[24..28].try_into().unwrap()) as usize;
         sb2[thms_off + 32..thms_off + 36].copy_from_slice(&999u32.to_le_bytes());
         std::fs::write(bad_simp_chain.join("simp.bin"), &sb2).unwrap();
-        assert!(Info::try_read(&bad_simp_chain, 42).is_none());
+        assert!(Info::try_read(&bad_simp_chain, 42).is_err());
 
         // Zero-node inst.bin trie (missing root) must fail try_read cleanly.
         let bad_inst_empty = copy_base("bad-inst-empty");
         let mut ib3 = std::fs::read(bad_inst_empty.join("inst.bin")).unwrap();
         ib3[28..32].copy_from_slice(&0u32.to_le_bytes());
         std::fs::write(bad_inst_empty.join("inst.bin"), &ib3).unwrap();
-        assert!(Info::try_read(&bad_inst_empty, 42).is_none());
+        assert!(Info::try_read(&bad_inst_empty, 42).is_err());
 
         // Out-of-bounds instance leaf value in inst.bin must fail try_read cleanly.
         let bad_inst_val = copy_base("bad-inst-val");
@@ -4041,7 +4041,7 @@ mod tests {
         assert!(vals_len >= 4, "base fixture must have at least one instance leaf value");
         ib4[vals_off..vals_off + 4].copy_from_slice(&999u32.to_le_bytes());
         std::fs::write(bad_inst_val.join("inst.bin"), &ib4).unwrap();
-        assert!(Info::try_read(&bad_inst_val, 42).is_none());
+        assert!(Info::try_read(&bad_inst_val, 42).is_err());
 
         // Indexed trie (> INDEX_MIN kids) tests: all-zero hash tables and shared child nodes in both inst.bin and simp.bin.
         let indexed_dir = dir.join("indexed-base");
@@ -4086,7 +4086,7 @@ mod tests {
         }
         idx_info.view(&names, |_, _| true);
         idx_info.save(&indexed_dir, 42).unwrap();
-        assert!(Info::try_read(&indexed_dir, 42).is_some(), "valid indexed fixture must pass Info::try_read");
+        assert!(Info::try_read(&indexed_dir, 42).is_ok(), "valid indexed fixture must pass Info::try_read");
 
         let copy_indexed = |sub: &str| {
             let d = dir.join(sub);
@@ -4105,7 +4105,7 @@ mod tests {
         assert!(it_len > 0, "indexed inst.bin must have a non-empty trie hash table");
         iz[it_off..it_off + it_len].fill(0);
         std::fs::write(bad_inst_zero_tbl.join("inst.bin"), &iz).unwrap();
-        assert!(Info::try_read(&bad_inst_zero_tbl, 42).is_none());
+        assert!(Info::try_read(&bad_inst_zero_tbl, 42).is_err());
 
         // 2. All-zero hash table on a populated simp.bin node must fail try_read cleanly.
         let bad_simp_zero_tbl = copy_indexed("bad-simp-zero-table");
@@ -4116,7 +4116,7 @@ mod tests {
         assert!(st_len > 0, "indexed simp.bin must have a non-empty trie hash table");
         sz[st_off..st_off + st_len].fill(0);
         std::fs::write(bad_simp_zero_tbl.join("simp.bin"), &sz).unwrap();
-        assert!(Info::try_read(&bad_simp_zero_tbl, 42).is_none());
+        assert!(Info::try_read(&bad_simp_zero_tbl, 42).is_err());
 
         // 3. Shared child node across two kids (acyclic DAG) in inst.bin must fail try_read cleanly.
         let bad_inst_shared_kids = copy_indexed("bad-inst-shared-kids");
@@ -4130,7 +4130,7 @@ mod tests {
         assert_ne!(child0, child1);
         isk[ik_off + kid_sz + 16..ik_off + kid_sz + 20].copy_from_slice(&child0);
         std::fs::write(bad_inst_shared_kids.join("inst.bin"), &isk).unwrap();
-        assert!(Info::try_read(&bad_inst_shared_kids, 42).is_none());
+        assert!(Info::try_read(&bad_inst_shared_kids, 42).is_err());
 
         // 4. Shared child node across star + kid (acyclic DAG) in inst.bin must fail try_read cleanly.
         let bad_inst_shared_star = copy_indexed("bad-inst-shared-star");
@@ -4139,7 +4139,7 @@ mod tests {
         // Root node 0's `star` field (offset 8..12) set to child0 (already targeted by kids[0]).
         iss[in_off + 8..in_off + 12].copy_from_slice(&child0);
         std::fs::write(bad_inst_shared_star.join("inst.bin"), &iss).unwrap();
-        assert!(Info::try_read(&bad_inst_shared_star, 42).is_none());
+        assert!(Info::try_read(&bad_inst_shared_star, 42).is_err());
 
         // 5. Shared child node across two kids (acyclic DAG) in simp.bin must fail try_read cleanly.
         let bad_simp_shared_kids = copy_indexed("bad-simp-shared-kids");
@@ -4153,7 +4153,7 @@ mod tests {
         assert_ne!(schild0, schild1);
         ssk[sk_off + kid_sz + 16..sk_off + kid_sz + 20].copy_from_slice(&schild0);
         std::fs::write(bad_simp_shared_kids.join("simp.bin"), &ssk).unwrap();
-        assert!(Info::try_read(&bad_simp_shared_kids, 42).is_none());
+        assert!(Info::try_read(&bad_simp_shared_kids, 42).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

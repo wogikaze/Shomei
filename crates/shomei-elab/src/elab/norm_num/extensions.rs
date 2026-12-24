@@ -217,6 +217,41 @@ impl<C: Core> Elab<C> {
                 self.nn_min_fac(n, nn, pn)
             }
             "evalNatPrime" => self.nn_prime(e),
+            "evalNatFactorial" => {
+                let (_, [x]) = self.nn_op_args(e)?;
+                let (lit, p) = self.derive_nat(x)?;
+                let one = self.m.st().nat_lit(1);
+                let (val, asc) = self.prove_asc_factorial(one, lit);
+                let p = self.nn("isNat_factorial", &[], &[x, lit, p, val, asc]);
+                Ok(NRes::Nat { inst: self.nat_amo(), lit: val, p })
+            }
+            "evalNatAscFactorial" => {
+                let (_, [x, y]) = self.nn_op_args(e)?;
+                let ((nx, px), (ny, py)) = (self.derive_nat(x)?, self.derive_nat(y)?);
+                let (val, asc) = self.prove_asc_factorial(nx, ny);
+                let p = self.nn("isNat_ascFactorial", &[], &[x, nx, y, ny, px, py, val, asc]);
+                Ok(NRes::Nat { inst: self.nat_amo(), lit: val, p })
+            }
+            "evalNatDescFactorial" => {
+                let (_, [x, y]) = self.nn_op_args(e)?;
+                let ((nx, px), (ny, py)) = (self.derive_nat(x)?, self.derive_nat(y)?);
+                let (vx, vy) = (self.lit_of(nx), self.lit_of(ny));
+                let (val, p) = if vx >= vy {
+                    let z = vx - vy;
+                    let (z1, z) = (self.m.mk_nat_big(&z + 1u32), self.m.mk_nat_big(z));
+                    let (val, asc) = self.prove_asc_factorial(z1, ny);
+                    let h = self.refl_nat(nx);
+                    (val, self.nn("isNat_descFactorial", &[], &[x, nx, y, ny, z, px, py, h, val, asc]))
+                } else {
+                    let z = self.m.mk_nat_big(vy - vx - 1u32);
+                    let h = self.refl_nat(ny);
+                    let zero = self.m.st().nat_lit(0);
+                    (zero, self.nn("isNat_descFactorial_zero", &[], &[x, nx, y, ny, z, px, py, h]))
+                };
+                Ok(NRes::Nat { inst: self.nat_amo(), lit: val, p })
+            }
+            "evalFinsetSum" => self.nn_finset_op(t, e, Op::Add),
+            "evalFinsetProd" => self.nn_finset_op(t, e, Op::Mul),
             _ => self.nn_other(name, short, t, e),
         }
     }
@@ -236,20 +271,6 @@ impl<C: Core> Elab<C> {
             _ => &[],
         };
         let _ = t;
-        if matches!(short, "evalFinsetSum" | "evalFinsetProd") {
-            // `Finset.proveEmptyOrCons`: the finset is one written out.
-            let e = self.m.whnf_r(e)?;
-            let args = self.m.st_ref().app_args(e).1.to_vec();
-            let &[_, _, _, s, _] = &args[..] else { return self.nn_fail() };
-            let (head, a) = self.head_name_args(s);
-            match head.as_str() {
-                "EmptyCollection.emptyCollection" | "Finset.cons" | "Finset.mk" | "Finset.univ" => {}
-                "Finset.range" => {
-                    self.derive_nat(a[0])?;
-                }
-                _ => return self.nn_fail(),
-            }
-        }
         if name.starts_with("Mathlib.") && !numbers.is_empty() {
             let e = self.m.whnf_r(e)?;
             let args = self.m.st_ref().app_args(e).1.to_vec();
@@ -263,6 +284,28 @@ impl<C: Core> Elab<C> {
             }
         }
         self.nn_unsupported(name)
+    }
+
+    /// `proveAscFactorial`: `n.ascFactorial l` of two raw literals, and that it is that.
+    fn prove_asc_factorial(&mut self, en: Expr, el: Expr) -> (Expr, Expr) {
+        let (n, l) = (self.lit_of(en), self.lit_of(el));
+        if l <= BigUint::from(50u32) {
+            let (mut v, mut k) = (BigUint::one(), BigUint::zero());
+            while k < l {
+                v *= &n + &k;
+                k += 1u32;
+            }
+            let v = self.m.mk_nat_big(v);
+            return (v, self.refl_nat(v));
+        }
+        let m = &l / 2u32;
+        let r = &l - &m;
+        let (em, er, enm) = (self.m.mk_nat_big(m.clone()), self.m.mk_nat_big(r), self.m.mk_nat_big(n + m));
+        let (a, pa) = self.prove_asc_factorial(en, em);
+        let (b, pb) = self.prove_asc_factorial(enm, er);
+        let ab = self.lit_of(a) * self.lit_of(b);
+        let ab = self.m.mk_nat_big(ab);
+        (ab, self.nn("asc_factorial_aux", &[], &[en, em, er, a, b, pa, pb]))
     }
 
     // Small parts of Mathlib's code.
@@ -310,7 +353,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `deriveNat` of a natural number.
-    fn derive_nat(&mut self, e: Expr) -> R<(Expr, Expr)> {
+    pub(super) fn derive_nat(&mut self, e: Expr) -> R<(Expr, Expr)> {
         let nat = self.ty_named("Nat");
         match self.nn_derive(nat, e)? {
             NRes::Nat { lit, p, .. } => Ok((lit, p)),
