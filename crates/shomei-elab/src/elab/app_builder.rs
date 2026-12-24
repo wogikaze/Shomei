@@ -51,7 +51,7 @@ impl<C: Core> Elab<C> {
         })
     }
 
-    fn app_builder_const(&mut self, c: Name) -> R<(Expr, Expr)> {
+    pub(in crate::elab) fn app_builder_const(&mut self, c: Name) -> R<(Expr, Expr)> {
         let Some((lparams, ty)) = self.m.find(c).map(|k| (k.lparams.clone(), k.ty)) else {
             return err(format!("unknown constant '{}'", self.m.st_ref().names.display(c)));
         };

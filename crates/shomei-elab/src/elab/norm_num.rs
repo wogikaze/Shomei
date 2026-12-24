@@ -30,11 +30,14 @@ use std::rc::Rc;
 /// The extension that `@[norm_num]` declares into, as the records name it.
 pub(crate) const NORM_NUM_EXT: &str = "Mathlib.Meta.NormNum.normNumExt";
 
+/// The extension that `@[positivity]` declares into.
+pub(in crate::elab) const POSITIVITY_EXT: &str = "Mathlib.Meta.Positivity.positivityExt";
+
 /// The extensions in force and the tree of their patterns.
 pub(in crate::elab) struct NormNums {
     key: u64,
-    names: Vec<Name>,
-    tree: Trie,
+    pub names: Vec<Name>,
+    pub tree: Trie,
 }
 
 /// How `transformAtLocation` treats what the tactic `what` finds.
@@ -49,9 +52,10 @@ pub(in crate::elab) struct How {
 }
 
 impl<C: Core> Elab<C> {
-    /// `normNumExt`'s state here.
-    fn norm_nums(&mut self) -> Rc<NormNums> {
-        let set = self.m.n(NORM_NUM_EXT);
+    /// The state here of the extension `set`, `normNumExt` or `positivityExt`.
+    pub(in crate::elab) fn ext_table(&mut self, set: &'static str) -> Rc<NormNums> {
+        let slot = usize::from(set == POSITIVITY_EXT);
+        let set = self.m.n(set);
         let chosen: Vec<usize> = {
             let info = self.m.info();
             let active = &self.scope.active;
@@ -65,7 +69,7 @@ impl<C: Core> Elab<C> {
         let mut hasher = rustc_hash::FxHasher::default();
         chosen.hash(&mut hasher);
         let key = hasher.finish();
-        if let Some(table) = &self.norm_nums
+        if let Some(table) = &self.norm_nums[slot]
             && table.key == key
         {
             return table.clone();
@@ -77,7 +81,7 @@ impl<C: Core> Elab<C> {
             table.names.push(entry.name);
         }
         let table = Rc::new(table);
-        self.norm_nums = Some(table.clone());
+        self.norm_nums[slot] = Some(table.clone());
         table
     }
 
@@ -105,7 +109,7 @@ impl<C: Core> Elab<C> {
         if !self.m.tick() {
             return Err(self.m.limit_error("norm_num"));
         }
-        let table = self.norm_nums();
+        let table = self.ext_table(NORM_NUM_EXT);
         let found = self.m.dt_get_match(&table.tree, e)?;
         for i in found {
             let name = {

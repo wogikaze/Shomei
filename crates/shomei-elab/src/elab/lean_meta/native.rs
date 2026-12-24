@@ -663,6 +663,9 @@ impl<C: Core> Elab<C> {
                     "Mathlib.Tactic.Ring.ring1" => self.tac_ring1(stx.arg(1).nargs() > 0, goals),
                     "Mathlib.Tactic.RingNF.ringNF" => self.tac_ring_nf(stx, goals),
                     "Mathlib.Tactic.RingNF.ring1NF" => self.tac_ring1_nf(stx, goals),
+                    "Mathlib.Tactic.linarith" => self.tac_linarith(stx, false, goals),
+                    "Mathlib.Tactic.nlinarith" => self.tac_linarith(stx, true, goals),
+                    "Mathlib.Tactic.Positivity.positivity" => self.tac_positivity(stx, goals),
                     // The suggestion it logs is no part of the proof.
                     "Mathlib.Tactic.tacticTry_this__" => self.eval_tactic(&stx.arg(1), goals),
                     _ => Err(unsupported(format!("the tactic `{kind}`"))),

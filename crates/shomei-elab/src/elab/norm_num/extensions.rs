@@ -236,6 +236,20 @@ impl<C: Core> Elab<C> {
             _ => &[],
         };
         let _ = t;
+        if matches!(short, "evalFinsetSum" | "evalFinsetProd") {
+            // `Finset.proveEmptyOrCons`: the finset is one written out.
+            let e = self.m.whnf_r(e)?;
+            let args = self.m.st_ref().app_args(e).1.to_vec();
+            let &[_, _, _, s, _] = &args[..] else { return self.nn_fail() };
+            let (head, a) = self.head_name_args(s);
+            match head.as_str() {
+                "EmptyCollection.emptyCollection" | "Finset.cons" | "Finset.mk" | "Finset.univ" => {}
+                "Finset.range" => {
+                    self.derive_nat(a[0])?;
+                }
+                _ => return self.nn_fail(),
+            }
+        }
         if name.starts_with("Mathlib.") && !numbers.is_empty() {
             let e = self.m.whnf_r(e)?;
             let args = self.m.st_ref().app_args(e).1.to_vec();
@@ -674,7 +688,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `PartialOrder α` and `IsOrderedRing α`.
-    fn nn_ordered(&mut self, t: Ty, semiring: Expr) -> R<(Expr, Expr)> {
+    pub(in crate::elab) fn nn_ordered(&mut self, t: Ty, semiring: Expr) -> R<(Expr, Expr)> {
         let po = self.nn_synth("PartialOrder", t)?;
         let goal = self.mk_const_app("IsOrderedRing", &[t.u], &[t.ty, semiring, po]);
         match self.nn_synth_ty(goal)? {
@@ -684,7 +698,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `LinearOrder α` and `IsStrictOrderedRing α`.
-    fn nn_strict_ordered(&mut self, t: Ty, semiring: Expr) -> R<(Expr, Expr)> {
+    pub(in crate::elab) fn nn_strict_ordered(&mut self, t: Ty, semiring: Expr) -> R<(Expr, Expr)> {
         let lo = self.nn_synth("LinearOrder", t)?;
         let po = self.inst_path(t, "LinearOrder", lo, "PartialOrder")?;
         let goal = self.mk_const_app("IsStrictOrderedRing", &[t.u], &[t.ty, semiring, po]);

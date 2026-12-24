@@ -50,6 +50,8 @@ pub mod meta_cases;
 pub mod method_specs;
 pub mod native_macros;
 pub mod norm_cast;
+mod linarith;
+mod positivity;
 mod norm_num;
 mod ring;
 pub mod norm_cast_attr;
@@ -711,7 +713,7 @@ pub struct Elab<C: Core> {
     /// `isBuiltinSimproc`'s answers: Lean's builtin simproc declarations, fixed once its initializers ran.
     pub builtin_simprocs: rustc_hash::FxHashMap<Name, bool>,
     /// The extensions of `norm_num` in force where it last ran, and the instance paths its terms are made with.
-    pub(in crate::elab) norm_nums: Option<std::rc::Rc<norm_num::NormNums>>,
+    pub(in crate::elab) norm_nums: [Option<std::rc::Rc<norm_num::NormNums>>; 2],
     pub(in crate::elab) inst_paths: rustc_hash::FxHashMap<(&'static str, &'static str), std::rc::Rc<[Name]>>,
     /// The simproc tables made so far, by the entries of the environment they are made of (`simp_procs`).
     pub(in crate::elab) simproc_tables: rustc_hash::FxHashMap<u64, (std::rc::Rc<Vec<lean_meta::LeanSimproc>>, crate::meta::discr::Trie, crate::meta::discr::Trie)>,
@@ -1150,7 +1152,7 @@ impl<C: Core> Elab<C> {
             marked_meta: Default::default(),
             builtin_simprocs: Default::default(),
             simproc_tables: Default::default(),
-            norm_nums: None,
+            norm_nums: [None, None],
             inst_paths: Default::default(),
             extra_mod_uses_of: Default::default(),
             lean_handlers: Default::default(),
