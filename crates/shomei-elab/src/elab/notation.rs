@@ -1170,7 +1170,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// Lean's `Level.dec`: `l - 1`, none for a level that may be zero (a parameter or metavariable among them).
-    fn level_dec(&mut self, l: Level) -> Option<Level> {
+    pub(super) fn level_dec(&mut self, l: Level) -> Option<Level> {
         match self.m.st_ref().lv.get(l) {
             crate::level::LNode::Zero | crate::level::LNode::Param(_) | crate::level::LNode::MVar(_) => None,
             crate::level::LNode::Succ(a) => Some(a),

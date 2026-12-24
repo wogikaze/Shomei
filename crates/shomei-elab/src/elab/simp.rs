@@ -289,6 +289,17 @@ impl SimpCache {
     }
 }
 
+/// The step that a tactic of Mathlib adds to `simp`'s, or takes in place of them.
+#[derive(Clone, Default)]
+pub(super) enum ToolStep {
+    #[default]
+    None,
+    /// `norm_num`'s evaluation, after simp's steps of both phases (`true`) or alone (`norm_num1`).
+    NormNum(bool),
+    /// `ring_nf`'s evaluation in place of simp's steps before the parts.
+    Ring(std::rc::Rc<super::ring::nf::RingStep>),
+}
+
 /// What `simp` rewrites with, and its state during one call.
 #[derive(Clone)]
 pub struct SimpCtx {
@@ -364,6 +375,8 @@ pub struct SimpCtx {
     pub lean_post: super::lean_meta::LeanMethod,
     pub lean_dpre: super::lean_meta::LeanMethod,
     pub lean_dpost: super::lean_meta::LeanMethod,
+    /// The step of a tactic of Mathlib that runs `simp` with methods of its own.
+    pub(super) tool: ToolStep,
     /// Whether `Simp.Methods.discharge?` is proven to always return `none`.
     pub lean_disch_none: bool,
     /// The discharger of Lean code that calls `Simp.main` (`lean_meta`), which replaces the default one.
@@ -466,6 +479,13 @@ impl SimpCtx {
         std::rc::Rc::make_mut(&mut self.lean_simprocs).push(sp);
     }
 
+    /// `NormNum.methods`: evaluation in both phases, `dsimp`'s methods Lean's defaults, which change nothing.
+    pub(super) fn set_norm_num(&mut self, use_simp: bool) {
+        self.tool = ToolStep::NormNum(use_simp);
+        self.lean_dpre = super::lean_meta::LeanMethod::NoOp;
+        self.lean_dpost = super::lean_meta::LeanMethod::DoneSame;
+    }
+
     pub(crate) fn add_unfold_fvar(&mut self, id: u32, root: u32) {
         self.unfold_fvars.insert(id);
         self.unfold_fvar_roots.insert(root, id);
@@ -511,6 +531,7 @@ impl SimpCtx {
             lean_post: super::lean_meta::LeanMethod::Default,
             lean_dpre: super::lean_meta::LeanMethod::Default,
             lean_dpost: super::lean_meta::LeanMethod::Default,
+            tool: ToolStep::None,
             lean_disch_none: false,
             lean_disch: None,
             lean_well_behaved_discharge: true,
@@ -562,7 +583,7 @@ impl<C: Core> Elab<C> {
         }
     }
     /// Lean's `mkOfEqTrue`: `h` of `eq_true h`, else `of_eq_true h` at the left-hand side of `h`'s type.
-    fn mk_of_eq_true(&mut self, h: Expr) -> R<Expr> {
+    pub(super) fn mk_of_eq_true(&mut self, h: Expr) -> R<Expr> {
         let (f, args) = self.m.st_ref().app_args(h);
         if args.len() == 2 && matches!(self.m.st_ref().get(f), E::Const(n, _) if self.m.st_ref().names.display(n) == "eq_true") {
             return Ok(args[1]);
@@ -587,6 +608,15 @@ impl<C: Core> Elab<C> {
             (Some(p), Some(q)) => Some(self.mk_eq_trans(p, q)?),
         };
         Ok(SRes { expr: r2.expr, proof, cache: r1.cache && r2.cache })
+    }
+    /// `mkEqTransResultStep`.
+    fn trans_step(&mut self, r: SRes, step: Step) -> R<Step> {
+        Ok(match step {
+            Step::Done(r2) => Step::Done(self.trans(r, r2)?),
+            Step::Visit(r2) => Step::Visit(self.trans(r, r2)?),
+            Step::Continue(None) => Step::Continue(Some(r)),
+            Step::Continue(Some(r2)) => Step::Continue(Some(self.trans(r, r2)?)),
+        })
     }
     /// `isRefl?`: `a` of `@Eq.refl α a`.
     fn is_refl(&mut self, e: Expr) -> Option<Expr> {
@@ -949,6 +979,26 @@ impl<C: Core> Elab<C> {
     }
 
     pub(crate) fn simp_pre(&mut self, ctx: &mut SimpCtx, e: Expr) -> R<Step> {
+        match &ctx.tool {
+            ToolStep::None => self.simp_pre_core(ctx, e),
+            ToolStep::Ring(step) => {
+                let step = step.clone();
+                self.ring_step(ctx, &step, e)
+            }
+            ToolStep::NormNum(false) => self.try_norm_num(ctx, e),
+            // `andThen`.
+            ToolStep::NormNum(true) => match self.simp_pre_core(ctx, e)? {
+                Step::Continue(None) => self.try_norm_num(ctx, e),
+                Step::Continue(Some(r)) => {
+                    let next = self.try_norm_num(ctx, r.expr)?;
+                    self.trans_step(r, next)
+                }
+                step => Ok(step),
+            },
+        }
+    }
+
+    fn simp_pre_core(&mut self, ctx: &mut SimpCtx, e: Expr) -> R<Step> {
         match ctx.lean_pre.clone() {
             super::lean_meta::LeanMethod::Default => {}
             super::lean_meta::LeanMethod::NoOp => return Ok(Step::Continue(None)),
@@ -1174,6 +1224,22 @@ impl<C: Core> Elab<C> {
     }
 
     pub(crate) fn simp_post(&mut self, ctx: &mut SimpCtx, e: Expr) -> R<Step> {
+        match &ctx.tool {
+            ToolStep::None | ToolStep::Ring(_) => self.simp_post_core(ctx, e),
+            ToolStep::NormNum(false) => self.try_norm_num(ctx, e),
+            // `andThen`.
+            ToolStep::NormNum(true) => match self.simp_post_core(ctx, e)? {
+                Step::Continue(None) => self.try_norm_num(ctx, e),
+                Step::Continue(Some(r)) => {
+                    let next = self.try_norm_num(ctx, r.expr)?;
+                    self.trans_step(r, next)
+                }
+                step => Ok(step),
+            },
+        }
+    }
+
+    fn simp_post_core(&mut self, ctx: &mut SimpCtx, e: Expr) -> R<Step> {
         match ctx.lean_post.clone() {
             super::lean_meta::LeanMethod::Default => {}
             super::lean_meta::LeanMethod::NoOp => return Ok(Step::Continue(None)),
@@ -3460,7 +3526,7 @@ impl<C: Core> Elab<C> {
     /// The caller's `zetaDelta`, with the run's let variables as its `zetaDeltaSet` (`withTrackingZetaDeltaSet`):
     /// what Lean's simp runs in outside the steps it gives its own configuration (`withSimpMetaConfig`), instance
     /// synthesis and simprocs among them. A rewrite outside `simp`'s and `dsimp`'s entries runs in the caller's.
-    fn caller_zeta(&mut self, ctx: &SimpCtx) -> (bool, FxHashSet<u32>) {
+    pub(super) fn caller_zeta(&mut self, ctx: &SimpCtx) -> (bool, FxHashSet<u32>) {
         let (on, caller_set) = ctx.caller_zeta.clone().unwrap_or_else(|| self.m.zeta_delta_config());
         let set = if on { Default::default() } else if ctx.unfold_fvars.is_empty() { caller_set } else { ctx.unfold_fvars.clone() };
         (on, set)
@@ -3612,7 +3678,8 @@ impl<C: Core> Elab<C> {
         if let Some(h) = ctx.lean_disch.clone() {
             return self.lean_meta_discharge(&h, ctx, ty);
         }
-        if ctx.seval {
+        // `dischargeGround`.
+        if ctx.seval || matches!(ctx.tool, ToolStep::NormNum(_)) {
             let r = self.simp(ctx, ty)?;
             return if self.is_true(r.expr) {
                 let proof = self.get_proof(r)?;
@@ -4563,7 +4630,7 @@ impl<C: Core> Elab<C> {
         self.apply_simp_to_target(ctx, g, t, r)
     }
 
-    fn apply_simp_to_target(&mut self, ctx: &mut SimpCtx, g: u32, t: Expr, r: SRes) -> R<Option<u32>> {
+    pub(super) fn apply_simp_to_target(&mut self, ctx: &mut SimpCtx, g: u32, t: Expr, r: SRes) -> R<Option<u32>> {
         // `simpTargetCore`: a target simplified to `True` closes the goal, changed or not.
         if ctx.may_close_goal && self.is_true(r.expr) {
             let v = match r.proof {

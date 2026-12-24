@@ -659,6 +659,12 @@ impl<C: Core> Elab<C> {
                 // The tactics of libraries that Shomei has its own version of.
                 match kind.as_str() {
                     "Mathlib.Tactic.tacticSimp_rw___" => self.tac_simp_rw(stx, goals),
+                    "Mathlib.Tactic.normNum" | "Mathlib.Tactic.normNum1" => self.tac_norm_num(stx, goals),
+                    "Mathlib.Tactic.Ring.ring1" => self.tac_ring1(stx.arg(1).nargs() > 0, goals),
+                    "Mathlib.Tactic.RingNF.ringNF" => self.tac_ring_nf(stx, goals),
+                    "Mathlib.Tactic.RingNF.ring1NF" => self.tac_ring1_nf(stx, goals),
+                    // The suggestion it logs is no part of the proof.
+                    "Mathlib.Tactic.tacticTry_this__" => self.eval_tactic(&stx.arg(1), goals),
                     _ => Err(unsupported(format!("the tactic `{kind}`"))),
                 }
             }

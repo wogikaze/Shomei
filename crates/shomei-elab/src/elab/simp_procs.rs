@@ -246,7 +246,7 @@ impl<C: Core> Elab<C> {
         done(self.mk_const_app("BitVec.ofNat", &[], &[width, value]))
     }
 
-    fn raw_nat_lit(&self, e: Expr) -> Option<BigUint> {
+    pub(in crate::elab) fn raw_nat_lit(&self, e: Expr) -> Option<BigUint> {
         let st = self.m.st_ref();
         match st.get(e) {
             E::Nat(k) => Some(BigUint::from(k)),

@@ -992,6 +992,8 @@ fn attributes_of(names: &Names, record: &Record) -> Vec<String> {
         Record::DefaultInstance { .. } => one("default_instance"),
         Record::Reducibility { .. } => ["reducible", "irreducible", "semireducible", "instance_reducible", "implicit_reducible"].map(str::to_string).to_vec(),
         Record::SimpThm { set, .. } | Record::SimpUnfold { set, .. } | Record::SimpUnfoldThms { set, .. } => one(&names.display(*set)),
+        Record::Simproc { set, .. } if names.display(*set).to_string() == "Mathlib.Meta.NormNum.normNumExt" => one("norm_num"),
+        Record::Simproc { set, .. } if names.display(*set).to_string() == "Mathlib.Meta.Positivity.positivityExt" => one("positivity"),
         Record::Simproc { set, .. } => vec![names.display(*set).to_string(), "simproc".into()],
         Record::Ext { .. } => one("ext"),
         Record::Refl { .. } => one("refl"),

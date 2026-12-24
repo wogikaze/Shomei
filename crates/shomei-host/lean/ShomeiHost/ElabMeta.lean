@@ -400,6 +400,34 @@ unsafe def namespaceEntriesImpl (env : Environment) (i : Nat) : Array Name :=
 @[implemented_by namespaceEntriesImpl]
 opaque namespaceEntries (env : Environment) (i : Nat) : Array Name
 
+/-- What Mathlib's `norm_num` and `positivity` record of an extension: its patterns, and the declaration. -/
+abbrev PatternEntry := Array (Array Meta.DiscrTree.Key) × Name
+
+/-- The entries of `ext` in module `i`, read by name (this program does not import Mathlib) at the type `α` that
+Mathlib gives them. -/
+unsafe def entriesAtImpl (α : Type) (env : Environment) (i : Nat) (ext : Name) : Array α :=
+  match env.header.moduleData[i]!.entries.find? (·.1 == ext) with
+  | some (_, es) => es.map unsafeCast
+  | none => #[]
+
+@[implemented_by entriesAtImpl]
+opaque entriesAt (α : Type) (env : Environment) (i : Nat) (ext : Name) : Array α
+
+/-- The extensions module `i` declares for `norm_num` and `positivity`, one record for each pattern.  The former are
+in a `ScopedEnvExtension`, the latter in a `PersistentEnvExtension`. -/
+def emitPatternEntries (o : MetaOut) (env : Environment) (i : ModuleIdx) : IO Unit := do
+  let emit (ext : Name) (scope : Json) : PatternEntry → IO Unit := fun (patterns, decl) => do
+    for keys in patterns do
+      o.emit [("simproc", nameToJson decl), ("set", nameToJson ext), ("post", toJson true),
+        ("keys", toJson (keys.map keyToString)), ("scope", scope)]
+  let normNum := `Mathlib.Meta.NormNum.normNumExt
+  for e in entriesAt (ScopedEnvExtension.Entry PatternEntry) env i normNum do
+    let (scope, e) := scopeOf e
+    emit normNum scope e
+  let positivity := `Mathlib.Meta.Positivity.positivityExt
+  for e in entriesAt PatternEntry env i positivity do
+    emit positivity Json.null e
+
 /--
 Writes the elaboration data of the environment `env` to `dir`: `head.jsonl`,
 `modules.txt`, and `i.jsonl` for the `i`-th module in import order; of the
@@ -424,6 +452,7 @@ def exportElabMeta (env : Environment) (dir : System.FilePath) (only? : Option N
       emitModuleEntries o env i
       emitSimpEntries o env i
       emitGrindEntries o env i
+      emitPatternEntries o env i
       for n in env.header.moduleData[i]!.constNames do
         emitConstant o n
       for (a, t) in aliasExtension.getModuleEntries env i do
