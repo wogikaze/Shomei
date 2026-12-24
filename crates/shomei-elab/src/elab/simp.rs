@@ -620,9 +620,8 @@ impl<C: Core> Elab<C> {
         if args.len() == 2 && matches!(self.m.st_ref().get(f), E::Const(n, _) if self.m.st_ref().names.display(n) == "eq_true") {
             return Ok(args[1]);
         }
-        let ht = self.m.infer(h)?;
-        let ht = self.m.instantiate_mvars(ht);
-        let Some((_, p, _, _)) = self.eq_parts_d(ht)? else { return err("of_eq_true: equality expected") };
+        let Some((_, p, _, _)) = self.proof_eq_parts(h)? else { return err("of_eq_true: equality expected") };
+        let p = self.m.instantiate_mvars(p);
         Ok(self.mk_const_app("of_eq_true", &[], &[p, h]))
     }
     pub(super) fn mk_eq_trans(&mut self, p1: Expr, p2: Expr) -> R<Expr> {
