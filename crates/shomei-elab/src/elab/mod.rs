@@ -798,7 +798,7 @@ pub struct Elab<C: Core> {
     /// `WF.eqnInfoExt`), under each function of their clique.
     pub(in crate::elab) rec_eqn_infos: rustc_hash::FxHashMap<Name, std::sync::Arc<predef::fun_ind::RecEqnInfo>>,
     /// The fresh names Lean's `mkAppM` would have drawn in the engine's application builder (`app_builder.rs`).
-    pub(in crate::elab) app_builder_fresh: u64,
+    pub(crate) app_builder_fresh: u64,
     /// The fixpoint information of the functions defined by `partial_fixpoint` and its lattice variants
     /// (`PartialFixpoint.eqnInfoExt`).
     pub(in crate::elab) pf_eqn_infos: rustc_hash::FxHashMap<Name, std::sync::Arc<predef::partial_fixpoint::EqnInfo>>,

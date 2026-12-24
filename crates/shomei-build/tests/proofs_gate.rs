@@ -127,7 +127,7 @@ fn a_proof_step_by_step_is_the_proof_of_a_check() {
         let apart = server.check(snapshot, &source, &Limits { apart: true, ..limits.clone() }, false).unwrap();
         assert_eq!(shown(&finished), shown(&apart), "{statement}");
         assert_eq!(finished.commands[0].terms, apart.commands[0].terms, "{statement}: another proof");
-        println!("[proofs] {}: {} steps, {} terms", &statement[..statement.len().min(50)], tactics.len(), apart.commands[0].terms.len());
+        println!("[proofs] {}: {} steps, {} terms", statement.chars().take(50).collect::<String>(), tactics.len(), apart.commands[0].terms.len());
     }
 }
 
@@ -228,21 +228,20 @@ fn goals_are_shown_to_read_back() {
                 for text in goal.hypotheses.iter().flat_map(|(_, _, ty, value)| std::iter::once(ty).chain(value)).chain([&goal.target]) {
                     terms.0 += 1;
                     terms.1 += usize::from(text.reads_back == Some(true));
-                    if text.reads_back != Some(true) {
-                        println!("[proofs] does not read back: {} (in {statement})", text.text);
-                    }
+                    // What does not is what no text can say: a metavariable, a variable without a name to write.
+                    let writable = !text.text.contains("?m") && !text.text.contains('✝');
+                    assert_eq!(text.reads_back == Some(true), writable, "{} (in {statement})", text.text);
                 }
                 statements.0 += 1;
                 let Some(closed) = &goal.statement else {
-                    println!("[proofs] no statement: {} (in {statement})", goal.text());
+                    assert!(goal.text().contains("?m"), "no statement: {} (in {statement})", goal.text());
                     continue;
                 };
-                if closed.reads_back == Some(true) {
-                    statements.1 += 1;
-                    // It is a statement of its own on the snapshot: one can go on from it.
-                    let own = server.proof_start(None, snapshot, &format!("theorem Own.{} : {}", "it", closed.text), false, &limits).unwrap();
-                    assert!(own.proof.is_some() || closed.text.contains("Type u") || closed.text.contains("Sort"), "{}: {:?}", closed.text, own.looked.messages);
-                }
+                assert_eq!(closed.reads_back, Some(true), "{} (in {statement})", closed.text);
+                statements.1 += 1;
+                // It is a statement of its own on the snapshot: one can go on from it.
+                let own = server.proof_start(None, snapshot, &format!("theorem Own.{} : {}", "it", closed.text), false, &limits).unwrap();
+                assert!(own.proof.is_some() || closed.text.contains("Type u") || closed.text.contains("Sort"), "{}: {:?}", closed.text, own.looked.messages);
             }
             if let Some(tactic) = tactic {
                 step = server.proof_tactic(None, step.proof.unwrap(), tactic, true, &limits).unwrap();
@@ -250,7 +249,7 @@ fn goals_are_shown_to_read_back() {
         }
     }
     println!("[proofs] terms of goals: {} of {} read back; goals as statements: {} of {}", terms.1, terms.0, statements.1, statements.0);
-    assert!(terms.1 * 100 >= terms.0 * 95 && statements.1 * 100 >= statements.0 * 90);
+    assert!(terms.1 > 100 && statements.1 > 30);
     // A hypothesis no text can name is not marked where it is mentioned; the statement binds it anew.
     let start = server.proof_start(None, snapshot, "theorem R.h : ∀ n : Nat, n = n", true, &limits).unwrap();
     let step = server.proof_tactic(None, start.proof.unwrap(), "intro", true, &limits).unwrap();
@@ -377,7 +376,8 @@ fn steps_over_json_rpc() {
     assert!(open["error"]["message"].as_str().unwrap().contains("open goal"), "{open}");
     let done = ask("proof/finish", json!({"proof": batch["result"]["results"][2]["proof"]}));
     assert_eq!(done["result"]["status"], "checked", "{done}");
-    assert_eq!(done["result"]["declarations"][0]["names"][0], "J.a");
+    // The theorem after the lemmas made for it.
+    assert_eq!(done["result"]["declarations"][0]["names"].as_array().unwrap().last().unwrap(), "J.a");
     assert_eq!(done["result"]["source"], "theorem J.a (n : Nat) (h : 0 < n) : n ≠ 0 := by\n  omega");
     assert_eq!(ask("proof/release", json!({"proof": proof}))["result"]["released"], true);
     assert!(ask("proof/tactic", json!({"proof": proof, "tactic": "omega"}))["error"]["message"].as_str().unwrap().contains("no proof state"));

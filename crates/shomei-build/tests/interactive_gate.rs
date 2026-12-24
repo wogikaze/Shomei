@@ -195,12 +195,15 @@ fn a_file_of_a_corpus_edited() {
             document.finish();
             (errors(&document), started.elapsed(), document)
         };
-        let (found, whole, mut document) = anew(&text);
-        println!("[interactive] {name}: opened in {:.2} s, {} commands, reports: {found:?}", whole.as_secs_f64(), document.progress().0);
+        let (found, opening, mut document) = anew(&text);
+        println!("[interactive] {name}: opened in {:.2} s, {} commands, reports: {found:?}", opening.as_secs_f64(), document.progress().0);
         // After the last and in the middle of the longest proof, by its layout.
         let (_, commands) = parts(&text);
         let longest = commands.iter().filter_map(|c| steps(c).map(|(_, s)| s)).max_by_key(Vec::len).expect("the file has a proof");
         let places: Vec<(&str, &String)> = vec![("the end", longest.last().unwrap()), ("the middle", &longest[longest.len() / 2])];
+        // The first edit of a theorem far back in the file may run its proof from the beginning: the answers to
+        // instance problems that the file had there are not kept past what came after it.  The ones after it do not.
+        let mut first = true;
         for (place, tactic) in places {
             let at = text.find(&format!("\n{}\n", whole(std::slice::from_ref(tactic)))).expect("the tactic is in the file") + 1;
             for (what, insert) in [("skip", "  skip\n"), ("a tactic in error", "  exact Nat.zero\n"), ("nothing", "")] {
@@ -212,8 +215,9 @@ fn a_file_of_a_corpus_edited() {
                 let took = started.elapsed();
                 println!("[interactive] {name}: {what} at {place}: {:.3} s, {:?}", took.as_secs_f64(), document.work);
                 assert_eq!(document.work.checked, 1, "{name}: an edit in a proof is about one theorem");
-                assert!(document.work.taken > 0 || longest.len() < 3, "{name}: nothing was taken from the states before the edit");
+                assert!(document.work.taken > 0 || longest.len() < 3 || first, "{name}: nothing was taken from the states before the edit");
                 assert_eq!(errors(&document), anew(&edited).0, "{name}: {what} at {place}");
+                first = false;
             }
         }
     }

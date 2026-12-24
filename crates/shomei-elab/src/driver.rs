@@ -77,6 +77,7 @@ pub struct Saved {
     /// What the names a command makes for itself depend on.
     quotations: crate::elab::hygiene::TakenQuotations,
     fresh: (u64, u64),
+    app_builder: u64,
 }
 
 /// The bytes a text of a goal may have.
@@ -473,7 +474,7 @@ impl FileElab {
         // is when the next command begins.
         self.e.reset();
         let e = &self.e;
-        Saved { environment: e.m.environment_checkpoint(), kept: e.kept_mark(), namespaces: (e.file_namespaces.clone(), e.new_namespaces.len()), answers: e.m.xcache.stored, quotations: crate::elab::hygiene::taken_quotations(), fresh: e.m.fresh_counters() }
+        Saved { environment: e.m.environment_checkpoint(), kept: e.kept_mark(), namespaces: (e.file_namespaces.clone(), e.new_namespaces.len()), answers: e.m.xcache.stored, quotations: crate::elab::hygiene::taken_quotations(), fresh: e.m.fresh_counters(), app_builder: e.app_builder_fresh }
     }
 
     /// Give up what was added to the environment since `saved` was taken.
@@ -490,6 +491,7 @@ impl FileElab {
         e.new_namespaces.truncate(saved.namespaces.1);
         crate::elab::hygiene::return_quotations(&saved.quotations);
         e.m.set_fresh_counters(saved.fresh);
+        e.app_builder_fresh = saved.app_builder;
     }
 
     /// Keep the states of proofs, at most `most`, for later elaborations to go on from ([`crate::elab::steps`]).

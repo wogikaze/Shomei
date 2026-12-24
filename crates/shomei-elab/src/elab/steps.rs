@@ -251,8 +251,9 @@ impl<C: Core> Elab<C> {
     pub(super) fn arm_steps(&mut self, code: &Syntax, body: bool) {
         let Some(steps) = &mut self.steps else { return };
         steps.armed = None;
-        let known = steps.place != 0;
-        let plain = known && !self.info.enabled && self.sub_proofs.is_none() && !self.suppress_elab_errors;
+        // Of an environment that is not told apart nothing is kept, but its goals can be looked at.
+        let wanted = steps.place != 0 || steps.look.is_some();
+        let plain = wanted && !self.info.enabled && self.sub_proofs.is_none() && !self.suppress_elab_errors;
         if body && plain && code.kind() == self.k.tactic_seq && code.arg(0).kind() == self.k.tactic_seq1 {
             steps.armed = Some(Arc::as_ptr(&code.arg(0).arg(0).0));
         }
@@ -283,17 +284,20 @@ impl<C: Core> Elab<C> {
     /// Run the items of a proof, from the latest kept state that a proof with the same first items has left, and keep
     /// the state after each.
     pub(super) fn eval_kept_items(&mut self, items: &Syntax, kind: Name, goals: &mut Goals) -> R<()> {
-        let mut run = self.take_up_steps(items, goals);
-        for (i, item) in items.args().iter().enumerate().skip(run.next) {
+        let known = self.steps.as_ref().is_some_and(|s| s.place != 0);
+        let mut run = known.then(|| self.take_up_steps(items, goals));
+        for (i, item) in items.args().iter().enumerate().skip(run.as_ref().map_or(0, |r| r.next)) {
             if i % 2 == 1 {
                 self.token_info(item, kind, goals)?;
                 continue;
             }
-            if let Some(steps) = &mut self.steps {
+            if known && let Some(steps) = &mut self.steps {
                 steps.run += 1;
             }
             self.eval_tactic(item, goals)?;
-            self.keep_step(&mut run, item, goals);
+            if let Some(run) = &mut run {
+                self.keep_step(run, item, goals);
+            }
         }
         if self.steps.as_ref().is_some_and(|s| s.look.is_some()) {
             self.look_at(goals)?;

@@ -140,7 +140,10 @@ fn a_fragment_of_several_commands_and_a_snapshot_made_of_it() {
     assert_eq!((on_it.status(), on_it.commands[0].origin), (Status::Checked, "own"), "{on_it:?}");
     // Further on too, and an axiom under the host's theorem is seen by what stands on it.
     let kept = server.check(on_it.snapshot.unwrap(), FOREIGN, &Limits::default(), true).unwrap();
+    // (The command in error that the snapshot's text has does not keep the host from it.)
+    assert_eq!((kept.status(), kept.commands[0].origin), (Status::Checked, "fallback"), "{kept:?}");
     let axioms = kept.commands[0].axioms.clone();
+    assert!(!axioms.is_empty());
     let above = server.check(kept.snapshot.unwrap(), "theorem Shomei.above : 10 + 10 = 20 ∧ 1 + 1 = 1 + 1 := ⟨Shomei.foreign, Shomei.on 1⟩", &with(Policy::None), false).unwrap();
     assert_eq!((above.status(), &above.commands[0].axioms), (Status::Checked, &axioms), "{above:?}");
     // The host's theorem is declared: another of the name is in error.
@@ -224,7 +227,7 @@ fn an_open_file_is_told_what_the_host_made() {
     let later = until(&|found| found.iter().any(|d| d["code"] == "fallback"));
     assert_eq!(later.len(), 2, "{later:?}");
     let of = |d: &Value| (d["severity"].as_u64().unwrap(), d["code"].as_str().unwrap().to_string(), d["range"]["start"]["line"].as_u64().unwrap());
-    assert_eq!(later.iter().map(of).collect::<Vec<_>>(), [(3, "fallback".into(), 4), (1, "fallback".into(), 8)], "{later:?}");
+    assert_eq!(later.iter().map(of).collect::<Vec<_>>(), [(3, "fallback".into(), 4), (1, "fallback".into(), 9)], "{later:?}");
     // An edit after the commands leaves the verdicts where they are, without the host.
     notify("textDocument/didChange", json!({ "textDocument": { "uri": uri, "version": 2 }, "contentChanges": [{ "text": format!("{text}\ntheorem more : True := by trivial\n") }] }));
     let after = until(&|_| true);

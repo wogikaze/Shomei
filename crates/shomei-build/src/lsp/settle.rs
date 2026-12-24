@@ -35,8 +35,9 @@ pub struct Settled {
     pub lines: Vec<usize>,
 }
 
+/// The key of the verdict about the last command of `text`: the space after it is not of it.
 pub fn key(text: &str) -> Key {
-    Sha256::digest(text).into()
+    Sha256::digest(text.trim_end()).into()
 }
 
 /// The options of the file's library as commands before the ones of the file, on one line, and how many they are.

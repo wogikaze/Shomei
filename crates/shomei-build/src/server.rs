@@ -152,6 +152,9 @@ pub(crate) struct SnapshotData {
     text: String,
     /// The commands of the text that are the host's: the line each begins on, and what the host made of the text.
     adopted: Vec<(usize, Files)>,
+    /// The lines of the commands of the text that are in error: they declare nothing here, and the host is given the
+    /// text without them, which it would have nothing to say of otherwise.
+    failed: Vec<(usize, usize)>,
 }
 
 /// How many states of proofs a worker keeps for the proofs that begin alike.
@@ -261,7 +264,7 @@ impl Server {
         }
         let text: String = imports.iter().map(|m| format!("import {m}\n")).collect();
         let id = self.fresh();
-        self.snapshots.lock().unwrap().insert(id, Arc::new(SnapshotData { pack: pack.to_path_buf(), text, adopted: Vec::new() }));
+        self.snapshots.lock().unwrap().insert(id, Arc::new(SnapshotData { pack: pack.to_path_buf(), text, adopted: Vec::new(), failed: Vec::new() }));
         Ok(id)
     }
 
@@ -353,7 +356,7 @@ impl Server {
         }
         let started = Instant::now();
         let whole = format!("{}{}\n", data.text, source.trim_end());
-        let mut text = for_the_host(&whole, &own.commands);
+        let mut text = data.failed.iter().fold(for_the_host(&whole, &own.commands), |text, &lines| without_lines(&text, lines));
         let mut found_files = None;
         for &i in &wanted {
             own.commands[i].reason = own.commands[i].messages.first().cloned();
@@ -431,7 +434,7 @@ impl Server {
                     adopted.extend(own.commands.iter().filter(|c| c.origin == "fallback" && matches!(c.status, Status::Checked | Status::Incomplete)).map(|c| (c.lines.0, files.clone())));
                 }
                 let id = self.fresh();
-                self.snapshots.lock().unwrap().insert(id, Arc::new(SnapshotData { pack: data.pack.clone(), text: whole, adopted }));
+                self.snapshots.lock().unwrap().insert(id, Arc::new(SnapshotData { pack: data.pack.clone(), text: whole, adopted, failed: failed_after(&data, &own) }));
                 own.snapshot = Some(id);
             }
         }
@@ -443,14 +446,20 @@ impl Server {
         let kept = keep.then(|| self.fresh());
         if let Some(id) = kept {
             let text = format!("{}{}\n", data.text, source.trim_end());
-            self.snapshots.lock().unwrap().insert(id, Arc::new(SnapshotData { pack: data.pack.clone(), text, adopted: data.adopted.clone() }));
+            self.snapshots.lock().unwrap().insert(id, Arc::new(SnapshotData { pack: data.pack.clone(), text, adopted: data.adopted.clone(), failed: data.failed.clone() }));
         }
-        let answer = self.cancellable(request, |cancel| self.send(snapshot, data, Some(proof_of(snapshot, source)), Ask::Check { source: source.to_string(), limits: limits.clone(), keep: kept, cancel }).and_then(Self::wait));
+        let answer = self.cancellable(request, |cancel| self.send(snapshot, data.clone(), Some(proof_of(snapshot, source)), Ask::Check { source: source.to_string(), limits: limits.clone(), keep: kept, cancel }).and_then(Self::wait));
         let checked = match answer {
             Ok(Answer::Checked(checked)) => Ok(checked),
             Ok(_) => Err("a worker answered another question".to_string()),
             Err(e) => Err(e),
         };
+        if let Some(id) = kept
+            && let Ok(checked) = &checked
+            && let Some(made) = self.snapshots.lock().unwrap().get_mut(&id)
+        {
+            *made = Arc::new(SnapshotData { pack: made.pack.clone(), text: made.text.clone(), adopted: made.adopted.clone(), failed: failed_after(&data, checked) });
+        }
         // The snapshot that was to be made and was not.
         if let Some(id) = kept
             && !checked.as_ref().is_ok_and(|c| c.snapshot == Some(id))
@@ -1114,6 +1123,11 @@ fn check(loaded: &mut Loaded, position: &mut Position, source: &str, limits: &Li
 /// The line of the byte `at`, from 1.
 fn line_of(text: &str, at: usize) -> usize {
     1 + text.as_bytes()[..at.min(text.len())].iter().filter(|b| **b == b'\n').count()
+}
+
+/// The lines in error of the text of `data` with the fragment that `checked` is about.
+fn failed_after(data: &SnapshotData, checked: &Checked) -> Vec<(usize, usize)> {
+    data.failed.iter().copied().chain(checked.commands.iter().filter(|c| c.status == Status::Failed).map(|c| c.lines)).collect()
 }
 
 /// `text` with the lines from the first to the second of `lines` left empty.
