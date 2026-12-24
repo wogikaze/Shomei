@@ -97,6 +97,7 @@ pub fn elab_meta_version_id() -> String {
 /// compiled tool: the toolchain runs it as a script, over the tool's library for the output tables, so that a
 /// change to it leaves the tool (and what was written with it: the packs) as it is.
 const GOALS_SOURCE: &str = include_str!("../lean-goals/Goals.lean");
+const VERDICTS_SOURCE: &str = include_str!("../lean-goals/Verdicts.lean");
 
 /// The identifier of the goals program and of what it writes with.
 pub fn goals_version_id() -> String {
@@ -323,16 +324,32 @@ impl HostTool {
     /// of its syntax, its kind, the terms of its goals: each goal with its
     /// hypotheses bound).
     pub fn goals(&self, lean_path: &[PathBuf], file: &Path, module: &str, options: &[(String, String)], out: &Path, timeout: Duration) -> Result<()> {
-        let dir = cache_dir()?.join("host-goals").join(goals_version_id());
-        let script = dir.join("Goals.lean");
+        self.script("Goals", GOALS_SOURCE, "the goals", lean_path, file, module, options, out, timeout)
+    }
+
+    /// Have the official Lean elaborate `file` as the module `module` and write to `out` the places of its
+    /// errors, one line `LINE COLUMN` each (`lean-goals/Verdicts.lean`).
+    pub fn verdicts(&self, lean_path: &[PathBuf], file: &Path, module: &str, options: &[(String, String)], out: &Path, timeout: Duration) -> Result<()> {
+        self.script("Verdicts", VERDICTS_SOURCE, "the verdicts", lean_path, file, module, options, out, timeout)
+    }
+
+    /// Run a program of the tool's that Lean interprets (`lean --run`) on a file: `name` with the text `source`.
+    #[allow(clippy::too_many_arguments)]
+    fn script(&self, name: &str, source: &str, what: &str, lean_path: &[PathBuf], file: &Path, module: &str, options: &[(String, String)], out: &Path, timeout: Duration) -> Result<()> {
+        let mut hash = Sha256::new();
+        hash.update(part_id(&["ShomeiHost/Out.lean"]).as_bytes());
+        hash.update(source.as_bytes());
+        let id: String = hash.finalize().iter().take(12).map(|b| format!("{b:02x}")).collect();
+        let dir = cache_dir()?.join("host-goals").join(id);
+        let script = dir.join(format!("{name}.lean"));
         if !script.is_file() {
             // One writer at a time in this process; another process writes the same text beside it.
             static WRITING: Mutex<()> = Mutex::new(());
             let _guard = WRITING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             if !script.is_file() {
                 std::fs::create_dir_all(&dir).map_err(|e| io_err(dir.display(), e))?;
-                let staging = dir.join(format!(".Goals.{}.lean", std::process::id()));
-                std::fs::write(&staging, GOALS_SOURCE).map_err(|e| io_err(staging.display(), e))?;
+                let staging = dir.join(format!(".{name}.{}.lean", std::process::id()));
+                std::fs::write(&staging, source).map_err(|e| io_err(staging.display(), e))?;
                 if let Err(e) = std::fs::rename(&staging, &script)
                     && !script.is_file()
                 {
@@ -358,7 +375,7 @@ impl HostTool {
         for (name, value) in options {
             command.arg(format!("{name}={value}"));
         }
-        self.finish("the goals", run(&mut command, timeout))?;
+        self.finish(what, run(&mut command, timeout))?;
         Ok(())
     }
 

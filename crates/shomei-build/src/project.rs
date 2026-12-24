@@ -133,6 +133,11 @@ pub struct ProjectOptions {
     /// Elaborate the proofs of the theorems whose statements Shomei makes, and take the theorems the kernel
     /// accepts as Shomei proved them for its own.
     pub proofs: bool,
+    /// Texts to elaborate in the places of the sources of some modules, by module.  The host's part is of the
+    /// sources as they are on disk: a text here has to declare the same things at the same places (the line and
+    /// column each declaration begins at), as a copy with changes inside proofs does.  For judging changed
+    /// proofs (`quality/conformance.md`, 証明破壊) without building the project again.
+    pub overlay: Option<std::sync::Arc<FxHashMap<String, String>>>,
 }
 
 impl Default for ProjectOptions {
@@ -153,6 +158,7 @@ impl Default for ProjectOptions {
             optimistic: false,
             reuse_modules: true,
             proofs: true,
+            overlay: None,
         }
     }
 }
@@ -375,8 +381,9 @@ impl ProjectReport {
         let mut out = String::from("{");
         out.push_str(&format!("\"project\":{},\"host\":{},", quote(&self.project), quote(self.host)));
         out.push_str(&format!(
-            "\"versions\":{{\"shomei\":{},\"lean\":{},\"hostTool\":{}}},",
+            "\"versions\":{{\"shomei\":{},\"aitp\":{},\"lean\":{},\"hostTool\":{}}},",
             quote(env!("CARGO_PKG_VERSION")),
+            quote(shomei_aitp::VERSION),
             quote(LEAN_VERSION),
             quote(&tool::version_id())
         ));
@@ -1052,7 +1059,10 @@ fn check_on_this_thread(host: &Host, workspace: &Workspace, options: &ProjectOpt
     for position in 0..stages.len() {
         let stage = &stages[position];
         let info = &stage.module.info;
-        let text = modules.get(&stage.display).and_then(|path| std::fs::read_to_string(path).ok());
+        let text = match options.overlay.as_ref().and_then(|overlay| overlay.get(&stage.display)) {
+            Some(text) => Some(text.clone()),
+            None => modules.get(&stage.display).and_then(|path| std::fs::read_to_string(path).ok()),
+        };
         let lean = if stage.is_dependency { Vec::new() } else { crate::statements::lean_options(workspace, &stage.display) };
 
         // What the host registered about the module's declarations, for elaborating it and the modules after it.
@@ -1511,6 +1521,7 @@ fn module_key(
         hasher.update(part.as_bytes());
     };
     put(env!("CARGO_PKG_VERSION"));
+    put(shomei_aitp::VERSION);
     put(&tool::version_id());
     put(&tool::elab_meta_version_id());
     put(host.kind.name());

@@ -133,6 +133,9 @@ M2.2)
     # small project that imports Mathlib: every theorem is Shomei's own,
     # and the goals after each tactic are the host's.
     cargo test --release -p shomei-build --test mathlib_gate -- --include-ignored --nocapture --test-threads 1
+    # Proofs broken mechanically, one change to a theorem a round: none
+    # that the official Lean turns down is taken for Shomei's own (S1).
+    cargo test --release -p shomei-build --test mutation_gate a_broken_proof -- --include-ignored --nocapture --test-threads 1
     ;;
 *)
     echo "usage: scripts/gate.sh <sub-goal>, one of: M0.1 M0.2 M0.3 M0.4 M1.1 M1.2 M1.3 M1.4 M2.1 M2.2" >&2

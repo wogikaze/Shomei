@@ -244,6 +244,12 @@ impl FileElab {
         let _ = e.take_effects();
         e.leave_top_level_command();
         errors.extend(e.logged_errors());
+        // Where elaboration goes on after an error, a synthetic `sorry` stands in the term.  The kernel takes
+        // `sorryAx` for the axiom it is, so such a term is never handed on, whether or not the error itself was
+        // logged: it is only with one of the two that nothing slips through when the other fails.
+        if errors.is_empty() && made.iter().any(|c| std::iter::once(c.ty).chain(c.value_if_ready()).any(|x| e.has_synthetic_sorry(x))) {
+            errors.push("an error that was not logged: `sorry` stands in what was made".to_string());
+        }
         let mut unsupported = crate::elab::lean_meta::take_unsupported();
         unsupported.extend(self.always.iter().cloned());
         if !(keep && errors.is_empty() && unsupported.is_empty() && !stated.is_empty()) {

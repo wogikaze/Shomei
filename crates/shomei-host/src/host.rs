@@ -320,6 +320,16 @@ impl Host {
         }
     }
 
+    /// Have the official Lean elaborate the file at `path` as the module `module` of `workspace` and write the
+    /// places of its errors to `out`, one line `LINE COLUMN` each.  The file need not be the module's own: a
+    /// changed copy of it is judged as the module would be.
+    pub fn export_verdicts(&self, workspace: &Workspace, path: &Path, module: &str, options: &[(String, String)], out: &Path, timeout: Duration) -> Result<()> {
+        match self.kind {
+            HostKind::Lean => HostTool::get(&self.lean)?.verdicts(&workspace.lean_path(&self.lean), path, module, options, out, timeout),
+            HostKind::Leap => err("the verdicts on a changed file are the official Lean's only"),
+        }
+    }
+
     /// Elaborate, with Leap and inside the project, a file that imports
     /// `roots`, defines the host tool, and runs `body` as a command.
     fn run_leap_driver(&self, workspace: &Workspace, roots: &[String], body: &str, timeout: Duration) -> Result<()> {

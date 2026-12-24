@@ -461,12 +461,12 @@ impl<C: Core> Elab<C> {
         }
         // The macros of the kind come before the elaborator's own tactic of it (Lean's `expandEval`): for `rfl`,
         // which is macros only, and for a kind a library outside Lean's own has a macro for.  When they all fail,
-        // the elaborator's own tactic is the last to try, and the failure is the first one's.
+        // the elaborator's own tactic is the last to try, and the failure is the last one's.
         let mut macros_failed = None;
         if k == self.k.tactic_rfl || !self.module_macros_for(k).is_empty() || self.tactic_macros_first(k) {
             match self.tactic_macros(stx, goals)? {
                 super::lean_meta::TacticMacros::Done => return Ok(()),
-                super::lean_meta::TacticMacros::Failed(first) => macros_failed = Some(first),
+                super::lean_meta::TacticMacros::Failed(failure) => macros_failed = Some(failure),
                 super::lean_meta::TacticMacros::None => {}
             }
         }
@@ -488,8 +488,8 @@ impl<C: Core> Elab<C> {
             if let Some(s) = before_record {
                 self.restore_elab(&s);
             }
-            if let Some(first) = macros_failed {
-                return Err(first.raise());
+            if let Some(failure) = macros_failed {
+                return Err(self.raise_macro_failure(*failure, goals));
             }
             if let Some(r) = self.lean_meta_tactic(stx, goals) {
                 return r;

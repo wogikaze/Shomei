@@ -54,13 +54,21 @@ pub(in crate::elab) fn syntax_view() -> Option<Rc<dyn SyntaxView>> {
 }
 
 /// What trying the macros of a tactic's kind came to ([`Elab::tactic_macros`]).
-pub(in crate::elab) enum TacticMacros {
+pub(in crate::elab) enum TacticMacros<C: Core> {
     /// The expansion of one ran through.
     Done,
-    /// Every one that took the tactic failed: the failure of the first.
-    Failed(crate::meta::Caught),
+    /// Every one that took the tactic failed: the failure of the last.
+    Failed(Box<MacroFailure<C>>),
     /// None took the tactic.
     None,
+}
+
+/// How the expansion of a tactic failed (Lean's `EvalTacticFailure`): the exception, and the state it left.
+pub(in crate::elab) struct MacroFailure<C: Core> {
+    caught: crate::meta::Caught,
+    base: crate::elab::app::ElabSaved<C>,
+    state: crate::elab::app::ElabBranch<C::Snap>,
+    goals: crate::elab::tactic::Goals,
 }
 
 impl<C: Core> Elab<C> {
@@ -645,7 +653,7 @@ impl<C: Core> Elab<C> {
     pub(in crate::elab) fn lean_meta_tactic(&mut self, stx: &Stx, goals: &mut crate::elab::tactic::Goals) -> Option<R<()>> {
         Some(match self.tactic_macros(stx, goals) {
             Ok(TacticMacros::Done) => Ok(()),
-            Ok(TacticMacros::Failed(first)) => Err(first.raise()),
+            Ok(TacticMacros::Failed(failure)) => Err(self.raise_macro_failure(*failure, goals)),
             Ok(TacticMacros::None) => {
                 let kind = self.m.st_ref().names.display(stx.kind()).to_string();
                 // The tactics of libraries that Shomei has its own version of.
@@ -668,9 +676,10 @@ impl<C: Core> Elab<C> {
     /// Lean's `expandEval` over the macros of the kind of the tactic `stx`: each macro in force, the newest first,
     /// expands the tactic (by the first of its alternatives whose pattern takes it; a macro none of whose patterns
     /// does is passed over), and the expansion runs; one that fails is undone, and the next macro is tried.  The
-    /// first that succeeds decides.  When all fail, the failure is the first one's.  A macro whose definition is
+    /// first that succeeds decides.  When all fail, the failure is the last one's, with the state it left behind
+    /// (`throwExs`): the errors an aborted expansion logged are the only trace of why it failed.  A macro whose definition is
     /// code cannot be tried: the tactic is unsupported then (a macro before it that succeeded has decided already).
-    pub(in crate::elab) fn tactic_macros(&mut self, stx: &Stx, goals: &mut crate::elab::tactic::Goals) -> R<TacticMacros> {
+    pub(in crate::elab) fn tactic_macros(&mut self, stx: &Stx, goals: &mut crate::elab::tactic::Goals) -> R<TacticMacros<C>> {
         let crate::syntax::Node::Node(kind, _) = &*stx.0 else { return Ok(TacticMacros::None) };
         let kind = *kind;
         let defs = syntax_view().map(|view| view.macros(kind)).unwrap_or_default();
@@ -681,8 +690,7 @@ impl<C: Core> Elab<C> {
             return Ok(TacticMacros::Done);
         }
         let null = self.m.st().names.of("null");
-        let mut first: Option<crate::meta::Caught> = None;
-        let mut tried = false;
+        let mut failure: Option<Box<MacroFailure<C>>> = None;
         for def in &defs {
             let def = &finished(def);
             let Some(native) = &def.native else {
@@ -707,19 +715,31 @@ impl<C: Core> Elab<C> {
                 break;
             }
             let Some(expansion) = expansion else { continue };
-            tried = true;
-            match self.backtracking(goals, |me, gs| me.with_macro_scope(scope, |me| me.eval_tactic(&expansion, gs)))? {
+            let base = self.save_elab();
+            let (saved_goals, lctx) = (goals.clone(), self.m.lctx());
+            match self.with_macro_scope(scope, |me| me.eval_tactic(&expansion, goals)) {
                 Ok(()) => return Ok(TacticMacros::Done),
-                Err(caught) => {
-                    first.get_or_insert(caught);
+                Err(ex) => {
+                    let caught = ex.into_caught().map_err(crate::meta::Runtime::raise)?;
+                    let state = self.elab_branch(&base);
+                    self.restore_elab(&base);
+                    self.m.set_lctx(lctx);
+                    let left = std::mem::replace(goals, saved_goals);
+                    // The elaborator declining the syntax is no failure to report.
+                    if !matches!(caught, crate::meta::Caught::UnsupportedSyntax) {
+                        failure = Some(Box::new(MacroFailure { caught, base, state, goals: left }));
+                    }
                 }
             }
         }
-        Ok(match first {
-            Some(first) => TacticMacros::Failed(first),
-            None if tried => TacticMacros::Failed(crate::meta::Caught::Error("the tactic failed".into())),
-            None => TacticMacros::None,
-        })
+        Ok(failure.map_or(TacticMacros::None, TacticMacros::Failed))
+    }
+
+    /// Lean's `throwExs`: the state the failed expansion left, and its exception.
+    pub(in crate::elab) fn raise_macro_failure(&mut self, failure: MacroFailure<C>, goals: &mut crate::elab::tactic::Goals) -> crate::meta::Ex {
+        self.goto_elab(&failure.base, &failure.state);
+        *goals = failure.goals;
+        failure.caught.raise()
     }
 
     /// A match the compilation of which is stuck: an error.
