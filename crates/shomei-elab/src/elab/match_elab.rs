@@ -440,7 +440,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `synthesizeSyntheticMVarsUsingDefault`.
-    fn synthesize_using_defaults(&mut self) -> R<()> {
+    pub(super) fn synthesize_using_defaults(&mut self) -> R<()> {
         self.synthesize(super::Postpone::Yes)?;
         while self.synthesize_using_default_pub()? {
             self.synthesize(super::Postpone::Yes)?;

@@ -1824,6 +1824,18 @@ pub struct SimprocEntry {
     pub module: u32,
 }
 
+/// An entry of the extension `set` that a library declares for a tactic of its own ([`crate::record::Record::LibEntry`]).
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct LibEntry {
+    pub name: Name,
+    pub set: Name,
+    pub names: Vec<Name>,
+    pub nums: Vec<u32>,
+    pub keys: Vec<crate::meta::discr::Key>,
+    pub scope: Option<Name>,
+    pub module: u32,
+}
+
 /// An entry a module adds to the environment, for its own declarations or imported ones: a declaration sees it
 /// only if it sees the module. [`Info::view`] makes the maps below from the entries of the modules a declaration
 /// sees, in load order.
@@ -1950,6 +1962,8 @@ pub struct Info {
     /// Unscoped instance entries added in the zygote while an asynchronous `inst-restage` helper child is writing `inst-N.bin`.
     pub(crate) inst_restage_delta: Option<Vec<(Box<[crate::meta::discr::Key]>, u32)>>,
     pub simprocs: crate::shared::Shared<Vec<SimprocEntry>>,
+    /// The entries of the extensions of libraries, in load order.
+    pub lib_entries: crate::shared::Shared<Vec<LibEntry>>,
     pub red: Reducibility,
     pub instances: InstVec,
     /// Total instance records loaded or added (matches `instances.len()` outside local-only appends).

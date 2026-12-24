@@ -235,6 +235,21 @@ def emitModuleEntries (o : MetaOut) (env : Environment) (i : ModuleIdx) : IO Uni
     let (scope, e) := scopeOf e
     o.emit [(kind, nameToJson e.key), ("decl", nameToJson e.declName), ("scope", scope)]
 
+/-- An entry `t` of the simp set `set`. -/
+def emitSimpTheorem (o : MetaOut) (set : Name) (scope : Json) (t : Meta.SimpTheorem) : IO Unit := do
+  let (n, inv) := match t.origin with
+    | .decl n _ inv => (nameToJson n, inv)
+    | _ => (Json.null, false)
+  -- The proof is the declaration itself, or the auxiliary lemma its preprocessing produced
+  -- (an equation from a non-equation, `←`, a conjunct).
+  let proof := match t.proof with
+    | .const p _ => nameToJson p
+    | _ => Json.null
+  o.emit [("simp", nameToJson set), ("thm", n), ("proof", proof),
+    ("levelParams", Json.arr (t.levelParams.map nameToJson)), ("inv", toJson inv),
+    ("keys", toJson (t.keys.map keyToString)), ("priority", t.priority), ("post", toJson t.post),
+    ("perm", toJson t.perm), ("rfl", toJson t.rfl), ("scope", scope)]
+
 /-- A module's entries of every simp set and simproc set, sets in name order. -/
 def emitSimpEntries (o : MetaOut) (env : Environment) (i : ModuleIdx) : IO Unit := do
   let sets := (← Meta.simpExtensionMapRef.get).toArray.qsort (fun a b => Name.lt a.1 b.1)
@@ -248,19 +263,7 @@ def emitSimpEntries (o : MetaOut) (env : Environment) (i : ModuleIdx) : IO Unit 
     for e in ext.ext.getModuleEntries env i do
       let (scope, e) := scopeOf e
       match e with
-      | .thm t =>
-        let (n, inv) := match t.origin with
-          | .decl n _ inv => (nameToJson n, inv)
-          | _ => (Json.null, false)
-        -- The proof is the declaration itself, or the auxiliary lemma its preprocessing produced
-        -- (an equation from a non-equation, `←`, a conjunct).
-        let proof := match t.proof with
-          | .const p _ => nameToJson p
-          | _ => Json.null
-        o.emit [("simp", nameToJson attr), ("thm", n), ("proof", proof),
-          ("levelParams", Json.arr (t.levelParams.map nameToJson)), ("inv", toJson inv),
-          ("keys", toJson (t.keys.map keyToString)), ("priority", t.priority), ("post", toJson t.post),
-          ("perm", toJson t.perm), ("rfl", toJson t.rfl), ("scope", scope)]
+      | .thm t => emitSimpTheorem o attr scope t
       | .toUnfold n => o.emit [("simp", nameToJson attr), ("unfold", nameToJson n), ("scope", scope)]
       | .toUnfoldThms n thms =>
         o.emit [("simp", nameToJson attr), ("unfoldThms", nameToJson n),
@@ -428,6 +431,140 @@ def emitPatternEntries (o : MetaOut) (env : Environment) (i : ModuleIdx) : IO Un
   for e in entriesAt PatternEntry env i positivity do
     emit positivity Json.null e
 
+/-! The entries of the extensions of Mathlib's tactics, declared here as Mathlib declares them. -/
+
+/-- `Mathlib.Tactic.Push.Head`. -/
+inductive PushHead where
+| const (c : Name)
+| lambda
+| forall
+
+/-- `Mathlib.Tactic.GCongr.GCongrKey`. -/
+structure GCongrKey where
+  relName : Name
+  head : Name
+  arity : Nat
+
+/-- `Mathlib.Tactic.GCongr.GCongrHyp`. -/
+structure GCongrHyp where
+  lhsIdx : Nat
+  rhsIdx : Nat
+  hypIdx : Nat
+  hypsPos : List (Option Nat)
+  isContra : Bool
+
+/-- `Mathlib.Tactic.GCongr.GCongrLemma`. -/
+structure GCongrLemma where
+  keys : List GCongrKey
+  declName : Name
+  mainSubgoals : Array GCongrHyp
+  numHyps : Nat
+  prio : Nat
+  numVarying : Nat
+  forGrw : Bool
+
+/-- `Mathlib.Meta.FunProp.FunPropDecl`. -/
+structure FunPropDecl where
+  funPropName : Name
+  path : Array Meta.DiscrTree.Key
+  funArgId : Nat
+
+/-- `Mathlib.Meta.FunProp.LambdaTheoremArgs`. -/
+inductive LambdaTheoremArgs
+  | id
+  | const
+  | apply
+  | comp (fArgId gArgId : Nat)
+  | pi
+
+/-- `Mathlib.Meta.FunProp.LambdaTheorem`. -/
+structure LambdaTheorem where
+  funPropName : Name
+  thmName : Name
+  thmArgs : LambdaTheoremArgs
+
+/-- `Mathlib.Meta.FunProp.Origin`. -/
+inductive FunPropOrigin where
+  | decl (name : Name)
+  | fvar (fvarId : FVarId)
+
+/-- `Mathlib.Meta.FunProp.TheoremForm`. -/
+inductive TheoremForm where
+  | uncurried | comp
+
+/-- `Mathlib.Meta.FunProp.FunctionTheorem`. -/
+structure FunctionTheorem where
+  funPropName : Name
+  thmOrigin : FunPropOrigin
+  funOrigin : FunPropOrigin
+  mainArgs : Array Nat
+  appliedArgs : Nat
+  priority : Nat
+  form : TheoremForm
+
+/-- `Mathlib.Meta.FunProp.GeneralTheorem`, whose keys (of a `RefinedDiscrTree`) are not read. -/
+structure GeneralTheorem where
+  funPropName : Name
+  thmName : Name
+  keys : List NonScalar
+  priority : Nat
+
+/-- The entries module `i` adds to the extensions of `symm` and of Mathlib's `push`, `pull`, `gcongr` and `fun_prop`.
+What the names and numbers of a record are is written in `shomei-elab` where they are read. -/
+def emitLibraryEntries (o : MetaOut) (env : Environment) (i : ModuleIdx) : IO Unit := do
+  let emit (set decl : Name) (names : Array Name) (nums : Array Nat) (keys : Array Meta.DiscrTree.Key) (scope : Json) :=
+    o.emit [("entry", nameToJson decl), ("set", nameToJson set), ("names", Json.arr (names.map nameToJson)),
+      ("nums", toJson nums), ("keys", toJson (keys.map keyToString)), ("scope", scope)]
+  for e in Meta.Symm.symmExt.ext.getModuleEntries env i do
+    let (scope, (n, keys)) := scopeOf e
+    emit `Lean.Meta.Symm.symmExt n #[] #[] keys scope
+  let push := `Mathlib.Tactic.Push.pushExt
+  for e in entriesAt (ScopedEnvExtension.Entry Meta.SimpTheorem) env i push do
+    let (scope, t) := scopeOf e
+    emitSimpTheorem o push scope t
+  let pull := `Mathlib.Tactic.Push.pullExt
+  for e in entriesAt (ScopedEnvExtension.Entry (Meta.SimpTheorem × PushHead)) env i pull do
+    let (scope, (t, _)) := scopeOf e
+    emitSimpTheorem o pull scope t
+  let gcongr := `Mathlib.Tactic.GCongr.gcongrExt
+  for e in entriesAt (ScopedEnvExtension.Entry GCongrLemma) env i gcongr do
+    let (scope, l) := scopeOf e
+    let names := l.keys.toArray.flatMap fun k => #[k.relName, k.head]
+    let hyps := l.mainSubgoals.flatMap fun h =>
+      #[h.lhsIdx, h.rhsIdx, h.hypIdx, h.isContra.toNat, h.hypsPos.length] ++
+        h.hypsPos.toArray.map fun p => match p with | some p => p + 1 | none => 0
+    emit gcongr l.declName names
+      (#[l.numHyps, l.prio, l.numVarying, l.forGrw.toNat, l.keys.length] ++ l.keys.toArray.map (·.arity) ++
+        #[l.mainSubgoals.size] ++ hyps) #[] scope
+  let forward := `Mathlib.Tactic.GCongr.forwardExt
+  for n in entriesAt Name env i forward do
+    emit forward n #[] #[] #[] Json.null
+  let decls := `Mathlib.Meta.FunProp.funPropDeclsExt
+  for e in entriesAt (ScopedEnvExtension.Entry FunPropDecl) env i decls do
+    let (scope, d) := scopeOf e
+    emit decls d.funPropName #[] #[d.funArgId] d.path scope
+  let lambda := `Mathlib.Meta.FunProp.lambdaTheoremsExt
+  for e in entriesAt (ScopedEnvExtension.Entry LambdaTheorem) env i lambda do
+    let (scope, t) := scopeOf e
+    let args := match t.thmArgs with
+      | .id => #[0]
+      | .const => #[1]
+      | .apply => #[2]
+      | .comp f g => #[3, f, g]
+      | .pi => #[4]
+    emit lambda t.thmName #[t.funPropName] args #[] scope
+  let function := `Mathlib.Meta.FunProp.functionTheoremsExt
+  for e in entriesAt (ScopedEnvExtension.Entry FunctionTheorem) env i function do
+    let (scope, t) := scopeOf e
+    let .decl thm := t.thmOrigin | continue
+    let .decl f := t.funOrigin | continue
+    let form := match t.form with | .uncurried => 0 | .comp => 1
+    emit function thm #[t.funPropName, f] (#[t.appliedArgs, t.priority, form] ++ t.mainArgs) #[] scope
+  for ext in [`Mathlib.Meta.FunProp.transitionTheoremsExt, `Mathlib.Meta.FunProp.morTheoremsExt] do
+    for e in entriesAt (ScopedEnvExtension.Entry GeneralTheorem) env i ext do
+      let (scope, t) := scopeOf e
+      emit ext t.thmName #[t.funPropName] #[t.priority] #[] scope
+
 /--
 Writes the elaboration data of the environment `env` to `dir`: `head.jsonl`,
 `modules.txt`, and `i.jsonl` for the `i`-th module in import order; of the
@@ -453,6 +590,7 @@ def exportElabMeta (env : Environment) (dir : System.FilePath) (only? : Option N
       emitSimpEntries o env i
       emitGrindEntries o env i
       emitPatternEntries o env i
+      emitLibraryEntries o env i
       for n in env.header.moduleData[i]!.constNames do
         emitConstant o n
       for (a, t) in aliasExtension.getModuleEntries env i do

@@ -40,6 +40,13 @@ pub(in crate::elab) struct NormNums {
     pub tree: Trie,
 }
 
+/// The entries of an extension of a library in force at one place (`Info::lib_entries`), and the tree of their keys.
+pub(in crate::elab) struct LibTable {
+    key: u64,
+    pub entries: Vec<usize>,
+    pub tree: Trie,
+}
+
 /// How `transformAtLocation` treats what the tactic `what` finds.
 pub(in crate::elab) struct How {
     pub what: &'static str,
@@ -82,6 +89,36 @@ impl<C: Core> Elab<C> {
         }
         let table = Rc::new(table);
         self.norm_nums[slot] = Some(table.clone());
+        table
+    }
+
+    /// The entries here of the library extension `set`, indexed by their keys.
+    pub(in crate::elab) fn lib_table(&mut self, set: &str) -> Rc<LibTable> {
+        let set = self.m.n(set);
+        let entries: Vec<usize> = {
+            let info = self.m.info();
+            let active = &self.scope.active;
+            info.lib_entries
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.set == set && self.m.visible_module(s.module) && s.scope.is_none_or(|ns| active.contains(&ns)))
+                .map(|(i, _)| i)
+                .collect()
+        };
+        let mut hasher = rustc_hash::FxHasher::default();
+        entries.hash(&mut hasher);
+        let key = hasher.finish();
+        if let Some(table) = self.lib_tables.get(&set)
+            && table.key == key
+        {
+            return table.clone();
+        }
+        let mut tree = Trie::new();
+        for (at, &i) in entries.iter().enumerate() {
+            tree.insert(&self.m.info().lib_entries[i].keys, at as u32);
+        }
+        let table = Rc::new(LibTable { key, entries, tree });
+        self.lib_tables.insert(set, table.clone());
         table
     }
 
@@ -267,7 +304,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `transformAtTarget`: the goal left, none when it closed.
-    fn transform_target(&mut self, how: &How, g: u32, m: &mut dyn FnMut(&mut Self, Option<u32>, Expr) -> R<SRes>) -> R<Option<u32>> {
+    pub(super) fn transform_target(&mut self, how: &How, g: u32, m: &mut dyn FnMut(&mut Self, Option<u32>, Expr) -> R<SRes>) -> R<Option<u32>> {
         let ty = self.m.mdecl(g).ty;
         let ty = self.m.instantiate_mvars(ty);
         let r = m(self, None, ty)?;
@@ -289,7 +326,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `transformAtLocalDecl`.
-    fn transform_hyp(&mut self, how: &How, g: u32, x: u32, m: &mut dyn FnMut(&mut Self, Option<u32>, Expr) -> R<SRes>) -> R<Option<u32>> {
+    pub(super) fn transform_hyp(&mut self, how: &How, g: u32, x: u32, m: &mut dyn FnMut(&mut Self, Option<u32>, Expr) -> R<SRes>) -> R<Option<u32>> {
         let ty = self.m.fdecl(x).ty;
         let ty = self.m.instantiate_mvars(ty);
         let r = m(self, Some(x), ty)?;

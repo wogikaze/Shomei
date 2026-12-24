@@ -130,7 +130,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `forallTelescopeReducing` over a constant's type: its binders as new locals and the body.
-    fn telescope_reducing(&mut self, mut t: Expr) -> R<(Vec<Expr>, Expr)> {
+    pub(super) fn telescope_reducing(&mut self, mut t: Expr) -> R<(Vec<Expr>, Expr)> {
         let mut xs = Vec::new();
         loop {
             if !matches!(self.m.st_ref().get(t), E::Pi(..)) {

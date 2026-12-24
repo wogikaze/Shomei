@@ -61,7 +61,7 @@ impl<C: Core> Elab<C> {
 
     /// Lean's `RCasesPatt.parse`. An identifier a macro spliced into a pattern (`⟨a, $h⟩` with `h : Ident`) is the
     /// `rcasesPat.one` that Lean's `Coe Ident (TSyntax `rcasesPat)` makes of it when the quotation is elaborated.
-    fn parse_pat(&mut self, s: &Syntax) -> R<Pat> {
+    pub(super) fn parse_pat(&mut self, s: &Syntax) -> R<Pat> {
         if let Some(n) = s.ident_name() {
             return Ok(Pat::One(n));
         }
@@ -425,6 +425,15 @@ impl<C: Core> Elab<C> {
     /// refine @Decidable.byContradiction _ _ ?_ | refine @Classical.byContradiction _ ?_`: a negation `¬q` becomes
     /// `q → False`, another target `p` becomes `¬p → False`, by the instance of `Decidable p` when there is one.
     pub(in crate::elab) fn tac_by_contra(&mut self, stx: &Syntax, goals: &mut Goals) -> R<()> {
+        let pat = match stx.arg(1).nargs() {
+            0 => Pat::One(self.m.n("this")),
+            _ => self.parse_pat(&stx.arg(1).arg(0))?,
+        };
+        let ty = (stx.arg(2).nargs() > 0).then(|| stx.arg(2).arg(1));
+        self.by_contra_with(pat, ty, goals)
+    }
+
+    pub(super) fn by_contra_with(&mut self, pat: Pat, ty: Option<Syntax>, goals: &mut Goals) -> R<()> {
         let g = self.main_goal_pub(goals)?;
         let target = self.goal_type(g);
         let fls = self.mk_const_app("False", &[], &[]);
@@ -451,12 +460,11 @@ impl<C: Core> Elab<C> {
             self.m.assign(g, value);
             self.mvar_id(new)
         };
-        let pat = match stx.arg(1).nargs() {
-            0 => Pat::One(self.m.n("this")),
-            _ => self.parse_pat(&stx.arg(1).arg(0))?,
-        };
         let pat = Pat::Paren(Box::new(pat));
-        let pat = if stx.arg(2).nargs() > 0 { Pat::Typed(Box::new(pat), stx.arg(2).arg(1), None) } else { pat };
+        let pat = match ty {
+            Some(ty) => Pat::Typed(Box::new(pat), ty, None),
+            None => pat,
+        };
         let gs = self.rintro(ng, &[pat])?;
         goals.splice(0..1, gs);
         Ok(())

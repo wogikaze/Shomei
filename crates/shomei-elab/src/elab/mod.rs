@@ -20,6 +20,7 @@ mod config_eval;
 mod core_macros;
 mod inductive;
 pub mod congr;
+mod congr_bang;
 pub mod congr_simp;
 pub mod conv;
 pub mod decl;
@@ -51,7 +52,12 @@ pub mod method_specs;
 pub mod native_macros;
 pub mod norm_cast;
 mod linarith;
+mod mathlib_tactics;
+mod gcongr;
+mod mathlib_terms;
+mod term_congr;
 mod positivity;
+mod push;
 mod norm_num;
 mod ring;
 pub mod norm_cast_attr;
@@ -714,6 +720,8 @@ pub struct Elab<C: Core> {
     pub builtin_simprocs: rustc_hash::FxHashMap<Name, bool>,
     /// The extensions of `norm_num` in force where it last ran, and the instance paths its terms are made with.
     pub(in crate::elab) norm_nums: [Option<std::rc::Rc<norm_num::NormNums>>; 2],
+    /// The tables of `Elab::lib_table`, by the extension.
+    pub(in crate::elab) lib_tables: rustc_hash::FxHashMap<Name, std::rc::Rc<norm_num::LibTable>>,
     pub(in crate::elab) inst_paths: rustc_hash::FxHashMap<(&'static str, &'static str), std::rc::Rc<[Name]>>,
     /// The simproc tables made so far, by the entries of the environment they are made of (`simp_procs`).
     pub(in crate::elab) simproc_tables: rustc_hash::FxHashMap<u64, (std::rc::Rc<Vec<lean_meta::LeanSimproc>>, crate::meta::discr::Trie, crate::meta::discr::Trie)>,
@@ -1153,6 +1161,7 @@ impl<C: Core> Elab<C> {
             builtin_simprocs: Default::default(),
             simproc_tables: Default::default(),
             norm_nums: [None, None],
+            lib_tables: Default::default(),
             inst_paths: Default::default(),
             extra_mod_uses_of: Default::default(),
             lean_handlers: Default::default(),

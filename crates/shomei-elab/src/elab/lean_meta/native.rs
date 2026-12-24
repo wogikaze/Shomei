@@ -438,6 +438,12 @@ impl<C: Core> Elab<C> {
                     Some(Err(e)) => return Some(Err(e)),
                     None => {}
                 }
+                match self.mathlib_term_macro(def.decl, stx) {
+                    Some(Ok(Some(expansion))) => return Some(Ok(expansion)),
+                    Some(Ok(None)) => continue,
+                    Some(Err(e)) => return Some(Err(e)),
+                    None => {}
+                }
                 if std::env::var_os("SHOMEI_DEBUG_MACROS").is_some() {
                     eprintln!("[macros] code: {}", self.m.st_ref().names.display(def.decl));
                 }
@@ -665,6 +671,32 @@ impl<C: Core> Elab<C> {
                     "Mathlib.Tactic.RingNF.ring1NF" => self.tac_ring1_nf(stx, goals),
                     "Mathlib.Tactic.linarith" => self.tac_linarith(stx, false, goals),
                     "Mathlib.Tactic.nlinarith" => self.tac_linarith(stx, true, goals),
+                    "Batteries.Tactic.tacticPick_goal_" => self.tac_pick_goal(stx, goals),
+                    "Batteries.Tactic.tacticOn_goal_=>_" => self.tac_on_goal(stx, goals),
+                    // Mathlib's `show`: Lean's, and a linter's warning.
+                    "Mathlib.Linter.Style.show" => {
+                        let show = self.stx(r#"(Lean.Parser.Tactic.show "show" $t)"#, &[("t", crate::elab::stx_tmpl::Bind::One(stx.arg(1)))]);
+                        self.eval_tactic(&show, goals)
+                    }
+                    "Mathlib.Tactic.GCongr.gcongr" => self.tac_gcongr(stx, goals),
+                    "Mathlib.Tactic.GCongr.gconvert" => self.tac_gconvert(stx, goals),
+                    "Mathlib.Tactic.GCongr.tacticRel[_]" => self.tac_rel(stx, goals),
+                    "Mathlib.Tactic.useSyntax" => self.tac_use(stx, false, goals),
+                    "Mathlib.Tactic.tacticUse!___,,+" | "Mathlib.Tactic.tacticUse!___,," => self.tac_use(stx, true, goals),
+                    "Mathlib.Tactic.setTactic" => self.tac_set(stx, goals),
+                    "Mathlib.Tactic.Contrapose.contrapose" => self.tac_contrapose(goals),
+                    "Mathlib.Tactic.Push.pushStx" => self.tac_push(stx, goals),
+                    "Mathlib.Tactic.Push.push_neg" => self.tac_push_neg(&stx.arg(1), &stx.arg(2), true, goals),
+                    "Congr!.congr!" => self.tac_congr_bang(stx, goals),
+                    "Mathlib.Tactic.convert" => self.tac_convert(stx, goals),
+                    "Mathlib.Tactic.convertTo" => self.tac_convert_to(stx, goals),
+                    "Lean.Parser.Tactic.symm" => self.tac_symm(stx, goals),
+                    // The local tactics that the macros of `contrapose!` and `by_cases!` run.
+                    _ if kind.ends_with("Mathlib.Tactic.Contrapose.tacticTry_push_not_") => {
+                        let here = Stx::node(self.k.null, vec![]);
+                        self.tac_push_neg(&stx.arg(1), &here, false, goals)
+                    }
+                    _ if kind.contains("Mathlib.Tactic.ByCases.tacticTry_push_not_at") => self.tac_push_not_hyp(&stx.arg(1), &stx.arg(2), goals),
                     "Mathlib.Tactic.Positivity.positivity" => self.tac_positivity(stx, goals),
                     // The suggestion it logs is no part of the proof.
                     "Mathlib.Tactic.tacticTry_this__" => self.eval_tactic(&stx.arg(1), goals),
@@ -694,8 +726,14 @@ impl<C: Core> Elab<C> {
         let defs = syntax_view().map(|view| view.macros(kind)).unwrap_or_default();
         // A macro of a library whose definition is code, which Shomei has its own version of: taken when the
         // macro is the only one of its kind (a project that adds its own rules has changed the tactic).
-        if defs.len() == 1 && finished(&defs[0]).native.is_none() && self.m.st_ref().names.display(kind) == "Batteries.Tactic.byContra" {
-            self.tac_by_contra(stx, goals)?;
+        if defs.len() == 1 && finished(&defs[0]).native.is_none() {
+            let kind = self.m.st_ref().names.display(kind).to_string();
+            match kind.as_str() {
+                "Batteries.Tactic.byContra" => self.tac_by_contra(stx, goals)?,
+                "Mathlib.Tactic.ByCases.byCases!" => self.tac_by_cases_push(stx, goals)?,
+                "Mathlib.Tactic.ByContra.byContra!" => self.tac_by_contra_push(stx, goals)?,
+                _ => return Err(unsupported(format!("a macro for `{kind}` whose definition is code"))),
+            }
             return Ok(TacticMacros::Done);
         }
         let null = self.m.st().names.of("null");

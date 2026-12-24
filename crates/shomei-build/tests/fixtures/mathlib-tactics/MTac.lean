@@ -3,3 +3,7 @@ import MTac.NormNum
 import MTac.Ring
 import MTac.Linarith
 import MTac.Positivity
+import MTac.Small
+import MTac.Convert
+import MTac.Notation
+import MTac.GCongr

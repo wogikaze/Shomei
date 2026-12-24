@@ -2037,7 +2037,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// Lean's `MVarId.applyRfl` searches the scoped extension in its discrimination-tree order.
-    fn tac_apply_rfl(&mut self, goals: &mut Goals) -> R<()> {
+    pub(super) fn tac_apply_rfl(&mut self, goals: &mut Goals) -> R<()> {
         use crate::meta::LeanThrow;
         let g = self.main_goal(goals)?;
         let outer = self.m.lctx();

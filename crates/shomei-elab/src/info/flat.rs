@@ -10,7 +10,7 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use super::{
     Added, AltInfo, ClassInfo, CoeKind, CongrArgKind, CongrThm, ExtEntry, FieldInfo, Info, InstEntry, MatcherInfo,
-    NO_LINK, ParentInfo, ProjInfo, Red, RedExtra, RedIndex, Reducibility, SimprocEntry, SparseCasesOnInfo, StructInfo,
+    NO_LINK, ParentInfo, ProjInfo, Red, RedExtra, RedIndex, Reducibility, SimprocEntry, LibEntry, SparseCasesOnInfo, StructInfo,
     UnificationHints,
 };
 use crate::expr::BI;
@@ -365,6 +365,7 @@ struct NsLinkRec {
 struct InfoTail {
     big_lits: Shared<FxHashMap<num_bigint::BigUint, u32>>,
     simprocs: Shared<Vec<SimprocEntry>>,
+    lib_entries: Shared<Vec<LibEntry>>,
     instance_records: usize,
     default_instance_records: usize,
     inst_keys: LayeredMap<u32, Box<[Key]>>,
@@ -2799,6 +2800,7 @@ pub(super) fn save_elab(info: &Info, path: &Path, stamp: u64, schema: u64) -> st
         let tail = InfoTail {
             big_lits: info.big_lits.clone(),
             simprocs: info.simprocs.clone(),
+            lib_entries: info.lib_entries.clone(),
             instance_records: info.instance_records,
             default_instance_records: info.default_instance_records,
             inst_keys: info.inst_keys.clone(),
@@ -3386,6 +3388,7 @@ pub(super) fn try_read_elab(dir: &Path, stamp: u64, schema: u64, validate_conten
         simp_restage_delta: None,
         inst_restage_delta: None,
         simprocs: tail.simprocs,
+        lib_entries: tail.lib_entries,
         red,
         instances: InstVec::from_mapped(flat.clone()),
         instance_records: tail.instance_records,

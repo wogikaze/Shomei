@@ -384,6 +384,10 @@ impl Info {
                 let keys = keys(names, &mut self.big_lits, ks);
                 self.simprocs.push(SimprocEntry { name: *name, set: *set, post: *post, keys, scope: *scope, module });
             }
+            Record::LibEntry { name, set, names: ns, nums, keys: ks, scope } => {
+                let keys = keys(names, &mut self.big_lits, ks);
+                self.lib_entries.push(LibEntry { name: *name, set: *set, names: ns.clone(), nums: nums.clone(), keys, scope: *scope, module });
+            }
             Record::Instance { name, class, priority, synth_order, scope, keys: ks } => {
                 let e = InstEntry {
                     name: *name, class: class.unwrap_or(Name::ANON), prio: priority.clone(),
@@ -1175,6 +1179,7 @@ impl Clone for Info {
             simp_restage_delta: None,
             inst_restage_delta: None,
             simprocs: self.simprocs.clone(),
+            lib_entries: self.lib_entries.clone(),
             red: self.red.clone(),
             instances: self.instances.clone(),
             instance_records: self.instance_records,

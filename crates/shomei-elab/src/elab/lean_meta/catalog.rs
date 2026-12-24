@@ -225,7 +225,7 @@ impl<C: Core> Elab<C> {
 
     /// A term whose kind a library declares with an elaborator that is code: the ones Shomei knows.  `None`: the
     /// kind is not one of them.
-    pub(in crate::elab) fn catalog_term(&mut self, stx: &crate::syntax::Syntax, _expected: Option<Expr>) -> Option<R<Expr>> {
+    pub(in crate::elab) fn catalog_term(&mut self, stx: &crate::syntax::Syntax, expected: Option<Expr>) -> Option<R<Expr>> {
         let crate::syntax::Node::Node(kind, _) = &*stx.0 else { return None };
         let kind = self.m.st_ref().names.display(*kind).to_string();
         match kind.as_str() {
@@ -240,7 +240,7 @@ impl<C: Core> Elab<C> {
                 let u = self.fresh_level_param();
                 Some(Ok(self.m.st().sort(u)))
             }
-            _ => None,
+            kind => self.mathlib_term(kind, stx, expected),
         }
     }
 

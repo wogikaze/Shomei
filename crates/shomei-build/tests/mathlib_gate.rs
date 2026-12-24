@@ -74,7 +74,11 @@ fn the_library_tactics_shomei_has_prove_the_fixture() {
         match decl.origin.name() {
             "own" => own += 1,
             "proofBody" => println!("[mathlib] the host's proof stands for {}: {}", decl.name, decl.reason.as_deref().unwrap_or("")),
-            _ => {}
+            origin => {
+                if let Some(reason) = &decl.reason {
+                    println!("[mathlib] {} is of origin {origin}: {reason}", decl.name);
+                }
+            }
         }
     }
     println!("[mathlib] {}", checked.summary().lines().nth(2).unwrap_or_default());

@@ -155,6 +155,10 @@ impl<'a> Encoder<'a> {
                 self.body.push(match builtin { None => 0, Some(false) => 1, Some(true) => 2 } | (u8::from(*post) << 2));
                 self.strings(keys); self.opt_name(*scope);
             }
+            Record::LibEntry { name, set, names, nums, keys, scope } => {
+                self.body.push(41);
+                self.name(*name); self.name(*set); self.names(names); self.u32s(nums); self.strings(keys); self.opt_name(*scope);
+            }
             Record::Instance { name, class, priority, synth_order, scope, keys } => {
                 // Keep tag 6 identical for u32 priorities; use tag 40 for wide priorities so older readers
                 // reject wide records explicitly instead of silently truncating >= 2^64.
@@ -543,6 +547,9 @@ impl<'a> Decoder<'a> {
                 symbols: self.values()?, level_params: self.names()?, scope: self.opt_name()?,
             },
             39 => Record::GrindFunCC { set: self.name()?, fun_cc: self.name()?, scope: self.opt_name()? },
+            41 => Record::LibEntry {
+                name: self.name()?, set: self.name()?, names: self.names()?, nums: self.u32s()?, keys: self.strings()?, scope: self.opt_name()?,
+            },
             40 => Record::Instance {
                 name: self.name()?, class: self.opt_name()?, priority: self.instance_priority()?,
                 synth_order: self.u32s()?, scope: self.opt_name()?, keys: self.strings()?,

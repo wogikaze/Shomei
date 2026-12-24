@@ -180,6 +180,9 @@ pub enum Record {
     SimpUnfold { set: Name, unfold: Name, scope: Scope },
     SimpUnfoldThms { set: Name, unfold: Name, thms: Vec<Name>, scope: Scope },
     Simproc { name: Name, set: Name, builtin: Option<bool>, post: bool, keys: Vec<String>, scope: Scope },
+    /// An entry of an extension that a library declares for a tactic of its own (`set`: `gcongrExt`, `symmExt`, ...),
+    /// about the declaration `name`: the names and numbers the entry records, in an order its reader knows.
+    LibEntry { name: Name, set: Name, names: Vec<Name>, nums: Vec<u32>, keys: Vec<String>, scope: Scope },
     Instance { name: Name, class: Option<Name>, priority: InstancePriority, synth_order: Vec<u32>, scope: Scope, keys: Vec<String> },
     DefaultInstance { name: Name, class: Name, priority: u32 },
     Class { name: Name, out_params: Vec<u32>, out_level_params: Vec<u32> },
@@ -345,6 +348,8 @@ impl Record {
             }
             "simproc" => Record::Simproc { name: r.name("simproc")?, set: r.name("set")?,
                 builtin: if r.has("builtin") { Some(r.bool("builtin")?) } else { None }, post: r.bool("post")?, keys: r.strings("keys")?, scope: r.scope()? },
+            "entry" => Record::LibEntry { name: r.name("entry")?, set: r.name("set")?, names: r.names("names")?, nums: r.nats("nums")?,
+                keys: r.strings("keys")?, scope: r.scope()? },
             "instance" => Record::Instance { name: r.name("instance")?, class: r.opt_name("class")?, priority: InstancePriority::from_json(r.field("priority")?)?,
                 synth_order: r.nats("synthOrder")?, scope: r.scope()?, keys: r.strings("keys")? },
             "defaultInstance" => Record::DefaultInstance { name: r.name("defaultInstance")?, class: r.name("class")?, priority: r.nat("priority")? },
@@ -479,6 +484,10 @@ impl Record {
                 put("simproc", n(*name)); put("set", n(*set));
                 if let Some(b) = builtin { put("builtin", json!(b)); }
                 put("post", json!(post)); put("keys", json!(keys)); put("scope", on(*scope));
+            }
+            Record::LibEntry { name, set, names, nums, keys, scope } => {
+                put("entry", n(*name)); put("set", n(*set)); put("names", ns(names)); put("nums", json!(nums));
+                put("keys", json!(keys)); put("scope", on(*scope));
             }
             Record::Instance { name, class, priority, synth_order, scope, keys } => {
                 put("instance", n(*name)); put("class", on(*class)); put("priority", priority.to_json()); put("synthOrder", json!(synth_order));

@@ -1306,7 +1306,7 @@ impl<C: Core> Elab<C> {
 
     // The `binop%` family.
 
-    fn resolve_op(&mut self, f: &Syntax) -> R<Expr> {
+    pub(super) fn resolve_op(&mut self, f: &Syntax) -> R<Expr> {
         let n = f.ident_name().ok_or(Ex::error("operator name expected"))?;
         // `resolveId?`'s `resolveName`: its `CompletionInfo.id`.
         if self.info.enabled {
@@ -1392,7 +1392,7 @@ impl<C: Core> Elab<C> {
     /// Lean's `hasCoe`: `coerceSimple?` of a local of type `from` to `to`, under `withLocalDeclD`, an undecided
     /// problem being none. What the coercion problem assigned stays assigned, as in Lean (a level of `from` or `to`
     /// unified with the other's); a coercion whose result type does not unify is an error.
-    fn has_coe(&mut self, from: Expr, to: Expr) -> R<bool> {
+    pub(super) fn has_coe(&mut self, from: Expr, to: Expr) -> R<bool> {
         let saved = self.m.lctx();
         let xn = self.m.st().names.of("x");
         let x = self.m.push_local_raw(xn, from, None, crate::expr::BI::Default);
@@ -1695,7 +1695,7 @@ fn decode_name_lit(s: &str) -> Vec<String> {
 }
 
 /// `stx` with every identifier named `from` replaced by `to`.
-fn replace_ident(stx: &Syntax, from: Option<Name>, to: &Syntax) -> Syntax {
+pub(super) fn replace_ident(stx: &Syntax, from: Option<Name>, to: &Syntax) -> Syntax {
     if stx.ident_name().is_some() {
         return if stx.ident_name() == from { to.clone() } else { stx.clone() };
     }

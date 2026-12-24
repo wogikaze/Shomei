@@ -104,7 +104,7 @@ impl<C: Core> Elab<C> {
 
     /// Apply a constant for a congruence step, committing only when it leaves
     /// the expected number of subgoals.
-    fn try_congr_const(&mut self, goal: u32, name: &str, accept: impl FnOnce(&Goals) -> bool) -> R<Option<Goals>> {
+    pub(super) fn try_congr_const(&mut self, goal: u32, name: &str, accept: impl FnOnce(&Goals) -> bool) -> R<Option<Goals>> {
         let saved = self.save_elab();
         let ctx = self.m.lctx();
         let constant = self.m.n(name);
@@ -120,7 +120,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// Lean's `MVarId.eqOfHEq`: attempt `apply eq_of_heq`.
-    fn eq_of_heq(&mut self, goal: u32) -> R<u32> {
+    pub(super) fn eq_of_heq(&mut self, goal: u32) -> R<u32> {
         Ok(self.try_congr_const(goal, "eq_of_heq", |goals| goals.len() == 1)?
             .map_or(goal, |goals| goals[0]))
     }
@@ -182,7 +182,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// Assert the theorem before applying it, so unification uses its statement without reducing its proof.
-    fn apply_congr_thm(&mut self, g: u32, ty: Expr, proof: Expr) -> R<Goals> {
+    pub(super) fn apply_congr_thm(&mut self, g: u32, ty: Expr, proof: Expr) -> R<Goals> {
         let name = self.macro_scoped("h_congr_thm");
         let g = self.assert_hyp(g, name, ty, proof)?;
         let (xs, g) = self.intro_n(g, 1, &[], false, true)?;

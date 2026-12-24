@@ -277,9 +277,10 @@ const NOTHING_COMMANDS: [&str; 8] = [
 
 /// The attributes that only tactics read.  A `local` one that could not be applied changes no statement that is
 /// elaborated without running a tactic, and statements that run one are not Shomei's yet.
-const TACTIC_ATTRIBUTES: [&str; 23] = [
+const TACTIC_ATTRIBUTES: [&str; 25] = [
     "simp", "simps", "simpsAttr", "ext", "aesop", "grind", "norm_cast", "push_cast", "fun_prop", "gcongr", "norm_num", "positivity",
     "continuity", "measurability", "mono", "field_simps", "congr", "symm", "refl", "trans", "bound", "simproc", "gcongrAttr",
+    "push", "pushAttr",
 ];
 
 pub(crate) fn kind_name(names: &Names, stx: &Stx) -> String {
@@ -948,6 +949,7 @@ fn subject(record: &Record) -> Option<Name> {
         Record::Tag(_, name)
         | Record::Reducibility { name, .. }
         | Record::Simproc { name, .. }
+        | Record::LibEntry { name, .. }
         | Record::Instance { name, .. }
         | Record::DefaultInstance { name, .. }
         | Record::Class { name, .. }
@@ -991,6 +993,15 @@ fn attributes_of(names: &Names, record: &Record) -> Vec<String> {
         Record::Instance { .. } => one("instance"),
         Record::DefaultInstance { .. } => one("default_instance"),
         Record::Reducibility { .. } => ["reducible", "irreducible", "semireducible", "instance_reducible", "implicit_reducible"].map(str::to_string).to_vec(),
+        Record::SimpThm { set, .. } if matches!(names.display(*set).to_string().as_str(), "Mathlib.Tactic.Push.pushExt" | "Mathlib.Tactic.Push.pullExt") => {
+            vec!["push".into(), "pushAttr".into()]
+        }
+        Record::LibEntry { set, .. } => match names.display(*set).to_string().as_str() {
+            "Lean.Meta.Symm.symmExt" => one("symm"),
+            "Mathlib.Tactic.GCongr.gcongrExt" => one("gcongr"),
+            "Mathlib.Tactic.GCongr.forwardExt" => one("gcongr_forward"),
+            _ => one("fun_prop"),
+        },
         Record::SimpThm { set, .. } | Record::SimpUnfold { set, .. } | Record::SimpUnfoldThms { set, .. } => one(&names.display(*set)),
         Record::Simproc { set, .. } if names.display(*set).to_string() == "Mathlib.Meta.NormNum.normNumExt" => one("norm_num"),
         Record::Simproc { set, .. } if names.display(*set).to_string() == "Mathlib.Meta.Positivity.positivityExt" => one("positivity"),
@@ -1527,7 +1538,7 @@ impl<'a> Run<'a> {
             }
         };
         if let Ok(wanted) = std::env::var("SHOMEI_DEBUG_THEOREM")
-            && declared.as_deref().is_some_and(|d| d.ends_with(&wanted))
+            && declared.as_deref().is_some_and(|d| wanted == "*" || d.ends_with(&wanted))
         {
             for c in &outcome.consts {
                 eprintln!("[debug] made {} : {}", self.elab.display(c.name), self.elab.show(c.ty));
@@ -1574,10 +1585,10 @@ impl<'a> Run<'a> {
                     self.own_proof(k, &outcome.consts, self.report.theorems[agreeing[0]].name.clone())
                 };
                 if let Ok(wanted) = std::env::var("SHOMEI_DEBUG_THEOREM")
-                    && declared.as_deref().is_some_and(|d| d.ends_with(&wanted))
+                    && declared.as_deref().is_some_and(|d| wanted == "*" || d.ends_with(&wanted))
                 {
                     for error in outcome.errors.iter().chain(&outcome.unsupported) {
-                        eprintln!("[debug] proof: {error}");
+                        eprintln!("[debug] proof of {}: {error}", declared.as_deref().unwrap_or(""));
                     }
                     for c in &outcome.consts {
                         eprintln!("[debug] proof made {} : {}", self.elab.display(c.name), self.elab.show(c.ty));

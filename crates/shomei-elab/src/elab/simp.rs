@@ -298,6 +298,8 @@ pub(super) enum ToolStep {
     NormNum(bool),
     /// `ring_nf`'s evaluation in place of simp's steps before the parts.
     Ring(std::rc::Rc<super::ring::nf::RingStep>),
+    /// `push`'s step, in place of all of simp's.
+    Push(super::push::PushStep),
 }
 
 /// What `simp` rewrites with, and its state during one call.
@@ -481,7 +483,12 @@ impl SimpCtx {
 
     /// `NormNum.methods`: evaluation in both phases, `dsimp`'s methods Lean's defaults, which change nothing.
     pub(super) fn set_norm_num(&mut self, use_simp: bool) {
-        self.tool = ToolStep::NormNum(use_simp);
+        self.set_tool(ToolStep::NormNum(use_simp));
+    }
+
+    /// The step of a tactic whose methods leave `dsimp` alone.
+    pub(super) fn set_tool(&mut self, tool: ToolStep) {
+        self.tool = tool;
         self.lean_dpre = super::lean_meta::LeanMethod::NoOp;
         self.lean_dpost = super::lean_meta::LeanMethod::DoneSame;
     }
@@ -985,6 +992,7 @@ impl<C: Core> Elab<C> {
                 let step = step.clone();
                 self.ring_step(ctx, &step, e)
             }
+            &ToolStep::Push(step) => self.push_step(ctx, step, e),
             ToolStep::NormNum(false) => self.try_norm_num(ctx, e),
             // `andThen`.
             ToolStep::NormNum(true) => match self.simp_pre_core(ctx, e)? {
@@ -1225,6 +1233,7 @@ impl<C: Core> Elab<C> {
 
     pub(crate) fn simp_post(&mut self, ctx: &mut SimpCtx, e: Expr) -> R<Step> {
         match &ctx.tool {
+            ToolStep::Push(_) => Ok(Step::Continue(None)),
             ToolStep::None | ToolStep::Ring(_) => self.simp_post_core(ctx, e),
             ToolStep::NormNum(false) => self.try_norm_num(ctx, e),
             // `andThen`.
@@ -5966,10 +5975,10 @@ enum HypResult {
 pub struct ParamDeps {
     pub(super) inst: bool,
     subobject: bool,
-    explicit: bool,
+    pub(super) explicit: bool,
     pub(super) fwd: bool,
     res_dep: bool,
-    is_prop: bool,
+    pub(super) is_prop: bool,
     is_dec: bool,
     /// The earlier parameters this one's type mentions.
     pub(super) back: Vec<usize>,

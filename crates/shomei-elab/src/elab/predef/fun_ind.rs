@@ -265,7 +265,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// Lean's `mkExpectedTypeHint`.
-    fn mk_expected_type_hint(&mut self, e: Expr, t: Expr) -> R<Expr> {
+    pub(in crate::elab) fn mk_expected_type_hint(&mut self, e: Expr, t: Expr) -> R<Expr> {
         let u = self.m.get_level(t)?;
         Ok(self.mk_const_app("id", &[u], &[t, e]))
     }
