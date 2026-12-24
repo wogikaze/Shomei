@@ -587,6 +587,14 @@ impl<C: Core> Elab<C> {
         let E::Const(c, us) = self.m.st_ref().get(f) else { return Ok(None) };
         Ok((c == self.m.k().eq && args.len() == 3).then(|| (args[0], args[1], args[2], us)))
     }
+    /// The same where Lean's `AppBuilder` has the type by its `infer`, which reduces at default transparency.
+    fn eq_parts_d(&mut self, t: Expr) -> R<Option<(Expr, Expr, Expr, crate::level::Levels)>> {
+        if let Some(r) = self.eq_parts(t)? {
+            return Ok(Some(r));
+        }
+        let t = self.whnf_d(t)?;
+        self.eq_parts(t)
+    }
     pub(super) fn mk_const_app(&mut self, n: &str, us: &[Level], args: &[Expr]) -> Expr {
         let c = self.m.n(n);
         let c = self.m.st().cnst(c, us);
@@ -611,13 +619,13 @@ impl<C: Core> Elab<C> {
         }
         let ht = self.m.infer(h)?;
         let ht = self.m.instantiate_mvars(ht);
-        let Some((_, p, _, _)) = self.eq_parts(ht)? else { return err("of_eq_true: equality expected") };
+        let Some((_, p, _, _)) = self.eq_parts_d(ht)? else { return err("of_eq_true: equality expected") };
         Ok(self.mk_const_app("of_eq_true", &[], &[p, h]))
     }
     pub(super) fn mk_eq_trans(&mut self, p1: Expr, p2: Expr) -> R<Expr> {
         let t1 = self.m.infer(p1)?;
         let t2 = self.m.infer(p2)?;
-        let (Some((a, x, y, us)), Some((_, _, z, _))) = (self.eq_parts(t1)?, self.eq_parts(t2)?) else { return err("Eq.trans: equalities expected") };
+        let (Some((a, x, y, us)), Some((_, _, z, _))) = (self.eq_parts_d(t1)?, self.eq_parts_d(t2)?) else { return err("Eq.trans: equalities expected") };
         let us = self.m.st_ref().lv.list_get(us).to_vec();
         Ok(self.mk_const_app("Eq.trans", &us, &[a, x, y, z, p1, p2]))
     }
@@ -686,7 +694,7 @@ impl<C: Core> Elab<C> {
             return self.mk_congr_arg(f2, h1);
         }
         let ht = self.m.infer(h)?;
-        let Some((a, x, y, _)) = self.eq_parts(ht)? else { return err("congrArg: equality expected") };
+        let Some((a, x, y, _)) = self.eq_parts_d(ht)? else { return err("congrArg: equality expected") };
         let fx = self.m.st().app(f, x);
         let b = self.m.infer(fx)?;
         let u = self.m.get_level(a)?;
@@ -707,7 +715,7 @@ impl<C: Core> Elab<C> {
             return self.mk_congr_arg(f2, h1);
         }
         let ht = self.m.infer(h)?;
-        let Some((ft, f, g, _)) = self.eq_parts(ht)? else { return err("congrFun: equality expected") };
+        let Some((ft, f, g, _)) = self.eq_parts_d(ht)? else { return err("congrFun: equality expected") };
         let ft = self.whnf_d(ft)?;
         let E::Pi(x, _, d, b) = self.m.st_ref().get(ft) else { return err("congrFun: function expected") };
         let beta = self.m.st().lam(x, BI::Default, d, b);
@@ -730,7 +738,7 @@ impl<C: Core> Elab<C> {
         }
         let t1 = self.m.infer(h1)?;
         let t2 = self.m.infer(h2)?;
-        let (Some((_, f, g, _)), Some((a, x, y, _))) = (self.eq_parts(t1)?, self.eq_parts(t2)?) else { return err("congr: equalities expected") };
+        let (Some((_, f, g, _)), Some((a, x, y, _))) = (self.eq_parts_d(t1)?, self.eq_parts_d(t2)?) else { return err("congr: equalities expected") };
         let fx = self.m.st().app(f, x);
         let b = self.m.infer(fx)?;
         let u = self.m.get_level(a)?;
@@ -2807,7 +2815,7 @@ impl<C: Core> Elab<C> {
         let xv = self.m.push_local(x, d, None, bi, false);
         let h = self.m.st().instantiate1(hb, xv);
         let ht = self.m.infer(h)?;
-        let Some((bt, fx, gx, _)) = self.eq_parts(ht)? else { return err("funext: equality expected") };
+        let Some((bt, fx, gx, _)) = self.eq_parts_d(ht)? else { return err("funext: equality expected") };
         let lemma_x = self.m.n("x");
         let motive = |me: &mut Self, e: Expr| -> R<Expr> {
             let l = me.m.mk_lambda(&[xv], e)?;

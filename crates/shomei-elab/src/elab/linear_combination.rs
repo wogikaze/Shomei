@@ -183,7 +183,11 @@ impl<C: Core> Elab<C> {
             }
         };
         let Some((lemma, new_rel)) = imp_lemma(hyp_rel, goal_rel) else { return err("cannot prove an equality from inequality hypotheses") };
-        let hole = self.stx(r#"(Lean.Parser.Term.syntheticHole "?" `a)"#, &[]);
+        // `?a` of a quotation, in the macro scope of this call.
+        let scope = self.fresh_macro_scope();
+        let a = self.m.n("a");
+        let a = Syntax::ident(self.add_scope(a, scope));
+        let hole = self.stx(r#"(Lean.Parser.Term.syntheticHole "?" $a)"#, &[("a", Bind::One(a))]);
         let one = exp.as_ref().is_none_or(|n| self.text(n).trim() == "1");
         let term = match exp {
             Some(n) if !one => {

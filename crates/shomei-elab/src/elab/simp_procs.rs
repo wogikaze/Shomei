@@ -133,6 +133,9 @@ impl<C: Core> Elab<C> {
         if self.simproc_name(h.name) == "ExistsAndEq.existsAndEq" {
             return self.exists_and_eq(e);
         }
+        if self.simproc_name(h.name) == "cancelIso" {
+            return self.cancel_iso(e);
+        }
         if self.simproc_name(h.name) == "Matrix.cons_val" {
             return self.matrix_cons_val(e);
         }
@@ -150,7 +153,7 @@ impl<C: Core> Elab<C> {
     }
 
     pub(crate) fn lean_meta_dsimproc(&mut self, h: &LeanSimproc, ctx: &mut SimpCtx, e: Expr) -> R<Step> {
-        if self.simproc_name(h.name) == "ExistsAndEq.existsAndEq" {
+        if matches!(self.simproc_name(h.name).as_str(), "ExistsAndEq.existsAndEq" | "cancelIso") {
             return Ok(Step::Continue(None));
         }
         self.lean_meta_simproc(h, ctx, e)

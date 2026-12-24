@@ -218,9 +218,20 @@ impl<C: Core> Elab<C> {
         false
     }
 
-    /// Pre-parsed declarations use their imported module's parser environment.
-    pub(in crate::elab) fn imported_parser_category_contains(&mut self, _category: Name, _kind: Name) -> R<bool> {
-        Ok(false)
+    /// Whether syntax of `kind` is of the parser category `category`, asked for `doElem` alone: the kinds of Lean's
+    /// own parsers (`Lean/Parser/Do.lean`), and those that `syntax … : doElem` names by itself.
+    pub(in crate::elab) fn imported_parser_category_contains(&mut self, category: Name, kind: Name) -> R<bool> {
+        const BUILTIN: [&str; 30] = [
+            "doLet", "doLetElse", "doLetExpr", "doLetMetaExpr", "doLetRec", "doLetArrow", "doErased", "doErasedArrow", "doReassign", "doReassignArrow", "doHave",
+            "doIf", "doUnless", "doFor", "doMatch", "doMatchExpr", "doTry", "doBreak", "doContinue", "doReturn", "doDbgTrace", "doIdbg", "doAssert",
+            "doDebugAssert", "doAssertion", "doRepeat", "doWhile", "doRepeatUntil", "doExpr", "doNested",
+        ];
+        debug_assert_eq!(category, self.k.do_elem_category);
+        let shown = self.m.st_ref().names.display(kind).to_string();
+        if let Some(own) = shown.strip_prefix("Lean.Parser.Term.") {
+            return Ok(BUILTIN.contains(&own));
+        }
+        Ok(shown.rsplit('.').next().is_some_and(|last| last.trim_start_matches('«').starts_with("doElem")))
     }
 
     /// When a suspended Lean caller's message scope is active, install an explicit empty Lean `MessageLog` on `self.messages.lean` so `current(rt)` and `has_errors` se.

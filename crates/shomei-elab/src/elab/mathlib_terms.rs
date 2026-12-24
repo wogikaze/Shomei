@@ -93,9 +93,46 @@ impl<C: Core> Elab<C> {
                 let kind = self.m.n("Lean.Parser.Term.forall");
                 Ok(Some(Syntax::with_info(Node::Node(kind, stx.args().to_vec()), stx.1)))
             }
+            "Mathlib.Notation.term∃!_,_" => self.exists_unique(stx).map(Some),
+            "IntermediateField.term_⟮_,,⟯" => Ok(Some(self.field_adjoin(stx))),
             "Matrix.matrixNotation" | "Matrix.matrixNotationRx0" | "Matrix.matrixNotation0xC" => self.matrix_notation(stx),
             _ => return None,
         })
+    }
+
+    /// `∃! x, b`: of one binder only.
+    fn exists_unique(&mut self, stx: &Syntax) -> R<Syntax> {
+        let sc = self.fresh_macro_scope();
+        let binders = stx.arg(1).arg(0);
+        let single = if self.kind_name(&binders) == "Lean.unbracketedExplicitBinders" {
+            binders.arg(0).nargs() == 1
+        } else {
+            binders.nargs() == 1 && binders.arg(0).arg(1).nargs() == 1
+        };
+        if !single {
+            return err("The `ExistsUnique` notation should not be used with more than one binder.");
+        }
+        self.expand_explicit_binders(sc, "ExistsUnique", &binders, stx.arg(3))
+    }
+
+    /// `K⟮x₁, …, xₙ⟯` (`Mathlib/FieldTheory/IntermediateField/Adjoin/Defs.lean`).
+    fn field_adjoin(&mut self, stx: &Syntax) -> Syntax {
+        let sc = self.fresh_macro_scope();
+        let xs: Vec<Syntax> = stx.arg(2).args().iter().step_by(2).cloned().collect();
+        let set = match xs.split_last() {
+            None => self.core_macro_global(sc, "EmptyCollection.emptyCollection"),
+            Some((last, init)) => {
+                let single = self.core_macro_global(sc, "Singleton.singleton");
+                let mut set = self.core_macro_app(single, vec![last.clone()]);
+                for x in init.iter().rev() {
+                    let insert = self.core_macro_global(sc, "Insert.insert");
+                    set = self.core_macro_app(insert, vec![x.clone(), set]);
+                }
+                set
+            }
+        };
+        let adjoin = self.core_macro_global(sc, "IntermediateField.adjoin");
+        self.core_macro_app(adjoin, vec![stx.arg(0), set])
     }
 
     /// Mathlib's rule for structure instances (`Mathlib/Tactic/Spread.lean`): the fields `__ := e` of an instance

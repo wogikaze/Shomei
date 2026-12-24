@@ -152,13 +152,16 @@ impl<C: Core> Elab<C> {
         let name = c.name;
         // Our own modules' realizations are identical; a stock stand-in's is taken when ours equals it up to
         // binder names (a measurement on stand-ins).
+        let own = c.clone();
         if self.m.branch_hides(name) || self.m.loaded_copy(name).is_none() {
             self.install_const(c, exported)?;
         } else if !self.m.adopt_const(&c, exported) && !self.m.adopt_stand_in_realization(&c, exported) {
             return err(format!("{} differs from the one another module realized", self.m.st_ref().names.display(name)));
         }
         let added = self.m.env_get(name).cloned().expect("a realized constant");
-        self.effects.consts.push(added);
+        // The environment holds an imported theorem without its proof: what is given to the kernel is this one.
+        let absent = matches!(added.kind, Kind::Thm { .. }) && added.value_if_ready().is_none();
+        self.effects.consts.push(if absent { own } else { added });
         Ok(())
     }
 

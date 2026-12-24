@@ -157,6 +157,23 @@ impl<C: Core> Elab<C> {
         self.push_with(cfg, None, head, loc, error, goals)
     }
 
+    /// `push cfg disch? head` on the term `e`; without a head, `Not`.
+    pub(super) fn push_term(&mut self, cfg: &Syntax, disch: &Syntax, head: Option<&Syntax>, e: Expr) -> R<SRes> {
+        let distrib = self.push_distrib(cfg)?;
+        let disch = self.discharger(disch);
+        let head = match head {
+            Some(h) => self.elab_push_head(h)?,
+            None => Head::not(self),
+        };
+        let e = self.m.instantiate_mvars(e);
+        self.push_core(PushStep { head, distrib }, disch.as_ref(), e)
+    }
+
+    /// `pushCore head {} none e`.
+    pub(super) fn push_plain(&mut self, head: Head, e: Expr) -> R<SRes> {
+        self.push_core(PushStep { head, distrib: false }, None, e)
+    }
+
     fn push_with(&mut self, cfg: &Syntax, disch: Option<&Syntax>, head: Head, loc: &Syntax, error: bool, goals: &mut Goals) -> R<()> {
         let g = self.main_goal(goals)?;
         self.enter_goal(g);

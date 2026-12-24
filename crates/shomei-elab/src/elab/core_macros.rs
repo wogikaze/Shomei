@@ -557,7 +557,7 @@ impl<C: Core> Elab<C> {
         Syntax::of_node(Node::Ident(scoped, vec![Pre::Decl(n, Vec::new())]))
     }
 
-    fn core_macro_app(&mut self, f: Syntax, args: Vec<Syntax>) -> Syntax {
+    pub(super) fn core_macro_app(&mut self, f: Syntax, args: Vec<Syntax>) -> Syntax {
         Syntax::node(self.k.app, vec![f, Syntax::node(self.k.null, args)])
     }
 
@@ -639,18 +639,23 @@ impl<C: Core> Elab<C> {
         }
         // "∃" xs:explicitBinders ", " b
         let (binders, body) = (stx.arg(1).arg(0), stx.arg(3));
+        Some(self.expand_explicit_binders(sc, combinator, &binders, body).map(Some))
+    }
+
+    /// `expandExplicitBinders`: `binders` is what is inside the `explicitBinders`.
+    pub(super) fn expand_explicit_binders(&mut self, sc: u64, combinator: &str, binders: &Syntax, body: Syntax) -> R<Syntax> {
         let names = &self.m.st_ref().names;
         let kind_of = |s: &Syntax| names.display(s.kind()).to_string();
-        if kind_of(&binders) == "Lean.unbracketedExplicitBinders" {
+        if kind_of(binders) == "Lean.unbracketedExplicitBinders" {
             let idents: Vec<Syntax> = binders.arg(0).args().to_vec();
             let ty = (!binders.arg(1).args().is_empty()).then(|| binders.arg(1).arg(1));
-            return Some(Ok(Some(self.explicit_binders(sc, combinator, &idents, ty.as_ref(), body))));
+            return Ok(self.explicit_binders(sc, combinator, &idents, ty.as_ref(), body));
         }
         let all: Vec<Syntax> = binders.args().to_vec();
         if all.iter().all(|b| kind_of(b) == "Lean.bracketedExplicitBinders") {
-            return Some(Ok(Some(self.bracketed_binders(sc, combinator, &all, body))));
+            return Ok(self.bracketed_binders(sc, combinator, &all, body));
         }
-        Some(crate::meta::err("unexpected explicit binder"))
+        crate::meta::err("unexpected explicit binder")
     }
 
     /// `f args* <| a` and `f args* $ a` (`Init/Notation.lean`): `f args* a`, and `f a` for an `f` that is no

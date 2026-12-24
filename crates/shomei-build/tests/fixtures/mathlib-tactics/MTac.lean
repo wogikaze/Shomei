@@ -28,3 +28,5 @@ import MTac.Macros
 import MTac.Module
 import MTac.Degree
 import MTac.Order
+import MTac.StrB1
+import MTac.StrB2

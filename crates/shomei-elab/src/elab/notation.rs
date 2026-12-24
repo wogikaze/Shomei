@@ -958,7 +958,7 @@ impl<C: Core> Elab<C> {
 
     /// Lean's `mkEqRec motive h1 h2`: the equation's type, sides and level from `h2`'s own type (its metavariables
     /// as written), the motive's level from its type.
-    fn mk_eq_rec(&mut self, motive: Expr, h1: Expr, h2: Expr) -> R<Expr> {
+    pub(super) fn mk_eq_rec(&mut self, motive: Expr, h1: Expr, h2: Expr) -> R<Expr> {
         let refl = self.m.n("Eq.refl");
         if self.m.st_ref().head_const(h2) == Some(refl) {
             return Ok(h1);

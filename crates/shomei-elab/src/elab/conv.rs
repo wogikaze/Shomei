@@ -123,7 +123,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// Lean's `updateLhs`: `⊢ lhs = rhs` becomes `⊢ lhs' = rhs` by `h : lhs = lhs'`.
-    fn conv_update_lhs(&mut self, lhs2: Expr, h: Expr, goals: &mut Goals) -> R<()> {
+    pub(super) fn conv_update_lhs(&mut self, lhs2: Expr, h: Expr, goals: &mut Goals) -> R<()> {
         let g = self.main_goal(goals)?;
         let (_, rhs) = self.conv_sides(g)?;
         let eq = self.conv_eq(lhs2, rhs)?;
@@ -203,7 +203,8 @@ impl<C: Core> Elab<C> {
             "convSeq", "convSeq1Indented", "convSeqBracketed", "nestedConv", "paren", "skip", "lhs", "rhs", "arg", "enter", "ext", "fun", "congr", "rewrite",
             "convRw__", "convErw__", "unfold", "simp", "change", "whnf",
         ];
-        const MORE: [&str; 5] = ["nestedTactic", "nestedTacticCore", "convConvSeq", "pattern", "first"];
+        const MORE: [&str; 11] =
+            ["nestedTactic", "nestedTacticCore", "convConvSeq", "pattern", "first", "reduce", "zeta", "delta", "dsimp", "clear", "normCast"];
         kind.strip_prefix("Lean.Parser.Tactic.Conv.").is_some_and(|k| OWN.contains(&k) || MORE.contains(&k))
     }
 
@@ -400,7 +401,13 @@ impl<C: Core> Elab<C> {
                 let lhs = self.beta_reduce_all(lhs);
                 return self.conv_change_lhs(lhs, goals);
             }
-            _ => {}
+            kind => {
+                if let Some(kind) = kind.strip_prefix("Lean.Parser.Tactic.Conv.").map(str::to_string)
+                    && let Some(r) = self.conv_more(&kind, stx, goals)
+                {
+                    return r;
+                }
+            }
         }
         // `expandEval`: the module's own tactic macros are the latest of their kinds.
         let scope = self.command_scope;

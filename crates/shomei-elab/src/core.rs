@@ -685,6 +685,8 @@ pub trait Core: 'static {
     fn instantiate_beta_rev(&mut self, e: Expr, args: &[Expr]) -> Expr;
     fn consume_type_annotations(&mut self, e: Expr) -> Expr;
     fn kabstract(&mut self, e: Expr, p: Expr, occs: &crate::meta::kabstract::Occurrences) -> R<Expr>;
+    /// Whether `e` has the head and the number of arguments of `p`, as `kabstract` compares them.
+    fn same_head_index(&mut self, e: Expr, p: Expr) -> bool;
     fn mk_nat_big(&mut self, n: BigUint) -> Expr;
 
     /// Lean's `mkNatAdd`: the canonical heterogeneous addition application at `Nat`.
@@ -2204,6 +2206,9 @@ impl Core for Meta {
     }
     fn kabstract(&mut self, e: Expr, p: Expr, occs: &crate::meta::kabstract::Occurrences) -> R<Expr> {
         Meta::kabstract(self, e, p, occs)
+    }
+    fn same_head_index(&mut self, e: Expr, p: Expr) -> bool {
+        Meta::same_head_index(self, e, p)
     }
     fn mk_nat_big(&mut self, n: BigUint) -> Expr {
         Meta::mk_nat_big(self, n)
