@@ -1275,6 +1275,30 @@ Cedar で自力にならない 229 定理の理由は、Cedar 自身が定義し
 kernel が拒否した証明は、食い違いとして記録し、その定理はホストの証明に切り替える。
 誤った証明項が「検査済み」になることは、kernel の検査（D9）で防がれている。
 
+## M2.4：初回の見通し計測（途中）
+
+ここに書くのは、計測の土台（コーパス、時間の内訳、計測の道具）と、これまでに得た暫定の値である。
+証明の逐次実行の API と LSP は、別に書く。
+
+### コーパス
+
+第 1 群のうち、Lean 4.36.0 と Mathlib の参照リビジョン（`fc4f59e577fe`）で使えるものを `scripts/corpus.sh` に足した。
+Lake は、プロジェクトのマニフェストに書かれた URL を、リンクしたパッケージの `.git/config` に書き込む。
+よその作業の checkout を書き換えないように、コーパスのビルドは `scripts/guarded.sh` を通す（checkout を読み取り専用でマウントし、前後の設定とリビジョンを比べる）。
+
+次の 4 つは、Lean 4.36.0 では用意できなかった。
+ビルドを通すための書き換えはしていない。
+
+| プロジェクト | 試したリビジョン | 分かったこと |
+|---|---|---|
+| NavierStokes-Euler | `openai/NavierStokesAndEuler` の `f9e8bc5`、`Serenabloom/NavierStokesAndEuler` の `7469a5e` | どちらも Lean 4.34.0-rc2 のリビジョンしか無い。ビルドは試していない |
+| Carleson | `8f638f2`（Lean 4.36.0-rc1 の最後のもの）を、4.36.0 と参照リビジョンに移してビルド | 5 モジュール（`Carleson.ToMathlib` の `ENorm`、`Order.ConditionallyCompleteLattice.Basic`、`MeasureTheory.Measure.NNReal`、`MeasureTheory.Measure.NoAtoms.Basics`、`MeasureTheory.Measure.NoAtoms.Prod`）がエラーになり、それを import するモジュールは作られない。参照リビジョンの Mathlib では構造体のフィールドの名前が変わっている（`enorm_smul` が `eNorm_smul` になったなど）。次のリビジョンは 4.37.0-rc2 である |
+| SphereEversion | `33ab3d6`（Lean 4.35.0 の最後のもの）を、4.36.0 と参照リビジョンに移してビルド | 3 モジュール（`Global.LocalisationData`、`ToMathlib.ExistsOfConvex`、`Loops.Basic`）がエラーになる。`rewrite` と `apply` が当たらない |
+| CompStark | `ac82a70` | Lean 4.35.0 のリビジョンしか無い。依存する VCVio と ArkLib にも 4.36.0 のものが無い。ビルドは試していない |
+
+ロードマップが M2 見通し計測ゲートに名指しする 3 つ（FLT、Carleson、NavierStokes-Euler）のうち、計測できるのは FLT だけである。
+そのほかに、ConNF、PFR、PrimeNumberTheoremAnd、Cedar、CompPoly を使う。
+
 ## 仕様への差し戻し事項
 
 実装と検査の中で、仕様の文面どおりにはできなかった点、または仕様が決めていない点である。
