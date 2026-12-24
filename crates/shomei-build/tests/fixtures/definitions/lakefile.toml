@@ -1,0 +1,6 @@
+name = "dfn"
+version = "0.1.0"
+defaultTargets = ["Dfn"]
+
+[[lean_lib]]
+name = "Dfn"

@@ -25,6 +25,7 @@ pub mod congr_simp;
 pub mod conv;
 pub mod decl;
 pub mod deriving;
+mod deriving_json;
 mod deprecated_syntax;
 mod deriving_stx;
 pub mod do_elab;

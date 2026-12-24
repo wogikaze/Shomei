@@ -41,6 +41,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod definitions;
+pub(crate) use definitions::Definitions;
+pub use definitions::{DefinitionRecord, Made};
+
 type Result<T> = std::result::Result<T, HostError>;
 
 fn fail<T>(message: impl Into<String>) -> Result<T> {
@@ -126,6 +130,8 @@ pub enum Proof {
 #[derive(Clone, Debug, Default)]
 pub struct StatementReport {
     pub theorems: Vec<TheoremRecord>,
+    /// The commands that declare something else, when proofs are asked for ([`ModuleWork::proofs`]).
+    pub definitions: Vec<DefinitionRecord>,
     /// The modules elaborated.
     pub modules: usize,
     pub commands: usize,
@@ -163,6 +169,7 @@ impl StatementReport {
     /// What another report says besides, of other modules.
     pub(crate) fn absorb(&mut self, other: StatementReport) {
         self.theorems.extend(other.theorems);
+        self.definitions.extend(other.definitions);
         self.modules += other.modules;
         self.commands += other.commands;
         self.scope_errors.extend(other.scope_errors);
@@ -1831,8 +1838,12 @@ pub(crate) fn elaborate_module(work: &ModuleWork, names: &mut Names, report: &mu
                 shomei_elab::reads::begin();
                 run.left_out = false;
             }
+            let attempt = run.define(&command.stx, k, &syntax);
             // What the host made of the command first: a macro's template may name it.
             run.adopt(&command.stx, Some(k), line);
+            if let Some(attempt) = attempt {
+                run.compare_definition(attempt, k, line);
+            }
             if !command.defined.is_empty() {
                 for def in run.elab.finish_macros(&command.defined) {
                     finished.insert(def.decl, def);

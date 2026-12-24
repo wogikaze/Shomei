@@ -160,8 +160,17 @@ M2.4)
     # Several modules at once say of the corpora what one after the other does.
     cargo test --release -p shomei-build --test modules_gate -- --include-ignored --nocapture --test-threads 1
     ;;
+M3.1)
+    cargo test --workspace
+    # Definitions, instances, structures and classes made by Shomei: all
+    # that a command makes is held against the host's (S2).  On a small
+    # project every one is Shomei's own; over the corpora: how many are,
+    # why the others are not, and no difference from the host.
+    scripts/corpus.sh
+    cargo test --release -p shomei-build --test definition_gate -- --include-ignored --nocapture --test-threads 1
+    ;;
 *)
-    echo "usage: scripts/gate.sh <sub-goal>, one of: M0.1 M0.2 M0.3 M0.4 M1.1 M1.2 M1.3 M1.4 M2.1 M2.2 M2.4" >&2
+    echo "usage: scripts/gate.sh <sub-goal>, one of: M0.1 M0.2 M0.3 M0.4 M1.1 M1.2 M1.3 M1.4 M2.1 M2.2 M2.4 M3.1" >&2
     exit 64
     ;;
 esac

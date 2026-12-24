@@ -64,6 +64,7 @@ pub(super) struct Elaborated {
     /// What the module gives its importers to read with.
     pub reader_interface: Option<Vec<u8>>,
     theorems: Vec<crate::statements::TheoremRecord>,
+    definitions: Vec<crate::statements::DefinitionRecord>,
 }
 
 /// What the kernel made of a module's declarations.
@@ -117,6 +118,8 @@ pub(super) struct Progress {
     /// What Shomei made of the statements of the theorems so far, by name.  (A declaration is a unit of the
     /// module its theorem is written in, or of a later one: see [`check_on_this_thread`].)
     pub statements: FxHashMap<String, crate::statements::TheoremRecord>,
+    /// The same of the declarations of the other commands.
+    pub definitions: crate::statements::Definitions,
     pub records: Vec<ModuleRecord>,
     pub discrepancies: Vec<String>,
     /// The theorems as Shomei proved them that the kernel turned down.
@@ -189,7 +192,7 @@ impl Plan<'_> {
 
         // What Shomei makes of the module itself: the statements of its theorems.
         let mut reader_interface: Option<Vec<u8>> = None;
-        let mut theorems = Vec::new();
+        let (mut theorems, mut definitions) = (Vec::new(), Vec::new());
         if let (Some(prepared), Some(text), Some(info)) = (prepared, text, before.info)
             && let Some(m) = prepared.module(&stage.display)
         {
@@ -255,6 +258,7 @@ impl Plan<'_> {
                         }
                     }
                     theorems = report.theorems;
+                    definitions = report.definitions;
                 }
             }
             if !shown {
@@ -263,7 +267,7 @@ impl Plan<'_> {
         } else {
             settled(None);
         }
-        Ok(Elaborated { key, known, reader_interface, theorems })
+        Ok(Elaborated { key, known, reader_interface, theorems, definitions })
     }
 
     /// Where a declaration comes from, what elaborating it took, and why it is not Shomei's: Shomei made the
@@ -281,7 +285,7 @@ impl Plan<'_> {
         asked: Asked,
     ) -> (Origin, Duration, Option<String>, Option<ProofCost>) {
         let store = &self.env.store;
-        let Asked { checker, discrepancies, rejected } = asked;
+        let Asked { checker, definitions, discrepancies, rejected } = asked;
         match (then, self.staged, stage.is_dependency || !has_text) {
             (Some(then), ..) => (then.origin, then.elab_time, then.reason.clone(), None),
             (None, false, _) | (None, true, true) => (Origin::ModuleFallback, Duration::ZERO, None, None),
@@ -371,7 +375,10 @@ impl Plan<'_> {
                     };
                     (Origin::DeclFallback, Duration::from_secs_f64(seconds), Some(reason), None)
                 }
-                None => (Origin::DeclFallback, Duration::ZERO, None, None),
+                None => {
+                    let (origin, time, reason) = definitions.origin(name, store, checker, everything, discrepancies);
+                    (origin, time, reason, None)
+                }
             },
         }
     }
@@ -381,6 +388,7 @@ impl Plan<'_> {
         let Plan { options, env, stream, mentions, allowed, .. } = *self;
         let (stage, store) = (&self.stages[position], &env.store);
         progress.statements.extend(std::mem::take(&mut elaborated.theorems).into_iter().map(|t| (t.name.clone(), t)));
+        progress.definitions.extend(std::mem::take(&mut elaborated.definitions), &mut progress.discrepancies);
         let known = &elaborated.known;
         // The environment as it was before the module, when more is there already.
         let everything = View::everything(extent.modules as usize);
@@ -410,7 +418,7 @@ impl Plan<'_> {
 
             let statement = progress.statements.get(&name).filter(|_| matches!(decl, Decl::Thm { .. }));
             let clock = Timer::start();
-            let asked = Asked { checker: progress.checker.as_mut(), discrepancies: &mut progress.discrepancies, rejected: &mut progress.rejected };
+            let asked = Asked { checker: progress.checker.as_mut(), definitions: &progress.definitions, discrepancies: &mut progress.discrepancies, rejected: &mut progress.rejected };
             let (origin, elab_time, reason, proof_cost) = self.origin_of(stage, source.text.is_some(), &name, decl, then, statement, &everything, &proof_auxiliaries, asked);
 
             let own_kernel_time = match statement.map(|s| &s.proof) {
@@ -587,6 +595,7 @@ impl Plan<'_> {
 /// Who is asked about a proof Shomei made, and where what they say goes.
 struct Asked<'a> {
     checker: Option<&'a mut Checker>,
+    definitions: &'a crate::statements::Definitions,
     discrepancies: &'a mut Vec<String>,
     rejected: &'a mut Vec<Decl>,
 }

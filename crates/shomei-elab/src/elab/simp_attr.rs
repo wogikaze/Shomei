@@ -170,7 +170,7 @@ impl<C: Core> Elab<C> {
 
     /// Lean's handler of the attribute `name` on `decl` (`inst`, an `attrInstance`).
     pub(super) fn lean_attribute(&mut self, decl: Name, inst: &Syntax, name: &str) -> R<()> {
-        self.lean_meta_handler(decl, inst, name).unwrap_or_else(|| err(format!("attribute not supported: {name}")))
+        self.lean_meta_handler(decl, inst, name).unwrap_or_else(|| Err(super::lean_meta::unsupported(format!("the attribute `{name}`"))))
     }
 
     /// The `simp` attribute `inst` on the constant `decl` (hook in `apply_attr`).

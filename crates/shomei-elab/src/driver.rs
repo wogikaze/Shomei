@@ -15,6 +15,9 @@ use crate::parse::stx::Stx;
 use shomei_store::env::{Access, Env as StoreEnv, Extent, View};
 use std::sync::Arc;
 
+mod declared;
+pub use declared::Declared;
+
 /// An import of a file: the module, whether it is `public`, `import all`, `meta`.
 #[derive(Clone, Debug)]
 pub struct ImportOf {

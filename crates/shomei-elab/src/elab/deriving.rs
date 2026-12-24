@@ -173,7 +173,7 @@ impl<C: Core> Elab<C> {
             // Whether the handler applied (Lean's handlers return it). The native ports stand in for the toolchain's
             // handlers; a class a project registered a handler for runs Lean's `applyDerivingHandlers`, the project's
             // first.
-            let native = matches!(name.as_str(), "Inhabited" | "BEq" | "DecidableEq" | "Repr" | "Hashable" | "ReflBEq" | "LawfulBEq" | "SizeOf");
+            let native = matches!(name.as_str(), "Inhabited" | "BEq" | "DecidableEq" | "Repr" | "Hashable" | "ReflBEq" | "LawfulBEq" | "SizeOf" | "Lean.ToJson");
             if native && !self.lean_meta_deriving_handlers_are_toolchain(class)? {
                 return self.lean_meta_derive(class, targets.as_slice());
             }
@@ -183,6 +183,7 @@ impl<C: Core> Elab<C> {
                 "DecidableEq" => Self::derive_dec_eq,
                 "Repr" => Self::derive_repr,
                 "Hashable" => Self::derive_hashable,
+                "Lean.ToJson" => Self::derive_to_json,
                 "ReflBEq" => |me, t| me.derive_lawful_class(t, "ReflBEq").map(|()| true),
                 "LawfulBEq" => |me, t| me.derive_lawful_class(t, "LawfulBEq").map(|()| true),
                 "SizeOf" => |me, t| me.derive_size_of(t).map(|()| true),

@@ -328,6 +328,8 @@ pub struct ProjectReport {
     /// Statements Shomei made that are not the host's (candidates for a
     /// violation of S2): the declarations are the host's.
     pub discrepancies: Vec<String>,
+    /// What came of the commands that declare something else than a theorem (of the modules processed in this run).
+    pub definitions: Vec<crate::statements::DefinitionRecord>,
     /// The theorems as Shomei proved them that the kernel turned down (each is among the discrepancies): kept
     /// for asking another kernel why.
     pub rejected: Vec<Decl>,
@@ -1250,7 +1252,7 @@ fn check_on_this_thread(host: &Host, workspace: &Workspace, options: &ProjectOpt
         meter.split(&[elaboration, kernel_work], "project: the rest");
     }
     clock::turn(false);
-    let Progress { checker, joined, records, discrepancies, rejected, .. } = progress;
+    let Progress { checker, joined, records, discrepancies, rejected, definitions, .. } = progress;
     let module_indices = joined.module_indices;
     let dependency_units = checker.as_ref().map_or(0, |c| c.units_loaded);
     drop(checker);
@@ -1269,6 +1271,7 @@ fn check_on_this_thread(host: &Host, workspace: &Workspace, options: &ProjectOpt
         rejected,
         stages: meter.stages,
         reused_exports,
+        definitions: definitions.into_records(),
         dependency_units,
         env: env.clone(),
         module_indices,
