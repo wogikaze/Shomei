@@ -1195,8 +1195,9 @@ impl Clone for Info {
             simp_sets: self.simp_sets.clone(),
             simp_data: self.simp_data.clone(),
             saved_simp: self.saved_simp.clone(),
-            // What the entries of Lean code made is of the copy it was made with (which may be another thread's).
-            simp_entries: Default::default(),
+            // Shared by the copies: an entry is found by the identity of the sets it was made from, which no other
+            // sets have, whatever thread they are on.
+            simp_entries: self.simp_entries.clone(),
             simp_restage_delta: None,
             inst_restage_delta: None,
             simprocs: self.simprocs.clone(),

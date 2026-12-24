@@ -59,7 +59,7 @@ fn main() {
         let source = text[command.start as usize..command.end as usize].trim();
         let first = source.lines().next().unwrap_or("");
         let started = Instant::now();
-        let syntax: shomei_elab::driver::Syntax = Some(std::rc::Rc::new(command.syntax.clone()));
+        let syntax: shomei_elab::driver::Syntax = Some(std::sync::Arc::new(command.syntax.clone()));
         let outcome = elab.command(&command.stx, syntax);
         println!("-- {first}   [{:.1} ms]", started.elapsed().as_secs_f64() * 1e3);
         for c in &outcome.consts {
