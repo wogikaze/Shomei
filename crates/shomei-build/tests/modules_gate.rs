@@ -155,6 +155,27 @@ fn modules_at_once_come_to_the_same() {
     }
 }
 
+/// Two checks of one project at the same time, the second after an edit: neither reads what the other writes.
+#[test]
+fn checks_of_one_project_take_turns() {
+    let Some(host) = host() else { return };
+    let dir = std::env::temp_dir().join(format!("shomei-modules-turns-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/stages"), &dir);
+    let ws = Workspace::resolve(&dir, &host.lean).unwrap();
+    // Each makes the host's files anew.
+    let options = ProjectOptions { reuse_modules: false, reuse_exports: false, timeout: TIMEOUT, ..ProjectOptions::default() };
+    let alone = said(&check_project(&host, &ws, &options).unwrap());
+    let run = || said(&check_project(&host, &ws, &options).unwrap());
+    let (one, other) = std::thread::scope(|scope| {
+        let other = scope.spawn(run);
+        (run(), other.join().unwrap())
+    });
+    same("one of two checks at once", &alone, &one);
+    same("the other", &alone, &other);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn corpora_dir() -> PathBuf {
     match std::env::var_os("SHOMEI_CORPORA") {
         Some(dir) => PathBuf::from(dir),

@@ -884,8 +884,21 @@ fn export_fingerprint(
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// Wait until no other check of the project runs, and keep others waiting until the value is dropped: what the host
+/// makes of a project is kept in files beside it, which a check writes and reads.
+fn alone(workspace: &Workspace) -> Result<std::fs::File> {
+    let dir = workspace.root.join(".lake/shomei");
+    let path = dir.join("lock");
+    let failed = |e: std::io::Error| HostError(format!("{}: {e}", path.display()));
+    std::fs::create_dir_all(&dir).map_err(failed)?;
+    let file = std::fs::OpenOptions::new().create(true).append(true).open(&path).map_err(failed)?;
+    file.lock().map_err(failed)?;
+    Ok(file)
+}
+
 /// Check the project at `workspace` with every module taken from the host.
 pub fn check_project(host: &Host, workspace: &Workspace, options: &ProjectOptions) -> Result<ProjectReport> {
+    let _alone = alone(workspace)?;
     // The kernel needs a deep stack, and its tables belong to a thread.
     if options.jobs > 1 {
         // Several modules at once count on the kernel accepting what the host made.  When it does not, what comes
