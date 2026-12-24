@@ -2,6 +2,9 @@
 #![forbid(unsafe_code)]
 mod flat;
 pub mod grind;
+
+pub type FunInds = rustc_hash::FxHashMap<Name, (Name, Vec<bool>, Vec<String>)>;
+
 mod load;
 pub use flat::{
     AuxParentProjMap, ClassMap, CongrKindsMap, InfoNameSet, InfoNameSetIdentity, InstVec, MatcherMap, NoIndexMap,
@@ -1985,6 +1988,9 @@ pub struct Info {
     pub lib_entries: crate::shared::Shared<Vec<LibEntry>>,
     /// The entries of `grind`'s attributes, in load order.
     pub grind: crate::shared::Shared<grind::GrindLog>,
+    /// `funIndInfoExt`: of a functional induction principle, its function, which universes it keeps, and what each
+    /// argument is to it.
+    pub fun_inds: crate::shared::Shared<FunInds>,
     pub red: Reducibility,
     pub instances: InstVec,
     /// Total instance records loaded or added (matches `instances.len()` outside local-only appends).

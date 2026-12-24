@@ -21,12 +21,13 @@ pub struct KeptMark {
 /// What the file's reader knows of the syntax in force at the command being elaborated: the reader follows the
 /// commands that extend syntax before elaboration (`front`), for the file and for its imports.
 pub trait SyntaxView {
-    /// The macros of `kind` in force, newest first.
-    fn macros(&self, kind: Name) -> Vec<Rc<MacroDef>>;
+    /// The macros of `kind` in force, newest first.  `active` tells which namespaces are open where the elaborator
+    /// is, the ones that the command itself opened included.
+    fn macros(&self, kind: Name, active: &dyn Fn(Name) -> bool) -> Vec<Rc<MacroDef>>;
     /// Whether a macro of `kind` in force is declared outside Lean's own libraries (`Init`, `Std`, `Lean`).
-    fn outside_toolchain(&self, kind: Name) -> bool;
+    fn outside_toolchain(&self, kind: Name, active: &dyn Fn(Name) -> bool) -> bool;
     /// Whether an elaborator of `kind` is declared whose definition is code.
-    fn has_elab(&self, kind: Name) -> bool;
+    fn has_elab(&self, kind: Name, active: &dyn Fn(Name) -> bool) -> bool;
 }
 
 thread_local! {
@@ -397,7 +398,7 @@ impl<C: Core> Elab<C> {
     /// Whether a macro declared outside Lean's own libraries is in force for `stx`'s kind.
     fn has_dependency_macro_of(&mut self, stx: &Stx) -> bool {
         let crate::syntax::Node::Node(kind, _) = &*stx.0 else { return false };
-        syntax_view().is_some_and(|view| view.outside_toolchain(*kind))
+        syntax_view().is_some_and(|view| view.outside_toolchain(*kind, &|ns| self.scope.active.contains(&ns)))
     }
 
     /// The expansion by the macros in force: Lean's own macros of a kind ported natively expand natively when no
@@ -428,7 +429,7 @@ impl<C: Core> Elab<C> {
     /// be tried: the term is then unsupported.
     fn expand_by_templates(&mut self, stx: &Stx) -> Option<R<Stx>> {
         let crate::syntax::Node::Node(kind, _) = &*stx.0 else { return None };
-        let defs = syntax_view()?.macros(*kind);
+        let defs = syntax_view()?.macros(*kind, &|ns| self.scope.active.contains(&ns));
         let null = self.m.st().names.of("null");
         for def in &defs {
             let def = &finished(def);
@@ -640,7 +641,7 @@ impl<C: Core> Elab<C> {
             return Some(result);
         }
         let crate::syntax::Node::Node(kind, _) = &*stx.0 else { return None };
-        if !syntax_view().is_some_and(|view| view.has_elab(*kind)) {
+        if !syntax_view().is_some_and(|view| view.has_elab(*kind, &|ns| self.scope.active.contains(&ns))) {
             return None;
         }
         let kind = self.m.st_ref().names.display(*kind).to_string();
@@ -721,6 +722,45 @@ impl<C: Core> Elab<C> {
                         self.tac_push_neg(&stx.arg(1), &here, false, goals)
                     }
                     _ if kind.contains("Mathlib.Tactic.ByCases.tacticTry_push_not_at") => self.tac_push_not_hyp(&stx.arg(1), &stx.arg(2), goals),
+                    // A macro of a conv tactic comes back here with Lean's own.
+                    _ if kind.starts_with("Lean.Parser.Tactic.Conv.") && kind != "Lean.Parser.Tactic.Conv.conv" && self.conv_native(&kind) => self.eval_conv_core(stx, goals),
+                    // `conv' => s`: `s` on the goals of a conversion.
+                    "Lean.Parser.Tactic.Conv.convTactic" => self.eval_conv(&stx.arg(2), goals),
+                    "Lean.Parser.Tactic.funInduction" => self.tac_fun_induction(stx, false, goals),
+                    "Lean.Parser.Tactic.funCases" => self.tac_fun_induction(stx, true, goals),
+                    "Lean.Parser.Tactic.extractLets" => self.tac_extract_lets(stx, goals),
+                    "Lean.Parser.Tactic.liftLets" => self.tac_lift_lets(stx, goals),
+                    "Lean.Parser.Tactic.letToHave" => self.tac_let_to_have(stx, goals),
+                    "Lean.Parser.Tactic.simpAutoUnfold" => self.tac_auto_unfold(stx, "Lean.Parser.Tactic.simp", "simp", goals),
+                    "Lean.Parser.Tactic.simpAllAutoUnfold" => self.tac_auto_unfold(stx, "Lean.Parser.Tactic.simpAll", "simp_all", goals),
+                    "Lean.Parser.Tactic.dsimpAutoUnfold" => self.tac_auto_unfold(stx, "Lean.Parser.Tactic.dsimp", "dsimp", goals),
+                    "Mathlib.Tactic.Module.tacticMatch_scalars" => self.tac_match_scalars(goals),
+                    "Mathlib.Tactic.Module.tacticModule" => self.tac_module(goals),
+                    "Mathlib.Tactic.ComputeDegree.computeDegree" => self.tac_compute_degree(stx, goals),
+                    "Lean.Parser.Tactic.normCast0" => self.tac_norm_cast0(stx, goals),
+                    "Mathlib.Tactic.ModCases.tacticMod_cases_:_%_" => self.tac_mod_cases(stx, goals),
+                    "Mathlib.Tactic.tacticWhnf__" => self.tac_def_eq(stx, "whnf", goals),
+                    "Mathlib.Tactic.etaReduceStx" => self.tac_def_eq(stx, "eta_reduce", goals),
+                    "Mathlib.Tactic.etaExpandStx" => self.tac_def_eq(stx, "eta_expand", goals),
+                    "Mathlib.Tactic.refoldLetStx" => self.tac_def_eq(stx, "refold_let", goals),
+                    "Mathlib.Tactic.convEta_reduce" => self.conv_def_eq(stx, "eta_reduce", goals),
+                    "Mathlib.Tactic.convEta_expand" => self.conv_def_eq(stx, "eta_expand", goals),
+                    "Mathlib.Tactic.convRefold_let_" => self.conv_def_eq(stx, "refold_let", goals),
+                    "Batteries.Tactic.Conv.equals" => self.conv_equals(stx, goals),
+                    "Batteries.Tactic.casePatt" => self.tac_case_patt(stx, true, goals),
+                    "Batteries.Tactic.casePatt'" => self.tac_case_patt(stx, false, goals),
+                    "Lean.Parser.Tactic.injections" => self.tac_injections(stx, goals),
+                    "Lean.Parser.Tactic.clearValue" => self.tac_clear_value(stx, goals),
+                    "Batteries.Tactic.tacticMap_tacs[_;]" => self.tac_map_tacs(stx, goals),
+                    "Mathlib.Tactic.betaReduceStx" => self.tac_beta_reduce(stx, goals),
+                    "Mathlib.Tactic.applyFun" => self.tac_apply_fun(stx, goals),
+                    "Mathlib.Tactic.Nontriviality.nontriviality" => self.tac_nontriviality(stx, goals),
+                    "Mathlib.Tactic.congrM" => self.tac_congr_m(stx, goals),
+                    "Mathlib.Tactic.Borelize.tacticBorelize___" => self.tac_borelize(stx, goals),
+                    "Mathlib.Tactic.induction'" => self.tac_induction_names(stx, goals),
+                    "Mathlib.Tactic.cases'" => self.tac_cases_names(stx, goals),
+                    "Lean.Elab.Tactic.clearExceptTactic" => self.tac_clear_except(stx, goals),
+                    "Lean.Elab.Tactic.inhabit" => self.tac_inhabit(stx, goals),
                     "Mathlib.Tactic.Positivity.positivity" => self.tac_positivity(stx, goals),
                     // The suggestion it logs is no part of the proof.
                     "Mathlib.Tactic.tacticTry_this__" => self.eval_tactic(&stx.arg(1), goals),
@@ -735,7 +775,7 @@ impl<C: Core> Elab<C> {
     /// library outside Lean's own declares one (Lean tries the macros of a kind, the newest first, before its
     /// builtin elaborators).
     pub(in crate::elab) fn tactic_macros_first(&self, k: Name) -> bool {
-        syntax_view().is_some_and(|view| view.outside_toolchain(k))
+        syntax_view().is_some_and(|view| view.outside_toolchain(k, &|ns| self.scope.active.contains(&ns)))
     }
 
     /// Lean's `expandEval` over the macros of the kind of the tactic `stx`: each macro in force, the newest first,
@@ -747,7 +787,7 @@ impl<C: Core> Elab<C> {
     pub(in crate::elab) fn tactic_macros(&mut self, stx: &Stx, goals: &mut crate::elab::tactic::Goals) -> R<TacticMacros<C>> {
         let crate::syntax::Node::Node(kind, _) = &*stx.0 else { return Ok(TacticMacros::None) };
         let kind = *kind;
-        let defs = syntax_view().map(|view| view.macros(kind)).unwrap_or_default();
+        let defs = syntax_view().map(|view| view.macros(kind, &|ns| self.scope.active.contains(&ns))).unwrap_or_default();
         // A macro of a library whose definition is code, which Shomei has its own version of: taken when the
         // macro is the only one of its kind (a project that adds its own rules has changed the tactic).
         if defs.len() == 1 && finished(&defs[0]).native.is_none() {
@@ -768,6 +808,15 @@ impl<C: Core> Elab<C> {
                 "tacticBound[_]" => self.tac_bound(stx, goals)?,
                 "finiteness" | "finiteness?" => self.tac_finiteness(stx, true, goals)?,
                 "finiteness_nonterminal" => self.tac_finiteness(stx, false, goals)?,
+                "Lean.Parser.Tactic.simpAutoUnfold" => self.tac_auto_unfold(stx, "Lean.Parser.Tactic.simp", "simp", goals)?,
+                "Lean.Parser.Tactic.simpAllAutoUnfold" => self.tac_auto_unfold(stx, "Lean.Parser.Tactic.simpAll", "simp_all", goals)?,
+                "Lean.Parser.Tactic.dsimpAutoUnfold" => self.tac_auto_unfold(stx, "Lean.Parser.Tactic.dsimp", "dsimp", goals)?,
+                "ArithmeticFunction.arith_mult" => self.tac_arith_mult(stx, goals)?,
+                "Lean.Parser.Tactic.constructorBang" => self.tac_constructor_bang(stx, goals)?,
+                "Mathlib.Tactic.Zify.zify" => self.tac_cast_simp(stx, &["zify_simps", "push_cast"], goals)?,
+                "Mathlib.Tactic.Qify.qify" => self.tac_cast_simp(stx, &["zify_simps", "qify_simps", "push_cast"], goals)?,
+                "Mathlib.Tactic.Rify.rify" => self.tac_cast_simp(stx, &["zify_simps", "qify_simps", "rify_simps", "push_cast"], goals)?,
+                "Lean.Parser.Tactic.tacticRw_mod_cast___" => self.tac_rw_mod_cast(stx, goals)?,
                 "Mathlib.Tactic.ByCases.byCases!" => self.tac_by_cases_push(stx, goals)?,
                 "Mathlib.Tactic.ByContra.byContra!" => self.tac_by_contra_push(stx, goals)?,
                 _ => return Err(unsupported(format!("a macro for `{kind}` whose definition is code"))),

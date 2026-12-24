@@ -265,7 +265,11 @@ impl<C: Core> Elab<C> {
             _ => {
                 let Some((w, x)) = self.bits_op(op, &a)? else { return Ok(pass) };
                 if !ctx.cfg.bit_vec_of_nat {
-                    return Err(unsupported("a bit vector's value with `bitVecOfNat := false`"));
+                    let w = self.nat_expr(BigUint::from(w));
+                    let raw = self.m.mk_nat_big(x);
+                    let ty = self.mk_const_app("BitVec", &[], &[w]);
+                    let inst = self.mk_const_app("BitVec.instOfNat", &[], &[w, raw]);
+                    return done(Some(self.mk_const_app("OfNat.ofNat", &[LevelStore::ZERO], &[ty, raw, inst])));
                 }
                 let (w, x) = (self.nat_expr(BigUint::from(w)), self.nat_expr(x));
                 done(Some(self.mk_const_app("BitVec.ofNat", &[], &[w, x])))

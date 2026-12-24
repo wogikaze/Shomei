@@ -11,6 +11,18 @@ use crate::meta::msg_data::MsgData;
 use crate::meta::{MKind, R, Transparency as T, err};
 use crate::name::Name;
 use crate::syntax::Syntax;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+/// The search of the conv tactic `pattern` (`PatternMatchState`).
+pub(super) struct PatternSearch {
+    pattern: super::search::Pattern,
+    /// The occurrences wanted, in order, each with its place among the goals; all without them.
+    occs: Option<Vec<(usize, usize)>>,
+    seen: usize,
+    /// The goals of the occurrences taken.
+    found: Vec<(usize, u32)>,
+}
 
 impl<C: Core> Elab<C> {
     /// Lean's `evalConv`: an `in` clause focuses the conversion with `pattern` before running its sequence.
@@ -69,7 +81,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// The sides of the conversion goal `g`, in its context.
-    fn conv_sides(&mut self, g: u32) -> R<(Expr, Expr)> {
+    pub(super) fn conv_sides(&mut self, g: u32) -> R<(Expr, Expr)> {
         let t = self.goal_type(g);
         let t = self.cleanup_annotations(t);
         let Some((_, lhs, rhs)) = self.match_eq(t)? else { return err("conv: invalid conv goal") };
@@ -123,7 +135,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// Lean's `changeLhs`: `lhs` replaced by the definitionally equal `lhs'`.
-    fn conv_change_lhs(&mut self, lhs2: Expr, goals: &mut Goals) -> R<()> {
+    pub(super) fn conv_change_lhs(&mut self, lhs2: Expr, goals: &mut Goals) -> R<()> {
         let g = self.main_goal(goals)?;
         let (_, rhs) = self.conv_sides(g)?;
         let eq = self.conv_eq(lhs2, rhs)?;
@@ -164,7 +176,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `evalTactic` on a conv tactic or sequence: under its reference and info node.
-    fn eval_conv(&mut self, stx: &Syntax, goals: &mut Goals) -> R<()> {
+    pub(super) fn eval_conv(&mut self, stx: &Syntax, goals: &mut Goals) -> R<()> {
         self.with_ref(stx, |me| me.with_inc_rec_depth(|me| {
             let scope = me.fresh_macro_scope();
             me.with_macro_scope(scope, |me| me.with_tactic_info(stx, stx.kind(), goals, |me, gs| me.eval_conv_recorded(stx, gs)))
@@ -185,8 +197,18 @@ impl<C: Core> Elab<C> {
         r
     }
 
+    /// Whether the conv tactic of this kind is one `eval_conv_core` runs itself.
+    pub(super) fn conv_native(&self, kind: &str) -> bool {
+        const OWN: [&str; 20] = [
+            "convSeq", "convSeq1Indented", "convSeqBracketed", "nestedConv", "paren", "skip", "lhs", "rhs", "arg", "enter", "ext", "fun", "congr", "rewrite",
+            "convRw__", "convErw__", "unfold", "simp", "change", "whnf",
+        ];
+        const MORE: [&str; 5] = ["nestedTactic", "nestedTacticCore", "convConvSeq", "pattern", "first"];
+        kind.strip_prefix("Lean.Parser.Tactic.Conv.").is_some_and(|k| OWN.contains(&k) || MORE.contains(&k))
+    }
+
     /// A conv tactic or sequence.
-    fn eval_conv_core(&mut self, stx: &Syntax, goals: &mut Goals) -> R<()> {
+    pub(super) fn eval_conv_core(&mut self, stx: &Syntax, goals: &mut Goals) -> R<()> {
         if let Some(&g) = goals.iter().find(|&&g| !self.m.is_assigned(g)) {
             self.enter_goal(g);
         }
@@ -345,7 +367,40 @@ impl<C: Core> Elab<C> {
             let (lhs2, prf) = self.conv_convert(lhs, |me, gs| me.eval_conv(&seq, gs))?;
             return self.conv_update_lhs(lhs2, prf, goals);
         }
-        // A conv tactic written in Lean (Mathlib's conv `norm_num`, …) runs on the meta layer.
+        match self.m.st_ref().names.display(k).to_string().as_str() {
+            "Lean.Parser.Tactic.Conv.first" => {
+                let alternatives = stx.arg(1).args().to_vec();
+                for (i, alternative) in alternatives.iter().enumerate() {
+                    let seq = alternative.arg(1);
+                    if i + 1 == alternatives.len() {
+                        return self.eval_conv(&seq, goals);
+                    }
+                    if self.without_recover(|me| me.backtracking(goals, |me, gs| me.eval_conv(&seq, gs)))?.is_ok() {
+                        return Ok(());
+                    }
+                }
+                return err("no alternative of `first`");
+            }
+            "Lean.Parser.Tactic.Conv.pattern" => return self.conv_pattern(&stx.arg(1), &stx.arg(2), goals),
+            "Mathlib.Tactic.normNumConv" => {
+                // `elabNormNumConv`: `"norm_num" cfg only? args?`.
+                let g = self.main_goal(goals)?;
+                let args = stx.arg(3);
+                let args = if args.nargs() > 0 { args.arg(0) } else { args };
+                let mut ctx = self.simp_ctx(stx.arg(2).nargs() > 0, &stx.arg(1), &args, super::simp_args::SimpKind::Simp, goals)?;
+                ctx.set_norm_num(true);
+                let (lhs, _) = self.conv_sides(g)?;
+                let r = self.simp_main(&mut ctx, lhs)?;
+                return self.conv_apply_simp(r, goals);
+            }
+            "Mathlib.Tactic.convBeta_reduce" => {
+                let g = self.main_goal(goals)?;
+                let (lhs, _) = self.conv_sides(g)?;
+                let lhs = self.beta_reduce_all(lhs);
+                return self.conv_change_lhs(lhs, goals);
+            }
+            _ => {}
+        }
         // `expandEval`: the module's own tactic macros are the latest of their kinds.
         let scope = self.command_scope;
         if let Some(x) = self.module_macros_for(k).into_iter().find_map(|m| self.expand_module_macro_at(&m, stx, scope)) {
@@ -356,6 +411,140 @@ impl<C: Core> Elab<C> {
         }
         let msg = format!("Tactic `{}` has not been implemented", self.m.st_ref().names.display(k));
         self.with_ref(stx, |_| err(msg))
+    }
+
+    /// `pattern (occs := …)? p`: the parts of the left side that `p` matches as the goals.
+    fn conv_pattern(&mut self, occs: &Syntax, p: &Syntax, goals: &mut Goals) -> R<()> {
+        let g = self.main_goal(goals)?;
+        self.enter_goal(g);
+        let pattern = self.elab_pattern(p)?;
+        let (lhs, rhs) = self.conv_sides(g)?;
+        let occs = if occs.nargs() == 0 {
+            Some(vec![(0, 0)])
+        } else {
+            let (all, some) = (self.m.n("Lean.Parser.Tactic.Conv.occsWildcard"), self.m.n("Lean.Parser.Tactic.Conv.occsIndexed"));
+            let list = occs.arg(0).args().iter().find(|a| a.kind() == all || a.kind() == some).cloned();
+            let Some(list) = list else { return Err(super::lean_meta::unsupported("the occurrences of `pattern`")) };
+            if list.kind() == all {
+                None
+            } else {
+                let mut ids = Vec::new();
+                for (i, id) in list.arg(0).args().iter().enumerate() {
+                    match self.syntax_nat_lit(id) {
+                        Some(n) => match usize::try_from(n).unwrap_or(usize::MAX) {
+                            0 => return err("positive integer expected"),
+                            n => ids.push((n - 1, i)),
+                        },
+                        None => return Err(super::lean_meta::unsupported("the occurrences of `pattern`")),
+                    }
+                }
+                ids.sort();
+                if ids.windows(2).any(|w| w[0].0 == w[1].0) {
+                    return err("occurrence list is not distinct");
+                }
+                Some(ids)
+            }
+        };
+        let cfg = super::simp::SimpCfg { memoize: occs.is_none(), fail_if_unchanged: false, ..super::simp::SimpCfg::neutral() };
+        let mut ctx = super::simp::SimpCtx::new(Vec::new(), cfg);
+        ctx.simprocs = false;
+        let search = Rc::new(RefCell::new(PatternSearch { pattern, occs, seen: 0, found: Vec::new() }));
+        ctx.set_tool(super::simp::ToolStep::Pattern(search.clone()));
+        let r = self.simp_main(&mut ctx, lhs)?;
+        let mut search = search.borrow_mut();
+        let missing = search.occs.as_ref().map_or(search.found.is_empty(), |o| search.found.len() < o.len());
+        if missing {
+            return err("`pattern` conv tactic failed, pattern was not found");
+        }
+        search.found.sort();
+        let new = search.found.iter().map(|f| f.1).collect::<Vec<_>>();
+        let proof = match r.proof {
+            Some(p) => p,
+            None => self.mk_eq_refl(r.expr)?,
+        };
+        let rhs = self.mvar_id(rhs);
+        self.m.assign(rhs, r.expr);
+        self.m.assign(g, proof);
+        goals.splice(0..1, new);
+        Ok(())
+    }
+
+    /// `pre` of the conv tactic `pattern`.
+    pub(super) fn conv_pattern_step(&mut self, search: &RefCell<PatternSearch>, e: Expr) -> R<super::simp::Step> {
+        use super::simp::Step;
+        let (pattern, done) = {
+            let s = search.borrow();
+            (s.pattern, s.occs.as_ref().is_some_and(|o| s.found.len() == o.len()))
+        };
+        if done {
+            return Ok(Step::Done(SRes::same(e)));
+        }
+        // `matchPattern?`.
+        let found = self.with_new_mctx_depth(|me| {
+            me.with_transparency(T::Reducible, |me| {
+                let p = me.open_pattern(pattern);
+                let head = me.conv_head(p);
+                let (mut f, mut extra) = (e, Vec::new());
+                loop {
+                    if me.conv_head(f) != head {
+                        return Ok(None);
+                    }
+                    if me.m.is_def_eq(p, f).unwrap_or(false) {
+                        extra.reverse();
+                        return Ok(Some((f, extra)));
+                    }
+                    let E::App(g, a) = me.m.st_ref().get(f) else { return Ok(None) };
+                    extra.push(a);
+                    f = g;
+                }
+            })
+        })?;
+        let Some((f, extra)) = found else { return Ok(Step::Continue(None)) };
+        let at = {
+            let mut s = search.borrow_mut();
+            let i = s.seen;
+            s.seen += 1;
+            match &s.occs {
+                None => Some(i),
+                Some(o) => o.get(s.found.len()).filter(|o| o.0 == i).map(|o| o.1),
+            }
+        };
+        let Some(at) = at else { return Ok(Step::Continue(None)) };
+        let (rhs, mut proof) = self.conv_goal_for(f)?;
+        let goal = self.mvar_id(proof);
+        search.borrow_mut().found.push((at, goal));
+        let mut lhs = (f, rhs);
+        for a in extra {
+            proof = self.mk_congr_fun(proof, a)?;
+            lhs = (self.m.st().app(lhs.0, a), self.m.st().app(lhs.1, a));
+        }
+        Ok(Step::Done(SRes::new(lhs.1, Some(proof))))
+    }
+
+    /// `Expr.toHeadIndex`.
+    fn conv_head(&mut self, e: Expr) -> (u8, u32, u32) {
+        let mut e = e;
+        loop {
+            let f = self.m.st_ref().app_fn(e);
+            return match self.m.st_ref().get(f) {
+                E::MData(_, b) => {
+                    e = b;
+                    continue;
+                }
+                E::Const(c, _) => (0, c.0, 0),
+                E::FVar(x) => (1, x, 0),
+                E::MVar(x) => (2, x, 0),
+                E::Proj(n, crate::expr::ProjIndex::Small(i) | crate::expr::ProjIndex::Big(i), _) => (3, n.0, i),
+                E::Sort(_) => (4, 0, 0),
+                E::Lam(..) => (5, 0, 0),
+                E::Pi(..) => (6, 0, 0),
+                E::Let(_, _, v, b, _) => {
+                    e = self.m.st().instantiate1(b, v);
+                    continue;
+                }
+                _ => (7, f.0, 0),
+            };
+        }
     }
 
     /// Lean's `extCore`: enter a function, forall, or let body.

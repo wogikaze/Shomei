@@ -102,7 +102,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `Result.eq_trans`: what `r` says of `b` said of `a`, by `eq : a = b`.
-    fn nn_transport(&mut self, t: Ty, a: Expr, b: Expr, eq: Expr, r: NRes) -> R<NRes> {
+    pub(super) fn nn_transport(&mut self, t: Ty, a: Expr, b: Expr, eq: Expr, r: NRes) -> R<NRes> {
         let mut over = |p: Expr| -> R<Expr> {
             let ty = self.m.infer(p)?;
             let (h, mut args) = {

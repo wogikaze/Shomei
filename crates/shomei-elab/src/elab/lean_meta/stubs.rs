@@ -402,8 +402,9 @@ impl<C: Core> Elab<C> {
     pub(crate) fn lean_meta_scope(&mut self, _op: ScopeOp) {}
 
     /// Whether Lean registers a simp extension (`getSimpExtension?`) or a simproc extension (`Simp.getSimprocExtension?`) under the name `n`: a simp set `simp`'s argum.
-    pub(crate) fn lean_meta_simp_ext_registered(&mut self, _n: Name) -> crate::meta::R<bool> {
-        Ok(false)
+    pub(crate) fn lean_meta_simp_ext_registered(&mut self, n: Name) -> crate::meta::R<bool> {
+        // A set that has only simprocs, as Mathlib's `field`.
+        Ok(self.m.info().simprocs.iter().any(|s| s.set == n && self.m.visible_module(s.module)))
     }
 
 

@@ -32,11 +32,11 @@ fn priority<H: Host>(h: &mut H, prio: &Stx) -> R<u32> {
 }
 
 /// The macro of kind `k` with the one rule `` `($pat) => `($template) ``, declared like a `macro_rules` command's.
-fn template_rule<H: Host>(h: &mut H, how: Kind, k: Name, pat: Stx, template: Stx, out: &mut Out) -> R<()> {
+fn template_rule<H: Host>(h: &mut H, how: Kind, k: Name, pat: Stx, template: impl Into<super::rules::Quoted>, out: &mut Out) -> R<()> {
     let name = super::rules::rules_name(h, how, k);
     super::rules::aux_def(h, name, |h| {
         super::rules::declare_macro(k, name, how, out);
-        super::rules::native(h, how, k, name, &[(Pat::Quot(pat), template)], out);
+        super::rules::native(h, how, k, name, &[(Pat::Quot(pat), template.into())], out);
         Ok(())
     })
 }

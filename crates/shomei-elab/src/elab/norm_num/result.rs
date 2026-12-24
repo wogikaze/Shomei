@@ -126,7 +126,7 @@ impl<C: Core> Elab<C> {
         self.mk_const_app(if negative { "Int.negOfNat" } else { "Int.ofNat" }, &[], &[lit])
     }
 
-    fn app_last(&self, e: Expr) -> Expr {
+    pub(super) fn app_last(&self, e: Expr) -> Expr {
         match self.m.st_ref().get(e) {
             E::App(_, a) => a,
             _ => e,

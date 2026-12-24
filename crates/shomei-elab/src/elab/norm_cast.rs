@@ -320,6 +320,11 @@ impl<C: Core> Elab<C> {
     /// `norm_cast (at loc)?`: `norm_cast0 (at loc)? <;> try trivial`, `norm_cast0` replacing the
     /// target and each hypothesis by what `derive` makes of it.
     pub(super) fn tac_norm_cast(&mut self, stx: &Syntax, goals: &mut Goals) -> R<()> {
+        self.norm_cast_with(stx, true, goals)
+    }
+
+    /// `norm_cast0`, and `try trivial` on what is left when `finish`.
+    pub(super) fn norm_cast_with(&mut self, stx: &Syntax, finish: bool, goals: &mut Goals) -> R<()> {
         let g = self.main_goal(goals)?;
         self.enter_goal(g);
         // Its configuration as Lean's `elabNormCastConfig` makes it, when it has one.
@@ -375,7 +380,9 @@ impl<C: Core> Elab<C> {
         let mut out = Vec::new();
         for h in inner {
             let mut one = vec![h];
-            let _ = self.backtracking(&mut one, |me, gs| me.tac_trivial(gs))?;
+            if finish {
+                let _ = self.backtracking(&mut one, |me, gs| me.tac_trivial(gs))?;
+            }
             out.extend(one);
         }
         goals.splice(0..1, out);

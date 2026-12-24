@@ -92,6 +92,9 @@ impl<C: Core> Elab<C> {
                 }
             }
             4 if c == n.beq => self.gr_beq_up(g, e, f, &a)?,
+            6 if c == n.hmul => self.ga_mul_up(g, e, &a)?,
+            6 if c == n.hpow => self.ring_power_up(g, e)?,
+            6 if [n.hand, n.hor, n.hxor, n.hshl, n.hshr].contains(&c) => self.ga_nat_bits_up(g, e, c, &a)?,
             k if k >= 5 && (c == n.ite || c == n.dite) => self.gr_ite_up(g, e, f, &a, c == n.ite)?,
             _ => {}
         }
@@ -149,6 +152,22 @@ impl<C: Core> Elab<C> {
                     }
                 } else if c == n.match_cond {
                     self.gr_match_cond_down(g, e)?;
+                }
+            }
+            4 if c == n.le || c == n.lt || c == n.dvd => {
+                if c != n.dvd {
+                    // Registered after the arithmetic propagators, so it runs before them.
+                    self.order_propagate(g, e)?;
+                }
+                let eq_true = self.gr_is_true(g, e);
+                if eq_true || self.gr_is_false(g, e) {
+                    if c == n.dvd {
+                        return self.cutsat_dvd(g, e, eq_true);
+                    }
+                    if c == n.le {
+                        self.cutsat_le(g, e, eq_true)?;
+                    }
+                    self.lin_ineq(g, e, eq_true)?;
                 }
             }
             2 if c == n.and => {

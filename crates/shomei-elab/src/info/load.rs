@@ -538,7 +538,10 @@ impl Info {
                 let kinds = kinds.iter().map(|k| CongrArgKind::parse(k).expect("congruence argument kind")).collect();
                 self.congr_kinds.insert(*name, kinds);
             }
-            Record::FunIndInfo { .. } | Record::Macro { .. }
+            Record::FunIndInfo { name, fun_name, level_mask, params } => {
+                self.fun_inds.insert(*name, (*fun_name, level_mask.clone(), params.clone()));
+            }
+            Record::Macro { .. }
             | Record::TermElab { .. } | Record::DeprecatedArg { .. } | Record::DeclRanges { .. } => {}
             Record::GrindSymbolPrio { .. } | Record::GrindEmatch { .. } | Record::GrindExt { .. } | Record::GrindCases { .. }
             | Record::GrindInj { .. } | Record::GrindFunCC { .. } => self.grind.push(names, r, module),
@@ -1198,6 +1201,7 @@ impl Clone for Info {
             simprocs: self.simprocs.clone(),
             lib_entries: self.lib_entries.clone(),
             grind: self.grind.clone(),
+            fun_inds: self.fun_inds.clone(),
             red: self.red.clone(),
             instances: self.instances.clone(),
             instance_records: self.instance_records,

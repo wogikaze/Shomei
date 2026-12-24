@@ -85,6 +85,11 @@ impl<C: Core> Elab<C> {
         keys
     }
 
+    /// Lean's `isQuasiOffset`: `a + k` over `Nat` with pattern variables in `k`, which may match a numeral.
+    fn sym_is_quasi_offset(&mut self, s: &SymState, e: Expr) -> bool {
+        self.match_app(e, s.ns.hadd, 6).is_some_and(|a| self.m.st_ref().is_const_of(a[0], s.ns.nat) && self.m.st_ref().ex.lbr(a[5]) > 0)
+    }
+
     fn sym_push_args(&mut self, s: &SymState, p: &Pattern, root: bool, todo: &mut Vec<Expr>, e: Expr) -> Key {
         if self.has_noindex(s, e) {
             return Key::Star;
@@ -99,7 +104,7 @@ impl<C: Core> Elab<C> {
                 Key::Arrow
             }
             E::Const(c, _) => {
-                if !root && (c == s.ns.nat_succ || c == s.ns.hadd) && self.sym_is_offset_bool(s, e) {
+                if !root && (c == s.ns.nat_succ || c == s.ns.hadd) && (self.sym_is_offset_bool(s, e) || self.sym_is_quasi_offset(s, e)) {
                     return Key::Star;
                 }
                 let info: Option<Rc<Vec<ArgInfo>>> = p.fn_info(c).cloned();

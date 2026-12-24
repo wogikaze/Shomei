@@ -747,7 +747,7 @@ impl<C: Core> Elab<C> {
 
 /// Lean's reserved names: definition equations, matcher equations and splitters, and functional principles.
 #[derive(Clone, Copy)]
-pub(in crate::elab) enum Reserved {
+pub(crate) enum Reserved {
     Eqn(Name),
     UnfoldEqn(Name),
     ConstUnfoldEqn(Name),
@@ -792,7 +792,7 @@ impl<C: Core> Elab<C> {
     /// `n` as a reserved name not yet realized: `f.eq_N` and `f.eq_def` exactly as `mkEqLikeNameFor` names them
     /// (`declFromEqLikeName`), `m.eq_N` and `m.splitter` of a matcher `m` (`isMatchEqName?`), a functional principle,
     /// or `f.congr_simp` and `f.hcongr_N` of any constant `f`.
-    pub(in crate::elab) fn reserved_name(&mut self, n: Name) -> Option<Reserved> {
+    pub(crate) fn reserved_name(&mut self, n: Name) -> Option<Reserved> {
         if let Some(r) = self.reserved_fun_ind_name(n) {
             return Some(r);
         }

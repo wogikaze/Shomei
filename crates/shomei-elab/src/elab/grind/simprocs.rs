@@ -372,7 +372,10 @@ impl<C: Core> Elab<C> {
         if let Some(i) = self.gr_builtin_inst(ty) {
             return Ok(Some(i));
         }
-        self.m.synth_instance(ty)
+        match self.m.synth_instance(ty) {
+            Err(ex) if ex.is_stuck() => Ok(None),
+            r => r,
+        }
     }
 
     // The rules of propositions.

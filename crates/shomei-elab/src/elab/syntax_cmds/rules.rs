@@ -304,16 +304,81 @@ pub fn declare_macro(k: Name, name: Name, kind: Kind, out: &mut Out) {
     out.macros.push((k, name, kind));
 }
 
+/// The content of a macro's quotation, and the variables of its `do` block that stand for identifiers taken as they
+/// are written (`let x := mkIdent `y`), in order.
+pub struct Quoted {
+    pub content: Stx,
+    pub idents: Vec<(Name, Name)>,
+}
+
+impl From<Stx> for Quoted {
+    fn from(content: Stx) -> Quoted {
+        Quoted { content, idents: Vec::new() }
+    }
+}
+
+/// `let x := mkIdent `y` as a statement of a `do` block: `x` and `y`.
+fn let_ident<H: Host>(q: &mut Q<'_, H>, stmt: &Stx) -> Option<(Name, Name)> {
+    let shown = |q: &Q<'_, H>, s: &Stx| s.node_kind().map(|k| q.h.st_ref().names.display(k).to_string());
+    if shown(q, stmt)? != "Lean.Parser.Term.doLet" || stmt.args()[1..stmt.args().len() - 1].iter().any(|a| has_atom(a)) {
+        return None;
+    }
+    let mut decl = stmt.args().last()?.clone();
+    if shown(q, &decl)? == "Lean.Parser.Term.letDecl" {
+        decl = arg(&decl, 0);
+    }
+    if shown(q, &decl)? != "Lean.Parser.Term.letIdDecl" {
+        return None;
+    }
+    let id = arg(&decl, 0);
+    let x = ident(&id).or_else(|| ident(&arg(&id, 0)))?;
+    // No binders and no type.
+    if has_atom(&arg(&decl, 1)) || has_atom(&arg(&decl, 2)) {
+        return None;
+    }
+    let value = arg(&decl, 4);
+    if shown(q, &value)? != "Lean.Parser.Term.app" {
+        return None;
+    }
+    let f = ident(&arg(&value, 0)).map(|f| q.h.st_ref().names.display(f).to_string())?;
+    if f != "mkIdent" && f != "Lean.mkIdent" {
+        return None;
+    }
+    let args = arg(&value, 1);
+    let [quoted] = args.args() else { return None };
+    if shown(q, quoted)? != "Lean.Parser.Term.quotedName" {
+        return None;
+    }
+    let Stx::Atom(_, text) = arg(&arg(quoted, 0), 0) else { return None };
+    let text = text.strip_prefix('`')?;
+    if text.contains(['«', '`']) {
+        return None;
+    }
+    Some((x, q.h.st().names.of(text)))
+}
+
+/// Whether anything is written in `s`.
+fn has_atom(s: &Stx) -> bool {
+    match s {
+        Stx::Node(_, _, args) => args.iter().any(has_atom),
+        Stx::Missing => false,
+        _ => true,
+    }
+}
+
 /// The quotation a macro's right-hand side comes to, when it is a template: a syntax quotation, possibly in
-/// parentheses, after `pure` or `return`, or the only statement of a `do` block.  Its content.
-pub fn template_rhs<H: Host>(q: &mut Q<'_, H>, rhs: &Stx) -> Option<Stx> {
+/// parentheses, after `pure` or `return`, or the last statement of a `do` block whose others name identifiers.
+pub fn template_rhs<H: Host>(q: &mut Q<'_, H>, rhs: &Stx) -> Option<Quoted> {
     let mut rhs = rhs.clone();
+    let mut idents = Vec::new();
     for _ in 0..16 {
         if q.is_quot(&rhs) {
-            return Some(q.quot_content_pub(&rhs));
+            return Some(Quoted { content: q.quot_content_pub(&rhs), idents });
         }
         let kind = rhs.node_kind().map(|k| q.h.st_ref().names.display(k))?;
         rhs = match kind.as_str() {
+            // `(tactic| t; …)
+            "Lean.Parser.Tactic.quotSeq" => return Some(Quoted { content: arg(&rhs, 1), idents }),
             "Lean.Parser.Term.paren" => arg(&rhs, 1),
             "Lean.Parser.Term.termReturn" => arg(&rhs, 1),
             // ``(e): a quotation whose identifiers are checked where it is written.
@@ -335,7 +400,10 @@ pub fn template_rhs<H: Host>(q: &mut Q<'_, H>, rhs: &Stx) -> Option<Stx> {
                     "Lean.Parser.Term.doSeqBracketed" => arg(&seq, 1),
                     _ => return None,
                 };
-                let [item] = items.args() else { return None };
+                let (item, lets) = items.args().split_last()?;
+                for item in lets {
+                    idents.push(let_ident(q, &arg(item, 0))?);
+                }
                 let elem = arg(item, 0);
                 match elem.node_kind().map(|k| q.h.st_ref().names.display(k))?.as_str() {
                     "Lean.Parser.Term.doExpr" => arg(&elem, 0),
@@ -357,13 +425,17 @@ pub fn rules_name<H: Host>(h: &mut H, kind: Kind, k: Name) -> Name {
 
 /// The macro of kind `k` whose alternatives are `alts` (a pattern and its quotation's content), for native expansion
 /// (`native_macro`) when each alternative is covered and its quotation's variables are its pattern's.
-pub fn native<H: Host>(h: &mut H, kind: Kind, k: Name, decl: Name, alts: &[(Pat, Stx)], out: &mut Out) {
+pub fn native<H: Host>(h: &mut H, kind: Kind, k: Name, decl: Name, alts: &[(Pat, Quoted)], out: &mut Out) {
     let built = (|| {
         let mut q = Q::new(&mut *h);
         let mut native = Vec::new();
         for (p, t) in alts {
             let p = q.native_pattern(p)?;
-            let t = q.native_template(t)?;
+            let mut content = q.native_template(&t.content)?;
+            for &(x, id) in t.idents.iter().rev() {
+                super::native_macro::fix_ident(&mut content, x, id);
+            }
+            let t = content;
             if !super::native_macro::closed(&p, &t) {
                 return Err(super::Error::from("native macro: a quotation variable the pattern does not bind"));
             }

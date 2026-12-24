@@ -667,10 +667,21 @@ impl<C: Core> Elab<C> {
             }
         };
         let names: Vec<Option<Name>> = if stx.arg(2).nargs() > 0 { stx.arg(2).arg(1).args().iter().map(|a| a.ident_name()).collect() } else { Vec::new() };
-        let Some((mut g, k)) = self.injection_core(g, h)? else {
+        let Some((g, _, _)) = self.injection_named(g, h, names)? else {
             goals.remove(0);
             return Ok(());
         };
+        let mut one = vec![g];
+        let _ = self.backtracking(&mut one, |me, gs| me.tac_assumption_pub(gs))?;
+        goals.splice(0..1, one);
+        Ok(())
+    }
+
+    /// Lean's `injection`: none when `h` closes the goal, else the new goal with the equations of the fields, and the
+    /// names left over.
+    pub(super) fn injection_named(&mut self, g: u32, h: u32, names: Vec<Option<Name>>) -> R<Option<(u32, Vec<u32>, Vec<Option<Name>>)>> {
+        let Some((mut g, k)) = self.injection_core(g, h)? else { return Ok(None) };
+        let mut eqs = Vec::new();
         for i in 0..k {
             g = self.intro1(g, names.get(i).copied().flatten())?;
             // `heqToEq`.
@@ -690,12 +701,11 @@ impl<C: Core> Elab<C> {
                 let g2 = self.assert_hyp(g, xn, eq, pf)?;
                 let (_, g3) = self.intro_n(g2, 1, &[xn], false, true)?;
                 g = crate::meta::catch(self.clear(g3, x), |_| Ok(g3))?;
+                self.goal_type(g);
             }
+            eqs.push(*self.m.ctx_fvars(self.m.lctx()).last().unwrap());
         }
-        let mut one = vec![g];
-        let _ = self.backtracking(&mut one, |me, gs| me.tac_assumption_pub(gs))?;
-        goals.splice(0..1, one);
-        Ok(())
+        Ok(Some((g, eqs, names.into_iter().skip(k).collect())))
     }
 
     /// Lean's `injectionCore`: `C as = D bs` closes the goal when the constructors differ, else
@@ -1268,6 +1278,13 @@ impl<C: Core> Elab<C> {
         self.goal_type(g);
         let info = self.elim_name_info(g, &stx.arg(2), &targets, true)?;
         let targets = self.add_implicit_targets(&info, &targets)?;
+        self.induction_core(stx, 3, info, targets, initial, goals)
+    }
+
+    /// Lean's `evalInductionCore`; `at` is the place of `generalizing …` in `stx`, before the alternatives.
+    fn induction_core(&mut self, stx: &Syntax, at: usize, info: ElimInfo, targets: Vec<Expr>, initial: Option<(Syntax, super::info_tree::TacticState)>, goals: &mut Goals) -> R<()> {
+        let g = self.main_goal_pub(goals)?;
+        self.goal_type(g);
         let elim = info.elim;
         // `checkInductionTargets`.
         let mut ids = Vec::new();
@@ -1282,8 +1299,8 @@ impl<C: Core> Elab<C> {
             ids.push(x);
         }
         let mut user = Vec::new();
-        if stx.arg(3).nargs() > 0 {
-            for v in stx.arg(3).arg(1).args() {
+        if stx.arg(at).nargs() > 0 {
+            for v in stx.arg(at).arg(1).args() {
                 let Some(n) = v.ident_name() else { continue };
                 let Some((x, _)) = self.resolve_local(n) else { return err("induction: unknown generalized variable") };
                 user.push(self.m.fvar_id(x));
@@ -1294,7 +1311,7 @@ impl<C: Core> Elab<C> {
         let tag = self.m.mdecl(g).user_name;
         let app = self.with_ref(&stx.arg(1), |me| me.mk_elim_app(&info, &targets, tag))?;
         self.set_motive_arg(g, &app, &ids)?;
-        let opt_alts = stx.arg(4);
+        let opt_alts = stx.arg(at + 1);
         self.check_induction_with_no_alts("induction", &opt_alts)?;
         // `evalInductionCore` runs the alternatives in the generalized goal's context (`mvarId.withContext`), the
         // ambient one of the Lean code they run.
@@ -1328,6 +1345,13 @@ impl<C: Core> Elab<C> {
         self.goal_type(g);
         let info = self.elim_name_info(g, &stx.arg(2), &targets, false)?;
         let targets = self.add_implicit_targets(&info, &targets)?;
+        self.cases_core(stx, 3, info, targets, initial, goals)
+    }
+
+    /// Lean's `evalCasesCore`; `at` is the place of the alternatives in `stx`.
+    fn cases_core(&mut self, stx: &Syntax, at: usize, info: ElimInfo, targets: Vec<Expr>, initial: Option<(Syntax, super::info_tree::TacticState)>, goals: &mut Goals) -> R<()> {
+        let g = self.main_goal_pub(goals)?;
+        self.goal_type(g);
         let tag = self.m.mdecl(g).user_name;
         let app = self.with_ref(&stx.arg(1), |me| me.mk_elim_app(&info, &targets, tag))?;
         let ts: Vec<Expr> = info.targets_pos.iter().map(|&i| self.m.instantiate_mvars(app.args[i])).collect();
@@ -1335,7 +1359,7 @@ impl<C: Core> Elab<C> {
         let g = self.generalize_targets_eq(g, motive_ty, &ts)?;
         let (news, g) = self.intro_n(g, ts.len(), &[], false, false)?;
         self.set_motive_arg(g, &app, &news)?;
-        let opt_alts = stx.arg(3);
+        let opt_alts = stx.arg(at);
         self.check_induction_with_no_alts("case analysis", &opt_alts)?;
         // `evalCasesCore` runs the alternatives in the context of the goal with the targets introduced.
         let lctx = self.m.mdecl(g).lctx;
@@ -1349,6 +1373,147 @@ impl<C: Core> Elab<C> {
         Ok(())
     }
 
+    /// Lean's `evalFunInduction` and `evalFunCases`: by the functional induction or cases principle of the function
+    /// called.
+    pub(super) fn tac_fun_induction(&mut self, stx: &Syntax, cases: bool, goals: &mut Goals) -> R<()> {
+        let alts_pos = if cases { 2 } else { 3 };
+        if self.alts_expand(stx, alts_pos) {
+            return self.with_tactic_info(stx, stx.kind(), goals, |me, gs| me.fun_induction_expanded(stx, cases, alts_pos, gs));
+        }
+        self.fun_induction_expanded(stx, cases, alts_pos, goals)
+    }
+
+    fn fun_induction_expanded(&mut self, stx: &Syntax, cases: bool, alts_pos: usize, goals: &mut Goals) -> R<()> {
+        let g = self.main_goal_pub(goals)?;
+        let initial = self.induction_initial_info(stx, alts_pos, &vec![g]);
+        self.enter_goal(g);
+        let target = stx.arg(1);
+        let (info, targets) = self.with_ref(&target, |me| me.fun_target(g, &target, cases))?;
+        // `generalizeTargets`.
+        let whole: Vec<bool> = targets.iter().map(|&t| !matches!(self.m.st_ref().get(t), E::FVar(x) if self.m.fdecl(x).val.is_none())).collect();
+        let mut targets = targets;
+        if whole.contains(&true) {
+            let args: Vec<(Expr, Option<Name>, Option<Name>)> = targets.iter().zip(&whole).filter(|t| *t.1).map(|(&e, _)| (e, None, None)).collect();
+            let (vars, g) = self.generalize(g, &args)?;
+            goals[0] = g;
+            let mut vars = vars.into_iter();
+            for (t, whole) in targets.iter_mut().zip(whole) {
+                if whole && let Some(x) = vars.next() {
+                    *t = self.m.st().fvar(x);
+                }
+            }
+        }
+        match cases {
+            true => self.cases_core(stx, alts_pos, info, targets, initial, goals),
+            false => self.induction_core(stx, alts_pos - 1, info, targets, initial, goals),
+        }
+    }
+
+    /// `getFunIndInfo?`.
+    fn fun_ind_info(&mut self, f: Name, cases: bool) -> R<super::predef::fun_ind::FunIndInfo> {
+        let unfolding = !self.scope.options.iter().any(|(k, v)| *k == *"tactic.fun_induction.unfolding" && *v == *"false");
+        let base = if cases { "fun_cases" } else { "induct" };
+        let principle = self.fun_ind_name(f, base, unfolding);
+        let is_def = matches!(self.m.const_kind(f), Some(crate::env::Kind::Def { .. }));
+        if is_def {
+            if self.caught(|me| me.realize_reserved(principle))?.is_some()
+                && let Some(info) = self.fun_ind_infos.get(&principle)
+            {
+                return Ok(info.clone());
+            }
+            if let Some((fun_name, level_mask, params)) = self.m.info().fun_inds.get(&principle).cloned() {
+                let kind = |p: &String| ["param", "target"].into_iter().find(|k| k == p).unwrap_or("dropped");
+                let params = params.iter().map(kind).collect();
+                return Ok(super::predef::fun_ind::FunIndInfo { fun_name, induct_name: principle, level_mask, params });
+            }
+            if self.m.find(principle).is_some() {
+                return Err(super::lean_meta::unsupported("a functional induction principle whose description is not given"));
+            }
+        }
+        err("No functional induction theorem for the function, or it is mutually recursive")
+    }
+
+    /// `elabFunTarget`: the principle at its parameters, and the arguments it is about.
+    fn fun_target(&mut self, g: u32, stx: &Syntax, cases: bool) -> R<(ElimInfo, Vec<Expr>)> {
+        let call = if stx.is_ident() {
+            let f = self.realize_global_const_no_overload_with_info(stx)?;
+            let info = self.fun_ind_info(f, cases)?;
+            let calls = self.collect_fun_calls(g, &info)?;
+            match calls[..] {
+                [] => return err("Could not find suitable call of the function in the goal"),
+                [one] => one,
+                _ => return err("Found more than one suitable call of the function in the goal. Please include the desired arguments."),
+            }
+        } else {
+            self.elab_term(stx, None, true, true)?
+        };
+        let (f, args) = self.m.st_ref().app_args(call);
+        let E::Const(f, us) = self.m.st_ref().get(f) else { return err("Expected application headed by a function constant") };
+        let info = self.fun_ind_info(f, cases)?;
+        if args.len() != info.params.len() {
+            return err("Expected fully applied application of the function");
+        }
+        let us = self.m.st_ref().lv.list_get(us).to_vec();
+        let us: Vec<_> = us.into_iter().zip(&info.level_mask).filter(|u| *u.1).map(|u| u.0).collect();
+        let of = |kind: &str| -> Vec<Expr> { args.iter().zip(&info.params).filter(|a| *a.1 == kind).map(|a| *a.0).collect() };
+        let (params, targets) = (of("param"), of("target"));
+        let elim = self.m.st().cnst(info.induct_name, &us);
+        let elim = self.m.st().apps(elim, &params);
+        let elim = self.tac_elim_info(elim)?;
+        if targets.len() != elim.targets_pos.len() {
+            return err("the functional induction principle takes another number of targets");
+        }
+        Ok((elim, targets))
+    }
+
+    /// `FunInd.collect`: the calls of the function in the goal whose targets are variables, one for each choice of
+    /// the arguments that matter.
+    fn collect_fun_calls(&mut self, g: u32, info: &super::predef::fun_ind::FunIndInfo) -> R<Vec<Expr>> {
+        let mut places = Vec::new();
+        for x in self.m.ctx_fvars(self.m.lctx()) {
+            if self.aux_rec_name(x).is_some() {
+                continue;
+            }
+            let d = self.m.fdecl(x);
+            places.push(d.val.unwrap_or(d.ty));
+        }
+        places.push(self.goal_type(g));
+        let (mut found, mut keys, mut seen) = (Vec::new(), Vec::new(), rustc_hash::FxHashSet::default());
+        for e in places {
+            let e = self.m.instantiate_mvars(e);
+            let mut stack = vec![e];
+            while let Some(e) = stack.pop() {
+                if !seen.insert(e) {
+                    continue;
+                }
+                match self.m.st_ref().get(e) {
+                    E::Pi(_, _, d, b) | E::Lam(_, _, d, b) => stack.extend([b, d]),
+                    E::MData(_, b) | E::Proj(_, _, b) => stack.push(b),
+                    E::Let(_, t, v, b, _) => stack.extend([b, v, t]),
+                    E::App(..) => {
+                        let (f, args) = self.m.st_ref().app_args(e);
+                        match self.m.st_ref().get(f) {
+                            E::Const(c, _) => {
+                                if c == info.fun_name && self.m.st_ref().ex.lbr(e) == 0 && args.len() == info.params.len() {
+                                    let variables = args.iter().zip(&info.params).all(|(&a, kind)| *kind != "target" || matches!(self.m.st_ref().get(a), E::FVar(_)));
+                                    let key: Vec<Expr> = args.iter().zip(&info.params).filter(|a| *a.1 != "dropped").map(|a| *a.0).collect();
+                                    if variables && !keys.contains(&key) {
+                                        keys.push(key);
+                                        found.push(e);
+                                    }
+                                }
+                            }
+                            _ => stack.push(f),
+                        }
+                        stack.extend(args.iter().rev());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(found)
+    }
+
     /// Lean's `getElimNameInfo`: the eliminator of `using`, elaborated at its term, or the default one of the
     /// targets.
     fn elim_name_info(&mut self, g: u32, using: &Syntax, targets: &[Expr], induction: bool) -> R<ElimInfo> {
@@ -1359,6 +1524,84 @@ impl<C: Core> Elab<C> {
         let term = using.arg(1);
         let elim = self.with_ref(&term, |me| me.using_elim(using))?;
         self.with_ref(&term, |me| me.tac_elim_info(elim))
+    }
+
+    /// Mathlib's `ElimApp.evalNames`: the goals of the alternatives, their fields introduced under the names given.
+    fn eval_names(&mut self, alts: &[Alt], with: &Syntax, num_eqs: usize, generalized: usize, to_clear: &[u32]) -> R<Goals> {
+        let underscore = self.m.n("_");
+        let mut names = with.arg(1).args().iter().map(|b| b.arg(0).ident_name().unwrap_or(underscore)).collect::<Vec<_>>().into_iter();
+        let mut out = Vec::new();
+        for alt in alts {
+            let n = alt.info.num_fields;
+            let mut mine: Vec<Name> = names.by_ref().take(n).collect();
+            mine.resize(n, underscore);
+            let (_, g) = self.intro_n(alt.goal, n, &mine, false, false)?;
+            let Some((g, _)) = self.unify_eqs(num_eqs, g, FVarSubst::default(), None)? else { continue };
+            let (_, mut g) = self.intro_n(g, generalized, &[], false, true)?;
+            for &x in to_clear {
+                g = self.try_clear(g, x);
+            }
+            out.push(g);
+        }
+        Ok(out)
+    }
+
+    /// Mathlib's `induction' x using r with a … generalizing b …` (`Mathlib/Tactic/Cases.lean`).
+    pub(super) fn tac_induction_names(&mut self, stx: &Syntax, goals: &mut Goals) -> R<()> {
+        let g = self.main_goal_pub(goals)?;
+        self.goal_type(g);
+        let (targets, g) = self.elim_targets(g, &stx.arg(1))?;
+        goals[0] = g;
+        self.goal_type(g);
+        let info = self.elim_name_info(g, &stx.arg(2), &targets, true)?;
+        let targets = self.add_implicit_targets(&info, &targets)?;
+        let mut ids = Vec::new();
+        for &t in &targets {
+            let E::FVar(x) = self.m.st_ref().get(t) else { return err("Invalid target: Index in target's type is not a variable") };
+            if ids.contains(&x) {
+                return err("Invalid target: Target (or one of its indices) occurs more than once");
+            }
+            ids.push(x);
+        }
+        let mut user = Vec::new();
+        for v in stx.arg(4).arg(1).args() {
+            let Some((x, _)) = v.ident_name().and_then(|n| self.resolve_local(n)) else { return err("induction: unknown generalized variable") };
+            user.push(self.m.fvar_id(x));
+        }
+        let trivial = self.m.n("True");
+        let trivial = self.m.st().cnst(trivial, &[]);
+        let (generalized, g) = self.generalize_vars(g, &user, &targets, trivial)?;
+        self.goal_type(g);
+        let tag = self.m.mdecl(g).user_name;
+        let app = self.with_ref(&stx.arg(1), |me| me.mk_elim_app(&info, &targets, tag))?;
+        self.set_motive_arg(g, &app, &ids)?;
+        self.m.assign(g, app.app);
+        let mut new = self.eval_names(&app.alts, &stx.arg(3), 0, generalized.len(), &ids)?;
+        new.extend(app.others);
+        goals.splice(0..1, new);
+        Ok(())
+    }
+
+    /// Mathlib's `cases' x using r with a …`.
+    pub(super) fn tac_cases_names(&mut self, stx: &Syntax, goals: &mut Goals) -> R<()> {
+        let g = self.main_goal_pub(goals)?;
+        self.goal_type(g);
+        let (targets, g) = self.elim_targets(g, &stx.arg(1))?;
+        goals[0] = g;
+        self.goal_type(g);
+        let info = self.elim_name_info(g, &stx.arg(2), &targets, false)?;
+        let targets = self.add_implicit_targets(&info, &targets)?;
+        let tag = self.m.mdecl(g).user_name;
+        let app = self.with_ref(&stx.arg(1), |me| me.mk_elim_app(&info, &targets, tag))?;
+        let ts: Vec<Expr> = info.targets_pos.iter().map(|&i| self.m.instantiate_mvars(app.args[i])).collect();
+        let motive_ty = self.m.infer(app.args[info.motive_pos])?;
+        let g = self.generalize_targets_eq(g, motive_ty, &ts)?;
+        let (news, g) = self.intro_n(g, ts.len(), &[], false, false)?;
+        self.set_motive_arg(g, &app, &news)?;
+        self.m.assign(g, app.app);
+        let new = self.eval_names(&app.alts, &stx.arg(3), ts.len(), 0, &news)?;
+        goals.splice(0..1, new);
+        Ok(())
     }
 
     /// Lean's `checkForInductionWithNoAlts`: `with n` as a Natural Numbers Game proof writes it, where `n` parses as

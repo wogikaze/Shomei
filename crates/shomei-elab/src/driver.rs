@@ -468,10 +468,25 @@ impl FileElab {
 
     /// [`FileElab::declarations`] with the constants `scratch` (by name) kept apart from the ones of their names:
     /// each is declared, and mentioned in the others, under its name with `_shomei` after it.
-    pub fn declarations_apart(&mut self, consts: &[Const], scratch: &[shomei_store::name::NameId]) -> Vec<Option<shomei_store::Decl>> {
+    pub fn declarations_apart(&mut self, consts: &[Const], scratch: &[shomei_store::name::NameId], theorem: &str) -> Vec<Option<shomei_store::Decl>> {
+        let internal: Vec<bool> = scratch.iter().map(|&n| self.is_internal_name(n)).collect();
         let st = &mut self.e.m.st;
-        let renamed: rustc_hash::FxHashMap<Name, Name> = scratch.iter().map(|&n| (Name::from(n), st.names.str(Name::from(n), "_shomei"))).collect();
+        let renamed: rustc_hash::FxHashMap<Name, Name> = scratch
+            .iter()
+            .zip(internal)
+            .map(|(&n, internal)| {
+                // One that Lean names after another declaration can be made for more than one theorem.
+                let base = if internal { Name::from(n) } else { st.names.str(Name::from(n), theorem) };
+                (Name::from(n), st.names.str(base, "_shomei"))
+            })
+            .collect();
         consts.iter().map(|c| crate::env::decl_of_const_renamed(st, c, &renamed)).collect()
+    }
+
+    /// Whether the name is one Lean reserves for what it proves on demand of another declaration (`f.eq_1`,
+    /// `f.congr_simp`): whoever refers to it has it made again.
+    pub fn is_reserved_name(&mut self, name: shomei_store::name::NameId) -> bool {
+        self.e.reserved_name(Name::from(name)).is_some()
     }
 
     /// Whether the name is one of Lean's own making that no source refers to: a private name, one with a part

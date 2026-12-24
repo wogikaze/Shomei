@@ -987,21 +987,21 @@ impl<C: Core> Elab<C> {
 
     /// Lean's `MVarId.clearValue`: the `let` local `x` made a plain local (the locals after it reverted and
     /// introduced again).
-    fn clear_value(&mut self, g: u32, x: u32) -> R<u32> {
+    pub(in crate::elab) fn clear_value(&mut self, g: u32, x: u32) -> R<u32> {
         let target = self.goal_type(g);
         let lctx = self.m.lctx();
         let all = self.m.ctx_fvars(lctx);
         let from = all.iter().position(|&y| y == x).expect("the local in the goal's context");
         let d = self.m.fdecl(x).clone();
         let Some(v) = d.val else { return err("clear_value: not a local definition") };
-        // The locals after `x` reverted as Lean's `revert` does: every `let` kept as a `let`.
+        // The locals after `x` reverted as Lean's `revert` does: every `let` kept as a `let`, a `have` without its value.
         let mut body = target;
         for &y in all[from + 1..].iter().rev() {
             let yd = self.m.fdecl(y).clone();
             let b = self.m.st().abstract_fvars(body, &[y]);
             body = match yd.val {
-                Some(yv) => self.m.st().mk(E::Let(yd.name, yd.ty, yv, b, yd.nondep)),
-                None => self.m.st().pi(yd.name, yd.bi, yd.ty, b),
+                Some(yv) if !yd.nondep => self.m.st().mk(E::Let(yd.name, yd.ty, yv, b, false)),
+                _ => self.m.st().pi(yd.name, yd.bi, yd.ty, b),
             };
         }
         let body = self.m.st().abstract_fvars(body, &[x]);
@@ -1018,7 +1018,8 @@ impl<C: Core> Elab<C> {
         self.m.set_lctx(lctx);
         let mut args = vec![v];
         for &y in &all[from + 1..] {
-            if self.m.fdecl(y).val.is_none() {
+            let yd = self.m.fdecl(y);
+            if yd.val.is_none() || yd.nondep {
                 args.push(self.m.st().fvar(y));
             }
         }
@@ -1115,7 +1116,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// Lean's `getFunInductName`, `getMutualInductName` and `getFunCasesName`.
-    fn fun_ind_name(&mut self, f: Name, base: &str, unfolding: bool) -> Name {
+    pub(in crate::elab) fn fun_ind_name(&mut self, f: Name, base: &str, unfolding: bool) -> Name {
         let s = if unfolding { format!("{base}_unfolding") } else { base.to_string() };
         self.m.st().names.str(f, &s)
     }

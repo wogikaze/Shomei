@@ -435,7 +435,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `getLitValueModulus?`, a modulus past `2^127` as the largest number: no literal of this port reaches it.
-    fn gr_lit_modulus(&mut self, g: &Grind, t: Expr) -> R<Option<u128>> {
+    pub(super) fn gr_lit_modulus(&mut self, g: &Grind, t: Expr) -> R<Option<u128>> {
         let pow = |w: u64| if w >= 127 { u128::MAX } else { 1u128 << w };
         if let Some(a) = self.gr_args(t, g.n.fin, 1) {
             return Ok(self.nat_value(a[0])?.map(|n| n as u128));

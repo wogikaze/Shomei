@@ -38,7 +38,13 @@ pub struct Snapshot {
     macros: im::HashMap<Name, im::Vector<Rc<MacroDef>>>,
     /// The kinds with an elaborator that is code, declared outside Lean's own libraries.
     elabs: im::HashSet<Name>,
+    /// The namespaces whose scoped entries `macros` and `elabs` have.
+    active: im::HashSet<Name>,
+    scoped: ScopedItems,
 }
+
+/// The entries scoped to a namespace, by their kind, oldest first.
+type ScopedItems = im::HashMap<Name, im::Vector<(Name, Item)>>;
 
 impl std::fmt::Debug for Snapshot {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -51,17 +57,28 @@ impl Snapshot {
     pub fn newest(&self) -> impl Iterator<Item = &Rc<MacroDef>> {
         self.macros.values().filter_map(|defs| defs.last())
     }
+
+    /// The scoped entries of `kind` that came into force after this was taken: those of the namespaces that the
+    /// command itself opens (`open … in`), which `active` tells.
+    fn opened<'a>(&'a self, kind: Name, active: &'a dyn Fn(Name) -> bool) -> impl DoubleEndedIterator<Item = &'a Item> {
+        self.scoped.get(&kind).into_iter().flatten().filter(|(ns, _)| !self.active.contains(ns) && active(*ns)).map(|(_, item)| item)
+    }
 }
 
 impl crate::elab::lean_meta::SyntaxView for Snapshot {
-    fn macros(&self, kind: Name) -> Vec<Rc<MacroDef>> {
-        self.macros.get(&kind).map(|v| v.iter().rev().cloned().collect()).unwrap_or_default()
+    fn macros(&self, kind: Name, active: &dyn Fn(Name) -> bool) -> Vec<Rc<MacroDef>> {
+        let opened = self.opened(kind, active).rev().filter_map(|item| match item {
+            Item::Macro(m) => Some(m.clone()),
+            Item::Elab(..) => None,
+        });
+        opened.chain(self.macros.get(&kind).into_iter().flat_map(|v| v.iter().rev().cloned())).collect()
     }
-    fn outside_toolchain(&self, kind: Name) -> bool {
+    fn outside_toolchain(&self, kind: Name, active: &dyn Fn(Name) -> bool) -> bool {
         self.macros.get(&kind).is_some_and(|v| v.iter().any(|m| !m.toolchain))
+            || self.opened(kind, active).any(|item| matches!(item, Item::Macro(m) if !m.toolchain))
     }
-    fn has_elab(&self, kind: Name) -> bool {
-        self.elabs.contains(&kind)
+    fn has_elab(&self, kind: Name, active: &dyn Fn(Name) -> bool) -> bool {
+        self.elabs.contains(&kind) || self.opened(kind, active).any(|item| matches!(item, Item::Elab(_, false)))
     }
 }
 
@@ -115,11 +132,13 @@ pub struct Macros {
     /// Whether each level delimits `local` entries (`ScopedEnvExtension.State.delimitsLocal`).
     delimits_local: Vec<bool>,
     scoped: FxHashMap<Name, Vec<Item>>,
+    /// The same entries by their kind.
+    scoped_by_kind: ScopedItems,
 }
 
 impl Default for Macros {
     fn default() -> Self {
-        Self { levels: vec![Level::default()], delimits_local: vec![true], scoped: FxHashMap::default() }
+        Self { levels: vec![Level::default()], delimits_local: vec![true], scoped: FxHashMap::default(), scoped_by_kind: im::HashMap::new() }
     }
 }
 
@@ -166,6 +185,11 @@ impl Macros {
         let local_from = self.delimits_local.iter().rposition(|&d| d).unwrap_or(0);
         if let Kind::Scoped(ns) = how {
             self.scoped.entry(ns).or_default().push(item.clone());
+            let kind = match &item {
+                Item::Macro(m) => m.kind,
+                Item::Elab(kind, _) => *kind,
+            };
+            self.scoped_by_kind.entry(kind).or_default().push_back((ns, item.clone()));
         }
         for (i, level) in self.levels.iter_mut().enumerate() {
             let applies = match how {
@@ -197,7 +221,7 @@ impl Macros {
     /// What is in force now.
     pub fn snapshot(&self) -> Snapshot {
         let top = self.levels.last().expect("a level");
-        Snapshot { macros: top.macros.clone(), elabs: top.outside_elabs.clone() }
+        Snapshot { macros: top.macros.clone(), elabs: top.outside_elabs.clone(), active: top.active.clone(), scoped: self.scoped_by_kind.clone() }
     }
 
     /// Whether an elaborator that is code is registered for `kind`.

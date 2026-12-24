@@ -173,7 +173,7 @@ fn elab_notation<H: Host>(h: &mut H, c: &NotationCmd, out: &mut Out) -> R<()> {
             let r = h.precheck_notation(&qrhs, matches!(kind, Kind::Local));
             out.log(r);
             super::rules::declare_macro(k, name, kind, out);
-            super::rules::native(h, kind, k, name, &[(Pat::Quot(pat.clone()), qrhs.clone())], out);
+            super::rules::native(h, kind, k, name, &[(Pat::Quot(pat.clone()), qrhs.clone().into())], out);
             Ok(())
         })
     })();

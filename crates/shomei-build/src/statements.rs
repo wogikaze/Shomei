@@ -1441,7 +1441,7 @@ impl<'a> Run<'a> {
     /// What the command `k` came to with its proof, as declarations for the kernel: the theorem `name`, and what
     /// its proof made besides.  Of the latter, a declaration that is the host's of the same name (S2) is left to
     /// the host's; one that is not, or that the host did not make, is kept apart under a name of its own when its
-    /// name is one no source refers to, and stands in the way otherwise (the environment would not be the
+    /// name is one no source refers to or one Lean makes on demand, and stands in the way otherwise (the environment would not be the
     /// host's).
     fn own_proof(&mut self, k: usize, consts: &[shomei_elab::env::Const], name: String) -> Proof {
         let (module, store) = (self.work.module, &self.work.env.store);
@@ -1462,7 +1462,8 @@ impl<'a> Run<'a> {
             if same {
                 continue;
             }
-            if !self.elab.is_internal_name(this) {
+            let on_demand = !hosts.contains_key(&this) && self.elab.is_reserved_name(this);
+            if !on_demand && !self.elab.is_internal_name(this) {
                 return Proof::Unsupported(match hosts.contains_key(&this) {
                     true => format!("the proof makes `{}` otherwise than the host", store.names.display(this)),
                     false => format!("the proof makes `{}`, which the host does not make", store.names.display(this)),
@@ -1471,7 +1472,7 @@ impl<'a> Run<'a> {
             apart.push(this);
         }
         let Some(theorem) = theorem else { return Proof::Unsupported("the proof made no theorem of the name".into()) };
-        let Some(mut made) = self.elab.declarations_apart(consts, &apart).into_iter().collect::<Option<Vec<Decl>>>() else {
+        let Some(mut made) = self.elab.declarations_apart(consts, &apart, &name).into_iter().collect::<Option<Vec<Decl>>>() else {
             return Proof::Unsupported("a declaration of a kind the kernel is not given here".into());
         };
         let theorem = made.remove(theorem);

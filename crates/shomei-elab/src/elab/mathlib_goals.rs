@@ -262,7 +262,7 @@ impl<C: Core> Elab<C> {
     // `lift`.
 
     /// `simp -failIfUnchanged only [← h] (at x)?`.
-    fn lift_simp(&mut self, h: &Syntax, x: Option<Name>, goals: &mut Goals) -> R<()> {
+    pub(super) fn lift_simp(&mut self, h: &Syntax, x: Option<Name>, goals: &mut Goals) -> R<()> {
         let loc = match x {
             None => Syntax::node(self.k.null, vec![]),
             Some(x) => self.stx(

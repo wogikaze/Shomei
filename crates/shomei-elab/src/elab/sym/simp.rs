@@ -66,11 +66,13 @@ impl SymRes {
 #[derive(Clone, Copy, Debug)]
 pub struct SimpConfig {
     pub max_steps: u64,
+    /// `EvalStepConfig.bitVecOfNat`: a `BitVec` literal is written `BitVec.ofNat w n`, else as a numeral.
+    pub bit_vec_of_nat: bool,
 }
 
 impl Default for SimpConfig {
     fn default() -> Self {
-        SimpConfig { max_steps: 100_000 }
+        SimpConfig { max_steps: 100_000, bit_vec_of_nat: true }
     }
 }
 

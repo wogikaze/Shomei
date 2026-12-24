@@ -45,7 +45,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// Lean's `getFVarIds`: elaborate each reference in the main goal's context.
-    fn local_ids(&mut self, stx: &Syntax) -> R<Vec<u32>> {
+    pub(super) fn local_ids(&mut self, stx: &Syntax) -> R<Vec<u32>> {
         stx.args().iter().map(|id| self.location_fvar(id)).collect()
     }
 
@@ -117,7 +117,7 @@ impl<C: Core> Elab<C> {
 
     /// Lean's `renameInaccessibles`: rename the last locals outside the caller's
     /// macro scope or shadowed by newer locals, skipping implementation details.
-    fn rename_inaccessibles(&mut self, goal: u32, binders: &[Syntax]) -> R<u32> {
+    pub(super) fn rename_inaccessibles(&mut self, goal: u32, binders: &[Syntax]) -> R<u32> {
         let ident = |binder: &Syntax| {
             if binder.is_ident() { binder.clone() } else { binder.arg(0) }
         };

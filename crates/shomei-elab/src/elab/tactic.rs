@@ -1212,7 +1212,7 @@ impl<C: Core> Elab<C> {
 
     /// `refine_lift e`: `focus (refine no_implicit_lambda% e; rotate_right)`, the last new goal (the body's `?_`)
     /// first. The macro's quotation has the position of `e`, the quoted syntax of the tactic that expands to it.
-    fn refine_lift(&mut self, e: Syntax, goals: &mut Goals) -> R<()> {
+    pub(super) fn refine_lift(&mut self, e: Syntax, goals: &mut Goals) -> R<()> {
         let info = e.1;
         let t = Syntax::node(self.k.no_implicit_lambda, vec![Syntax::atom("no_implicit_lambda%").quoted_at(info), e]).quoted_at(info);
         let mut main = vec![self.main_goal(goals)?];

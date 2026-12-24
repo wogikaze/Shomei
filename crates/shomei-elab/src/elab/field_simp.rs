@@ -1175,6 +1175,29 @@ impl<C: Core> Elab<C> {
         Ok(Run { atoms: self.atoms(Transparency::Reducible)?, disch, recurse: None, fields: Default::default() })
     }
 
+    /// `FieldSimp.proc`, the simprocs of the set `field`: the discharger has the lemmas of the running `simp`, and the
+    /// default simprocs.
+    pub(super) fn field_proc(&mut self, ctx: &SimpCtx, e: Expr) -> R<Step> {
+        let mut inner = ctx.clone();
+        inner.lean_simprocs = Default::default();
+        inner.lean_simproc_pre = Default::default();
+        inner.lean_simproc_post = Default::default();
+        inner.simprocs = true;
+        self.lean_meta_simprocs(&mut inner, false, &[], &[])?;
+        let run = Run { atoms: self.atoms(Transparency::Reducible)?, disch: Disch::Default(Rc::new(inner)), recurse: None, fields: Default::default() };
+        let r = self.observing(|me| {
+            let r = me.field_reduce_prop(&run, e)?;
+            let mut undo = SimpCtx::new(Vec::new(), SimpCfg::default());
+            undo.only_base = true;
+            undo.simprocs = false;
+            let lemmas: Vec<_> = ["one_div", "mul_inv"].iter().map(|n| (me.m.n(n), false, true, 1000)).collect();
+            me.add_local_thms(&mut undo, &lemmas)?;
+            let next = me.simp_main(&mut undo, r.expr)?;
+            me.trans(r, next)
+        })?;
+        Ok(r.map_or(Step::Continue(None), Step::Visit))
+    }
+
     /// `field_simp disch? args? loc?`.
     pub(super) fn tac_field_simp(&mut self, stx: &Syntax, goals: &mut Goals) -> R<()> {
         let g = self.main_goal(goals)?;

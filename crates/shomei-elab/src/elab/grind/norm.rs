@@ -46,11 +46,12 @@ impl<C: Core> Elab<C> {
                 ctx.unfold.insert(n);
             }
         }
-        for n in ["List.reduceReplicate", "reduceCtorEq"] {
+        for n in ["List.reduceReplicate", "reduceCtorEq", "BitVec.reduceShiftLeftShiftLeft", "BitVec.reduceShiftRightShiftRight"] {
             let n = self.m.n(n);
             ctx.erased_simprocs.insert(n);
         }
-        let sets = [self.m.n("seval"), self.m.n("sevalprocAttr")];
+        // Lean's own simprocs are recorded under `simp`: all are in `seval` too, but the two of nested shifts erased above.
+        let sets = [self.m.n("simp"), self.m.n("seval"), self.m.n("sevalprocAttr")];
         self.lean_meta_simprocs(&mut ctx, true, &sets, &[])?;
         let names = super::names::GNames::new(&mut self.m.st().names);
         let sym = self.sym_new(Default::default());

@@ -137,6 +137,9 @@ impl<C: Core> Elab<C> {
             return self.matrix_cons_val(e);
         }
         let shown = self.simproc_name(h.name);
+        if matches!(shown.as_str(), "fieldEq" | "fieldLe" | "fieldLt") {
+            return self.field_proc(ctx, e);
+        }
         if super::width_procs::is_width_proc(&shown) {
             return self.width_proc(&shown, ctx, e);
         }

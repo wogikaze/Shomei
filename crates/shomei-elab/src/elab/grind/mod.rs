@@ -3,14 +3,20 @@
 //! E-matching ([`pattern`], [`ematch`]), case splits ([`search`]) and the solvers. The steps and limits
 //! are Lean's, so what this proves Lean's proves too; what is not ported is refused.
 #![forbid(unsafe_code)]
+pub(super) mod ac;
+pub(super) mod ac_proof;
+pub(super) mod arith;
 pub(super) mod canon;
 pub(super) mod core;
 pub(super) mod ctor;
+pub(super) mod homo;
 pub(super) mod internalize;
 pub(super) mod match_cond;
 pub(super) mod ematch;
+pub(super) mod mbtc;
 pub(super) mod names;
 pub(super) mod norm;
+pub(super) mod order;
 pub(super) mod pattern;
 pub(super) mod proof;
 pub(super) mod propagate;
@@ -151,9 +157,10 @@ pub(super) enum Solver {
     Linear,
     Ac,
     Order,
+    Hom,
 }
 
-pub(super) const SOLVERS: [Solver; 5] = [Solver::Ring, Solver::Cutsat, Solver::Linear, Solver::Ac, Solver::Order];
+pub(super) const SOLVERS: [Solver; 6] = [Solver::Ring, Solver::Cutsat, Solver::Linear, Solver::Ac, Solver::Order, Solver::Hom];
 
 /// Where a theorem is from (Lean's `Origin`).
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -374,6 +381,12 @@ pub(super) struct Goal {
     pub ematch: EMatchState,
     pub inj_fns: FxHashMap<Expr, InjInfo>,
     pub split: SplitState,
+    pub ring: arith::ring::RingState,
+    pub linear: arith::linear::LinState,
+    pub cutsat: arith::cutsat::CutsatState,
+    pub ac: ac::AcState,
+    pub order: order::OrderState,
+    pub hom: homo::HomoState,
 }
 
 /// The attributes' state that a run reads (Lean's `ExtensionStateArray`).
@@ -397,6 +410,7 @@ pub(super) struct Memo {
     pub canon_type: FxHashMap<Expr, Expr>,
     pub thm_counts: FxHashMap<Origin, u32>,
     pub same_type: FxHashMap<(Expr, Expr), bool>,
+    pub hom: Option<Rc<homo::HomoRules>>,
 }
 
 /// One run (Lean's `GrindM` and `GoalM` state): what all the branches share, and the branch being worked on.
@@ -408,6 +422,8 @@ pub(super) struct Grind {
     pub exts: Rc<Exts>,
     pub cheap_cases: bool,
     pub memo: Memo,
+    /// What is known of the types' algebra (`Sym.Arith.State`).
+    pub arith: arith::alg::ArithState,
     pub g: Goal,
 }
 
@@ -588,7 +604,10 @@ impl<C: Core> Elab<C> {
     }
 
     /// `synthInstance?` as `Sym` calls it.
-    pub(super) fn gr_synth(&mut self, _g: &mut Grind, ty: Expr) -> R<Option<Expr>> {
+    pub(super) fn gr_synth(&mut self, g: &mut Grind, ty: Expr) -> R<Option<Expr>> {
+        if let Some(&i) = g.arith.instances.get(&ty) {
+            return Ok(Some(i));
+        }
         self.gr_synth_meta(ty)
     }
 }

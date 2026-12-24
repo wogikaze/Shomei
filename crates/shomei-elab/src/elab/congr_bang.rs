@@ -642,7 +642,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `liftReflToEq`: an equality for a goal of a reflexive relation.
-    fn lift_refl_to_eq(&mut self, g: u32) -> R<u32> {
+    pub(super) fn lift_refl_to_eq(&mut self, g: u32) -> R<u32> {
         let ty = self.target_r(g)?;
         let E::App(f, _) = self.m.st_ref().get(ty) else { return Ok(g) };
         let E::App(rel, _) = self.m.st_ref().get(f) else { return Ok(g) };
@@ -798,6 +798,16 @@ impl<C: Core> Elab<C> {
         let mut st = State { goals: Vec::new(), patterns: patterns.iter().cloned().collect() };
         self.congr_bang_go(cfg, &mut st, depth.unwrap_or(8 * 256), g)?;
         Ok(st.goals)
+    }
+
+    /// `MVarId.iffOfEq`.
+    pub(super) fn iff_of_eq_goal(&mut self, g: u32) -> R<u32> {
+        Ok(self.try_apply_const(g, "iff_of_eq", |gs| gs.len() == 1)?.map_or(g, |gs| gs[0]))
+    }
+
+    /// `MVarId.congrN!` as it is without a configuration.
+    pub(super) fn congr_n_bang(&mut self, g: u32) -> R<Goals> {
+        self.congr_bang(Config { pre: T::Reducible, post: T::Default, same_fun: false }, g, None, &[])
     }
 
     /// `" using " num` or a numeral alone, the last of the node's parts.

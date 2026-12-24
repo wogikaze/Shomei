@@ -42,7 +42,7 @@ impl<C: Core> Elab<C> {
     /// The extension `name` on `e : t`.
     pub(super) fn nn_extension(&mut self, name: &str, t: Ty, e: Expr) -> R<NRes> {
         let short = name.rsplit('.').next().unwrap_or(name);
-        if !name.starts_with("Mathlib.") {
+        if !name.starts_with("Mathlib.") && !name.starts_with("Rat.eval") {
             return self.nn_other(name, short, t, e);
         }
         match short {
@@ -252,7 +252,10 @@ impl<C: Core> Elab<C> {
             }
             "evalFinsetSum" => self.nn_finset_op(t, e, Op::Add),
             "evalFinsetProd" => self.nn_finset_op(t, e, Op::Mul),
-            _ => self.nn_other(name, short, t, e),
+            _ => match self.nn_number_extension(short, t, e) {
+                Some(r) => r,
+                None => self.nn_other(name, short, t, e),
+            },
         }
     }
 
@@ -310,26 +313,26 @@ impl<C: Core> Elab<C> {
 
     // Small parts of Mathlib's code.
 
-    fn ty_named(&mut self, n: &str) -> Ty {
+    pub(super) fn ty_named(&mut self, n: &str) -> Ty {
         Ty { u: LevelStore::ZERO, ty: self.mk_const_app(n, &[], &[]) }
     }
 
-    fn ty_prop(&mut self) -> Ty {
+    pub(super) fn ty_prop(&mut self) -> Ty {
         Ty { u: LevelStore::ZERO, ty: self.m.st().prop() }
     }
 
-    fn nat_amo(&mut self) -> Expr {
+    pub(super) fn nat_amo(&mut self) -> Expr {
         self.mk_const_app("Nat.instAddMonoidWithOne", &[], &[])
     }
 
-    fn int_amo(&mut self) -> Expr {
+    pub(super) fn int_amo(&mut self) -> Expr {
         let int = self.ty_named("Int");
         let ring = self.mk_const_app("Int.instRing", &[], &[]);
         self.nn("instAddMonoidWithOne", &[int.u], &[int.ty, ring])
     }
 
     /// `let .app (.app f a) b ← whnfR e | failure`: the function and the last `N` arguments.
-    fn nn_op_args<const N: usize>(&mut self, e: Expr) -> R<(Expr, [Expr; N])> {
+    pub(super) fn nn_op_args<const N: usize>(&mut self, e: Expr) -> R<(Expr, [Expr; N])> {
         let e = self.m.whnf_r(e)?;
         let (f, args) = {
             let (f, args) = self.m.st_ref().app_args(e);
@@ -341,7 +344,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// The `N` arguments of an application of the constant `c`.
-    fn nn_const_args<const N: usize>(&mut self, e: Expr, c: &str) -> R<[Expr; N]> {
+    pub(super) fn nn_const_args<const N: usize>(&mut self, e: Expr, c: &str) -> R<[Expr; N]> {
         let (f, args) = self.nn_op_args::<N>(e)?;
         let st = self.m.st_ref();
         if st.const_name(f).is_some_and(|n| st.names.display(n) == c) { Ok(args) } else { self.nn_fail() }

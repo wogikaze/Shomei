@@ -306,6 +306,8 @@ pub(super) enum ToolStep {
     Abel(std::rc::Rc<super::abel::AbelStep>),
     /// `aesop`'s unfolding, in place of all of simp's: the definitions with the theorems that unfold them.
     Unfold(std::rc::Rc<FxHashMap<Name, Option<Name>>>),
+    /// The search of the conv tactic `pattern`, in place of all of simp's.
+    Pattern(std::rc::Rc<std::cell::RefCell<super::conv::PatternSearch>>),
 }
 
 /// What `simp` rewrites with, and its state during one call.
@@ -1017,6 +1019,10 @@ impl<C: Core> Elab<C> {
                 self.aesop_unfold_step(ctx, &rules, e)
             }
             &ToolStep::Push(step) => self.push_step(ctx, step, e),
+            ToolStep::Pattern(search) => {
+                let search = search.clone();
+                self.conv_pattern_step(&search, e)
+            }
             ToolStep::NormNum(false) => self.try_norm_num(ctx, e),
             // `andThen`.
             ToolStep::NormNum(true) => match self.simp_pre_core(ctx, e)? {
@@ -1300,7 +1306,7 @@ impl<C: Core> Elab<C> {
     pub(crate) fn simp_post(&mut self, ctx: &mut SimpCtx, e: Expr) -> R<Step> {
         match &ctx.tool {
             ToolStep::Push(_) => Ok(Step::Continue(None)),
-            ToolStep::Unfold(_) => Ok(Step::Done(SRes::same(e))),
+            ToolStep::Unfold(_) | ToolStep::Pattern(_) => Ok(Step::Done(SRes::same(e))),
             ToolStep::None | ToolStep::Ring(_) | ToolStep::Field(_) | ToolStep::Abel(_) => self.simp_post_core(ctx, e),
             ToolStep::NormNum(false) => self.try_norm_num(ctx, e),
             // `andThen`.

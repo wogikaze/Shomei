@@ -430,6 +430,14 @@ impl<C: Core> Elab<C> {
         self.m.st().apps(f, &[ty, raw, inst])
     }
 
+    /// The numeral `x` of the type `ty`, `BitVec w`.
+    fn bitvec_numeral(&mut self, ty: Expr, w: Expr, x: BigUint) -> Expr {
+        let r = self.mk_raw_nat(x);
+        let inst = self.cnst0("BitVec.instOfNat");
+        let inst = self.m.st().apps(inst, &[w, r]);
+        self.of_nat_expr(ty, r, inst)
+    }
+
     /// `Neg.neg.{0} τ inst e`.
     fn neg_expr(&mut self, ty: Expr, inst: &str, e: Expr) -> Expr {
         let neg = self.m.n("Neg.neg");
@@ -497,6 +505,11 @@ impl<C: Core> Elab<C> {
                 let inst = self.cnst0("Fin.instOfNat");
                 let inst = self.m.st().apps(inst, &[nl, ne_zero, r]);
                 self.of_nat_expr(ty, r, inst)
+            }
+            Val::BitVec(w, x) if !cx.cfg.bit_vec_of_nat => {
+                let ty = self.indexed_type("BitVec", BigUint::from(*w));
+                let w = self.sym_mk_nat_lit(BigUint::from(*w));
+                self.bitvec_numeral(ty, w, x.clone())
             }
             Val::BitVec(w, x) => {
                 let of_nat = self.cnst0("BitVec.ofNat");
@@ -1101,12 +1114,19 @@ impl<C: Core> Elab<C> {
             }
             ("BitVec.ofNat", 2) => {
                 let a = nat!(args[1]);
-                if self.sym_nat_value(cx.sym, args[0]).is_some() {
+                if cx.cfg.bit_vec_of_nat && self.sym_nat_value(cx.sym, args[0]).is_some() {
                     // Already in normal form.
                     return rfl();
                 }
-                let w = eval_nat!(args[0]);
-                self.ground_bitvec(cx, w, a % pow2(w))
+                match self.ground_eval_nat(args[0]) {
+                    Some(w) => self.ground_bitvec(cx, w, a % pow2(w)),
+                    None if cx.cfg.bit_vec_of_nat => return rfl(),
+                    None => {
+                        let ty = bv_type(self, args[0]);
+                        let e = self.bitvec_numeral(ty, args[0], a);
+                        self.ground_step(cx, ty, e)
+                    }
+                }
             }
             ("BitVec.ofNatClamp", 2) => {
                 let (w, a) = (nat!(args[0]), nat!(args[1]));
@@ -1216,7 +1236,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// Lean's `evalGround`.
-    pub(super) fn cbv_eval_ground(&mut self, cx: &mut SimpCx<'_, C>, e: Expr) -> R<SymRes> {
+    pub(in crate::elab) fn cbv_eval_ground(&mut self, cx: &mut SimpCx<'_, C>, e: Expr) -> R<SymRes> {
         let e0 = self.sym_cleanup_annotations(e);
         let (f, args) = self.m.st_ref().app_args(e0);
         let Some(c) = self.m.st_ref().const_name(f) else {

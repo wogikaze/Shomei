@@ -1,9 +1,12 @@
 import MTac.Basic
 import MTac.NormNum
+import MTac.NormNum2
 import MTac.Ring
 import MTac.Linarith
 import MTac.Positivity
 import MTac.Small
+import MTac.Small2
+import MTac.Small3
 import MTac.Literals
 import MTac.Convert
 import MTac.Notation
@@ -18,3 +21,9 @@ import MTac.Linear
 import MTac.GRewrite
 import MTac.Aesop
 import MTac.Grind
+import MTac.GrindRing
+import MTac.GrindOrder
+import MTac.GrindLia
+import MTac.Macros
+import MTac.Module
+import MTac.Degree

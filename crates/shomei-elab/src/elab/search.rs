@@ -49,7 +49,8 @@ pub(super) struct Assumptions {
 }
 
 /// A pattern of `casesm`: a term as a function of what its holes stand for, and its universe parameters.
-struct Pattern {
+#[derive(Clone, Copy)]
+pub(super) struct Pattern {
     term: Expr,
     levels: Levels,
 }
@@ -417,19 +418,37 @@ impl<C: Core> Elab<C> {
     fn cases_patterns(&mut self, stxs: &Syntax) -> R<Vec<Pattern>> {
         let mut out = Vec::new();
         for p in stxs.args().iter().step_by(2) {
-            let saved = self.m.save();
-            let pending = std::mem::take(&mut self.pending);
-            let ignore = std::mem::replace(&mut self.ignore_tc_failures, true);
-            let to_sorry = std::mem::replace(&mut self.err_to_sorry, false);
-            let r = self.with_ref(p, |me| me.elab_term(p, None, true, true)).and_then(|e| self.abstract_term_mvars(e));
-            self.err_to_sorry = to_sorry;
-            self.ignore_tc_failures = ignore;
-            self.pending = pending;
-            self.m.restore(saved);
-            let (term, levels) = r?;
-            out.push(Pattern { term, levels });
+            out.push(self.elab_pattern(p)?);
         }
         Ok(out)
+    }
+
+    /// A pattern elaborated for its shape alone.
+    pub(super) fn elab_pattern(&mut self, p: &Syntax) -> R<Pattern> {
+        let saved = self.m.save();
+        let pending = std::mem::take(&mut self.pending);
+        let ignore = std::mem::replace(&mut self.ignore_tc_failures, true);
+        let to_sorry = std::mem::replace(&mut self.err_to_sorry, false);
+        let r = self.with_ref(p, |me| me.elab_term(p, None, true, true)).and_then(|e| self.abstract_term_mvars(e));
+        self.err_to_sorry = to_sorry;
+        self.ignore_tc_failures = ignore;
+        self.pending = pending;
+        self.m.restore(saved);
+        let (term, levels) = r?;
+        Ok(Pattern { term, levels })
+    }
+
+    /// `openAbstractMVarsResult`: the pattern with new metavariables for its holes.
+    pub(super) fn open_pattern(&mut self, p: Pattern) -> Expr {
+        let us: Vec<_> = self.m.st_ref().lv.list_get(p.levels).to_vec();
+        let names: Vec<crate::name::Name> = us.iter().filter_map(|&u| if let crate::level::LNode::Param(n) = self.m.st_ref().lv.get(u) { Some(n) } else { None }).collect();
+        let fresh: Vec<_> = us.iter().map(|_| self.m.new_lmvar()).collect();
+        let mut p = self.m.st().instantiate_lparams(p.term, &names, &fresh);
+        while let E::Lam(_, _, ty, body) = self.m.st_ref().get(p) {
+            let x = self.m.new_mvar(ty, crate::meta::MKind::Natural);
+            p = self.m.st().instantiate1(body, x);
+        }
+        p
     }
 
     /// `matchPatterns`.
@@ -438,14 +457,7 @@ impl<C: Core> Elab<C> {
         for p in patterns {
             let found = self.with_new_mctx_depth(|me| {
                 me.at_transparency(T::Reducible, |me| {
-                    let us: Vec<_> = me.m.st_ref().lv.list_get(p.levels).to_vec();
-                    let names: Vec<crate::name::Name> = us.iter().filter_map(|&u| if let crate::level::LNode::Param(n) = me.m.st_ref().lv.get(u) { Some(n) } else { None }).collect();
-                    let fresh: Vec<_> = us.iter().map(|_| me.m.new_lmvar()).collect();
-                    let mut p = me.m.st().instantiate_lparams(p.term, &names, &fresh);
-                    while let E::Lam(_, _, ty, body) = me.m.st_ref().get(p) {
-                        let x = me.m.new_mvar(ty, crate::meta::MKind::Natural);
-                        p = me.m.st().instantiate1(body, x);
-                    }
+                    let p = me.open_pattern(*p);
                     let heads = [p, e].map(|t| {
                         let f = me.m.st_ref().app_fn(t);
                         match me.m.st_ref().get(f) {

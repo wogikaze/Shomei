@@ -767,8 +767,8 @@ impl<C: Core> Elab<C> {
 }
 
 /// `Int.Internal.Linear.Expr`.
-#[derive(Clone, PartialEq)]
-enum IExpr {
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(in crate::elab) enum IExpr {
     Num(BigInt),
     Var(u64),
     Add(Box<IExpr>, Box<IExpr>),
@@ -779,14 +779,14 @@ enum IExpr {
 }
 
 /// `Int.Internal.Linear.Poly`: the monomials `(coefficient, variable)` in order, then the constant.
-#[derive(Clone, PartialEq)]
-struct IPoly {
-    mons: Vec<(BigInt, u64)>,
-    k: BigInt,
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(in crate::elab) struct IPoly {
+    pub mons: Vec<(BigInt, u64)>,
+    pub k: BigInt,
 }
 
 /// `Int`'s `/` (`Int.div`, rounding so that the remainder is non-negative); `0` for divisor `0`.
-fn ediv(a: &BigInt, b: &BigInt) -> BigInt {
+pub(in crate::elab) fn ediv(a: &BigInt, b: &BigInt) -> BigInt {
     if b.is_zero() {
         BigInt::zero()
     } else if b.is_positive() {
@@ -797,22 +797,22 @@ fn ediv(a: &BigInt, b: &BigInt) -> BigInt {
 }
 
 /// `Int`'s `%` (`Int.emod`); `a` for divisor `0`.
-fn emod(a: &BigInt, b: &BigInt) -> BigInt {
+pub(in crate::elab) fn emod(a: &BigInt, b: &BigInt) -> BigInt {
     a - b * ediv(a, b)
 }
 
 /// `Int.Internal.Linear.cdiv`: the ceiling of `a / b`.
-fn cdiv(a: &BigInt, b: &BigInt) -> BigInt {
+pub(in crate::elab) fn cdiv(a: &BigInt, b: &BigInt) -> BigInt {
     -ediv(&-a, b)
 }
 
 /// `Int.gcd` as an `Int`.
-fn int_gcd(a: &BigInt, b: &BigInt) -> BigInt {
+pub(in crate::elab) fn int_gcd(a: &BigInt, b: &BigInt) -> BigInt {
     BigInt::from(a.magnitude().gcd(b.magnitude()))
 }
 
 impl IExpr {
-    fn sub(self, b: IExpr) -> IExpr {
+    pub(in crate::elab) fn sub(self, b: IExpr) -> IExpr {
         IExpr::Sub(Box::new(self), Box::new(b))
     }
 
@@ -831,7 +831,7 @@ impl IExpr {
     }
 
     /// `Expr.norm`: `Expr.toPoly'` (monomials in the order of the term, constants summed), then `Poly.norm`.
-    fn norm(&self) -> IPoly {
+    pub(in crate::elab) fn norm(&self) -> IPoly {
         fn go(coeff: &BigInt, e: &IExpr, p: &mut IPoly) {
             match e {
                 IExpr::Num(k) => {
@@ -868,7 +868,7 @@ impl IExpr {
 
 impl IPoly {
     /// `Poly.insert`: variables in decreasing order, a monomial whose coefficient cancels dropped.
-    fn insert(&mut self, k: BigInt, v: u64) {
+    pub(in crate::elab) fn insert(&mut self, k: BigInt, v: u64) {
         for i in 0..self.mons.len() {
             let v2 = self.mons[i].1;
             if v2 < v {
@@ -906,17 +906,17 @@ impl IPoly {
     }
 
     /// `Poly.div`: coefficients divided by `k`, the constant rounded up.
-    fn div(&self, k: &BigInt) -> IPoly {
+    pub(in crate::elab) fn div(&self, k: &BigInt) -> IPoly {
         IPoly { mons: self.mons.iter().map(|(c, x)| (ediv(c, k), *x)).collect(), k: cdiv(&self.k, k) }
     }
 
     /// `Poly.gcdCoeffs`.
-    fn gcd_coeffs(&self, k: &BigInt) -> BigInt {
+    pub(in crate::elab) fn gcd_coeffs(&self, k: &BigInt) -> BigInt {
         self.mons.iter().fold(k.clone(), |g, (c, _)| int_gcd(c, &g))
     }
 
     /// `Poly.gcdCoeffs'`: the gcd of the coefficients, `1` without any.
-    fn gcd_coeffs_nat(&self) -> BigInt {
+    pub(in crate::elab) fn gcd_coeffs_nat(&self) -> BigInt {
         let Some(((k, _), rest)) = self.mons.split_first() else { return BigInt::one() };
         let mut g: BigUint = k.magnitude().clone();
         for (c, _) in rest {
@@ -928,13 +928,13 @@ impl IPoly {
         BigInt::from(g)
     }
 
-    fn is_unsat_eq(&self) -> bool {
+    pub(in crate::elab) fn is_unsat_eq(&self) -> bool {
         self.mons.is_empty() && !self.k.is_zero()
     }
     fn is_valid_eq(&self) -> bool {
         self.mons.is_empty() && self.k.is_zero()
     }
-    fn is_unsat_le(&self) -> bool {
+    pub(in crate::elab) fn is_unsat_le(&self) -> bool {
         self.mons.is_empty() && self.k.is_positive()
     }
     fn is_valid_le(&self) -> bool {
@@ -958,12 +958,12 @@ enum IntInst {
 }
 
 impl<C: Core> Elab<C> {
-    fn lin_int_ty(&mut self) -> Expr {
+    pub(in crate::elab) fn lin_int_ty(&mut self) -> Expr {
         self.mk_const_app("Int", &[], &[])
     }
 
     /// `toExpr (k : Int)` (`mkIntLit`): `OfNat.ofNat Int n (instOfNat n)`, under `Neg.neg` when negative.
-    fn mk_int_lit(&mut self, k: &BigInt) -> Expr {
+    pub(in crate::elab) fn mk_int_lit(&mut self, k: &BigInt) -> Expr {
         let r = self.m.mk_nat_big(k.magnitude().clone());
         let int = self.lin_int_ty();
         let inst = self.mk_const_app("instOfNat", &[], &[r]);
@@ -971,30 +971,30 @@ impl<C: Core> Elab<C> {
         if k.sign() == Sign::Minus { self.mk_int_neg(n) } else { n }
     }
 
-    fn mk_int_neg(&mut self, a: Expr) -> Expr {
+    pub(in crate::elab) fn mk_int_neg(&mut self, a: Expr) -> Expr {
         let int = self.lin_int_ty();
         let i = self.mk_const_app("Int.instNegInt", &[], &[]);
         self.mk_const_app("Neg.neg", &[crate::level::LevelStore::ZERO], &[int, i, a])
     }
 
     /// `mkIntAdd`, `mkIntSub`, `mkIntMul`: `op Int Int Int (cls Int inst) a b`.
-    fn mk_int_op(&mut self, op: &str, cls: &str, inst: &str, a: Expr, b: Expr) -> Expr {
+    pub(in crate::elab) fn mk_int_op(&mut self, op: &str, cls: &str, inst: &str, a: Expr, b: Expr) -> Expr {
         let z = crate::level::LevelStore::ZERO;
         let int = self.lin_int_ty();
         let i = self.mk_const_app(inst, &[], &[]);
         let i = self.mk_const_app(cls, &[z], &[int, i]);
         self.mk_const_app(op, &[z, z, z], &[int, int, int, i, a, b])
     }
-    fn mk_int_add(&mut self, a: Expr, b: Expr) -> Expr {
+    pub(in crate::elab) fn mk_int_add(&mut self, a: Expr, b: Expr) -> Expr {
         self.mk_int_op("HAdd.hAdd", "instHAdd", "Int.instAdd", a, b)
     }
     fn mk_int_sub(&mut self, a: Expr, b: Expr) -> Expr {
         self.mk_int_op("HSub.hSub", "instHSub", "Int.instSub", a, b)
     }
-    fn mk_int_mul(&mut self, a: Expr, b: Expr) -> Expr {
+    pub(in crate::elab) fn mk_int_mul(&mut self, a: Expr, b: Expr) -> Expr {
         self.mk_int_op("HMul.hMul", "instHMul", "Int.instMul", a, b)
     }
-    fn mk_int_le(&mut self, a: Expr, b: Expr) -> Expr {
+    pub(in crate::elab) fn mk_int_le(&mut self, a: Expr, b: Expr) -> Expr {
         let int = self.lin_int_ty();
         let i = self.mk_const_app("Int.instLEInt", &[], &[]);
         self.mk_const_app("LE.le", &[crate::level::LevelStore::ZERO], &[int, i, a, b])
@@ -1285,7 +1285,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `Int.Internal.Linear.Poly.denoteExpr`.
-    fn ipoly_denote(&mut self, atoms: &[Expr], p: &IPoly) -> Expr {
+    pub(in crate::elab) fn ipoly_denote(&mut self, atoms: &[Expr], p: &IPoly) -> Expr {
         let mut r: Option<Expr> = None;
         for (k, x) in &p.mons {
             let m = if k.is_one() {

@@ -327,6 +327,22 @@ pub fn instantiate(t: &Tmpl, binds: &Binds, info: Info, null: Name, scoped: &mut
     Some(Syntax::with_info(node, info))
 }
 
+/// The template with the identifier `id`, as it is written, for the variable `x` (`let x := mkIdent id`).
+pub fn fix_ident(t: &mut Tmpl, x: Name, id: Name) {
+    match t {
+        Tmpl::Var(y, coe) if *y == x => {
+            let written = Tmpl::Ident(id, vec![], false);
+            *t = match coe {
+                Some(c) => Tmpl::Node(c.kind, vec![written, Tmpl::Node(c.null, vec![])]),
+                None => written,
+            };
+        }
+        Tmpl::Node(_, ts) | Tmpl::OptScope(ts, _) => ts.iter_mut().for_each(|t| fix_ident(t, x, id)),
+        Tmpl::ManyScope { each, .. } => fix_ident(each, x, id),
+        _ => {}
+    }
+}
+
 /// How a pattern binds a variable: as one syntax tree, as an optional one, as a repetition; a repetition of
 /// repetitions, and so on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

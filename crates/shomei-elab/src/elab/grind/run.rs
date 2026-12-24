@@ -544,7 +544,7 @@ impl<C: Core> Elab<C> {
         let simp = self.gr_simp_ctx(&p.cfg)?;
         let map = ThmMap { base: base.1, erased: p.erased.iter().copied().collect(), ..Default::default() };
         let g = Goal { mvar, ematch: EMatchState { map, ..Default::default() }, ..Default::default() };
-        let mut g = Grind { cfg: p.cfg, n, sym, simp, exts, cheap_cases: false, memo: Memo::default(), g };
+        let mut g = Grind { cfg: p.cfg, n, sym, simp, exts, cheap_cases: false, memo: Memo::default(), arith: Default::default(), g };
         let s = &g.sym.shared;
         let nodes = [(s.false_, true, false), (s.true_, true, false), (s.btrue, false, true), (s.bfalse, false, true), (s.nat_zero, true, false), (s.ord_eq, false, true)];
         for (e, interpreted, ctor) in nodes {
@@ -567,7 +567,7 @@ impl<C: Core> Elab<C> {
             let m = self.mvar_id(fresh);
             let ok = self.at_transparency(crate::meta::Transparency::Reducible, |me| me.grind_run(m, &p))?;
             if !ok {
-                // Lean's may do more (the homomorphisms are not ported): what it would have done is not known.
+                // Lean's may do more: what it would have done is not known.
                 return Err(unsupported("`grind` failed here"));
             }
             let v = self.m.instantiate_mvars(fresh);
