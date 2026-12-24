@@ -120,6 +120,31 @@ pub fn mentioned(env: &Env, root: ExprId, seen: &mut FxHashSet<ExprId>, out: &mu
     }
 }
 
+/// The number of distinct terms the values of declarations are made of: their size with everything shared.
+/// What proofs make for themselves counts with the proof that mentions it: `auxiliary` gives such a declaration by
+/// its name (a proof of the host's that is put into a lemma of its own would seem to have no size).
+pub fn term_size<'a>(env: &Env, decls: impl IntoIterator<Item = &'a Decl>, auxiliary: impl Fn(NameId) -> Option<&'a Decl>) -> usize {
+    let mut seen = FxHashSet::default();
+    let mut entered = FxHashSet::default();
+    let mut rest: Vec<&Decl> = decls.into_iter().collect();
+    while let Some(decl) = rest.pop() {
+        if !entered.insert(decl.main_name()) {
+            continue;
+        }
+        let value = match decl {
+            Decl::Thm { value, .. } => *value,
+            Decl::Def { value, .. } | Decl::Opaque { value, .. } => Some(*value),
+            _ => None,
+        };
+        let mut names = Vec::new();
+        if let Some(value) = value {
+            mentioned(env, value, &mut seen, &mut names);
+        }
+        rest.extend(names.into_iter().filter_map(&auxiliary));
+    }
+    seen.len()
+}
+
 /// Why a declaration was not handed to the kernel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
@@ -424,6 +449,22 @@ impl Checker {
         self.pending.clear();
         self.pending_names.clear();
         self.held.clear();
+    }
+
+    /// Load what `decl` mentions of the environment, as checking it would.  What is not there, or cannot be loaded, is
+    /// for the check to report.
+    pub fn load(&mut self, view: &View, decl: &Decl) {
+        let (mut seen, mut names) = (FxHashSet::default(), Vec::new());
+        for e in decl.exprs() {
+            mentioned(&self.env, e, &mut seen, &mut names);
+        }
+        for name in names {
+            if !self.pending_names.contains(&name)
+                && let Some(unit) = self.unit_of(view, name)
+            {
+                let _ = self.ensure(view, unit);
+            }
+        }
     }
 
     /// Check `decl` like [`Checker::check`] and keep nothing of it: the

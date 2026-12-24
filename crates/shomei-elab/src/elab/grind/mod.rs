@@ -250,9 +250,10 @@ pub(super) struct NewFact {
 /// Lean's `EMatchTheoremConstraint`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Cnstr {
-    /// The pattern variable, and a term of so many universe and other metavariables.
-    NotDefEq(u32, u32, u32, Expr),
-    DefEq(u32, u32, u32, Expr),
+    /// The pattern variable, and a term with metavariables: of universes, by the parameters that stand for them, and
+    /// others, by their number.
+    NotDefEq(u32, crate::level::Levels, u32, Expr),
+    DefEq(u32, crate::level::Levels, u32, Expr),
     SizeLt(u32, u32),
     DepthLt(u32, u32),
     GenLt(u32),

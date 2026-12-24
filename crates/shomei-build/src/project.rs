@@ -243,6 +243,20 @@ impl Status {
     }
 }
 
+/// What a proof Shomei made costs.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProofCost {
+    /// The time the proof took to make.
+    pub making: Duration,
+    /// Loading what the proof mentions of the libraries into the kernel, where nothing had before.
+    pub loading: Duration,
+    /// The time the kernel took for it, with the declarations the proof made for itself.
+    pub kernel: Duration,
+    /// The number of distinct terms in it, with those declarations, and in the host's proof with its own.
+    pub size: usize,
+    pub host_size: usize,
+}
+
 /// One declaration unit of the project.
 #[derive(Clone, Debug)]
 pub struct DeclRecord {
@@ -269,6 +283,9 @@ pub struct DeclRecord {
     /// The processor time the official Lean takes for the command that declares it, when it was asked
     /// ([`ProjectOptions::host_times`]) and this is the first declaration of the command.
     pub host_time: Option<Duration>,
+    /// What the proof Shomei made costs, for a theorem of its own processed in this run (`kernel_time` is the
+    /// time of what the environment gets, which is the host's declaration).
+    pub proof_cost: Option<ProofCost>,
     /// The parts its proof was taken into ([`ProjectOptions::parts`]).
     pub parts: Vec<crate::parts::PartRecord>,
 }

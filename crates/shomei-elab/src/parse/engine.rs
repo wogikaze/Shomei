@@ -1123,6 +1123,18 @@ pub struct Scope {
     pub kinds: crate::name::NameSet,
 }
 
+impl Scope {
+    /// Whether two scopes that come from one are the same: the tables they are made of are shared.  (The node kinds are
+    /// not looked at: they change with the entries a file gives its importers.)
+    pub fn same(&self, other: &Scope) -> bool {
+        self.tokens.shares(&other.tokens)
+            && self.cats.ptr_eq(&other.cats)
+            && self.scoped.ptr_eq(&other.scoped)
+            && self.deferred_scoped.ptr_eq(&other.deferred_scoped)
+            && self.active == other.active
+    }
+}
+
 /// A parser-extension entry, its parser already read.
 #[derive(Clone)]
 #[derive(serde::Serialize, serde::Deserialize)]

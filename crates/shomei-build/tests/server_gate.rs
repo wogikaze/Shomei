@@ -276,7 +276,7 @@ fn requests_over_json_rpc() {
     assert_eq!(of["result"]["type"], "∀ (a : Nat), ∀ (b : Nat), a + b = b + a");
     assert_eq!(of["result"]["readsBack"], true);
     // Errors: a method that is not there, a snapshot that is not there; a notification has no answer.
-    assert_eq!(ask(json!({"jsonrpc": "2.0", "id": 6, "method": "proof/start"}))["error"]["code"], -32601);
+    assert_eq!(ask(json!({"jsonrpc": "2.0", "id": 6, "method": "proof/none"}))["error"]["code"], -32601);
     assert!(ask(json!({"jsonrpc": "2.0", "id": 7, "method": "check", "params": {"snapshot": 999, "source": STANDS}}))["error"]["message"].as_str().unwrap().contains("no snapshot"));
     assert!(server.handle(&json!({"jsonrpc": "2.0", "method": "snapshot/release", "params": {"snapshot": root}})).is_none());
 

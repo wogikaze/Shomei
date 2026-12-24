@@ -236,6 +236,13 @@ pub struct TokenTable {
     root: Arc<TrieNode>,
 }
 
+impl TokenTable {
+    /// Whether the two tables are one that nothing was added to since.
+    pub fn shares(&self, other: &TokenTable) -> bool {
+        Arc::ptr_eq(&self.set, &other.set) && Arc::ptr_eq(&self.root, &other.root)
+    }
+}
+
 impl Default for TokenTable {
     fn default() -> TokenTable {
         TokenTable { base: None, set: Arc::new(HashSet::default()), root: Arc::new(TrieNode::default()) }

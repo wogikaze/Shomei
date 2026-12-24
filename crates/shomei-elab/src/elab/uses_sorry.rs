@@ -324,10 +324,11 @@ impl<C: Core> Elab<C> {
             self.m.set_lctx(saved);
         }
         // Prefer a synthetic sorry: it stands for an error the user should look at first.
-        let Some(&(s, lctx, _)) = found.iter().find(|f| f.2).or(found.first()) else { return Ok(()) };
+        let Some(&(_, lctx, _)) = found.iter().find(|f| f.2).or(found.first()) else { return Ok(()) };
+        // Lean shows the term (`{s}`), which it writes as `sorry` whatever it is of.
         let has_sorry = self.m.n("hasSorry");
         self.m.set_lctx(lctx);
-        let msg = self.msg(MsgData::Tagged(has_sorry, Box::new(crate::md!["declaration uses `", s, "`"])));
+        let msg = self.msg(MsgData::Tagged(has_sorry, Box::new(crate::md!["declaration uses `sorry`"])));
         self.m.set_lctx(saved);
         self.log_at(reference, super::log::Severity::Warning, msg)
     }

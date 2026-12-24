@@ -912,6 +912,13 @@ impl<C: Core> Elab<C> {
         }
     }
 
+    /// [`Self::elab_branch`], from which the state goes on: the next one is told from it.
+    pub(super) fn kept_branch(&mut self, base: &ElabSaved<C>) -> ElabBranch<C::Snap> {
+        let branch = self.elab_branch(base);
+        self.m.adopt_snapshot(&base.meta, &branch.meta);
+        branch
+    }
+
     pub(super) fn goto_elab(&mut self, base: &ElabSaved<C>, s: &ElabBranch<C::Snap>) {
         self.restore_env(&base.env);
         self.m.goto(&base.meta, &s.meta);

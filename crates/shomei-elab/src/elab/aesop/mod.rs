@@ -197,6 +197,8 @@ struct Options {
     simp: bool,
     simp_all: bool,
     unfold: bool,
+    /// `useDefaultSimpSet`.
+    default_simp: bool,
 }
 
 impl Default for Options {
@@ -215,6 +217,7 @@ impl Default for Options {
             simp: true,
             simp_all: true,
             unfold: true,
+            default_simp: true,
         }
     }
 }
@@ -497,6 +500,34 @@ impl<C: Core> Elab<C> {
         Ok(())
     }
 
+    /// `Mathlib.Meta.proveFinsetNonempty`: a proof of `s.Nonempty` by the rules of `builtin` and `finsetNonempty`.
+    pub(super) fn prove_finset_nonempty(&mut self, s: Expr) -> R<Option<Expr>> {
+        let goal = self.mk_app_m("Finset.Nonempty", &[s])?;
+        let messages = self.messages.clone();
+        let info = std::mem::replace(&mut self.info.enabled, false);
+        let lctx = self.m.lctx();
+        let found = self.observing(|me| {
+            let e = me.m.new_mvar(goal, crate::meta::MKind::Natural);
+            let g = me.mvar_id(e);
+            let mut enabled = crate::lean_map::LeanMap::default();
+            for n in ["builtin", "finsetNonempty"] {
+                let key = me.set_key(n);
+                enabled.insert(key, ());
+            }
+            let set = me.aesop_rule_set(enabled.iter().map(|(k, _)| k.0).collect(), g)?;
+            let options = Options { terminal: true, default_simp: false, ..Options::default() };
+            let simp = Some(me.aesop_simp_ctx(&set, &options, None, g)?);
+            if !me.aesop_search(g, &set, &options, simp)?.is_empty() {
+                return err("aesop left goals");
+            }
+            Ok(me.m.instantiate_mvars(e))
+        });
+        self.m.set_lctx(lctx);
+        self.info.enabled = info;
+        self.messages = messages;
+        found
+    }
+
     fn set_key(&mut self, n: &str) -> SetName {
         let name = self.m.n(n);
         SetName(name, self.m.st_ref().names.lean_hash(name))
@@ -546,7 +577,7 @@ impl<C: Core> Elab<C> {
                 ("enableSimp", CfgVal::Bool(b)) => Some(o.simp = *b),
                 ("useSimpAll", CfgVal::Bool(b)) => Some(o.simp_all = *b),
                 ("enableUnfold", CfgVal::Bool(b)) => Some(o.unfold = *b),
-                ("useDefaultSimpSet", CfgVal::Bool(true)) => Some(()),
+                ("useDefaultSimpSet", CfgVal::Bool(b)) => Some(o.default_simp = *b),
                 ("strategy", CfgVal::Ctor(n, _)) if n == "bestFirst" => Some(()),
                 _ => None,
             };
@@ -562,7 +593,14 @@ impl<C: Core> Elab<C> {
         let null = Syntax::node(self.k.null, vec![]);
         let simp = self.m.n("simp");
         let kind = if options.simp_all { SimpKind::SimpAll } else { SimpKind::Simp };
-        let mut ctx = self.mk_simp_context(&null, false, &null, kind, simp, &[g])?.ctx;
+        let mut ctx = if options.default_simp {
+            self.mk_simp_context(&null, false, &null, kind, simp, &[g])?.ctx
+        } else {
+            let mut ctx = SimpCtx::new(Vec::new(), self.native_simp_config(&null, kind)?);
+            ctx.only_base = true;
+            ctx.simprocs = false;
+            ctx
+        };
         if let Some(CfgVal::Struct(fields)) = config {
             for (field, value) in &fields {
                 if Self::set_simp_field(&mut ctx.cfg, field, value).is_none() {

@@ -5,12 +5,13 @@
 use super::{Atoms, Ring};
 use crate::core::Core;
 use crate::elab::Elab;
-use crate::elab::lean_meta::{LeanMethod, unsupported};
+use crate::elab::atom_config::AtomConfig;
+use crate::elab::lean_meta::LeanMethod;
 use crate::elab::norm_num::{How, Ty};
 use crate::elab::simp::{SRes, SimpCfg, SimpCtx, Step, ToolStep};
 use crate::elab::tactic::Goals;
 use crate::expr::{E, Expr};
-use crate::meta::{R, Transparency};
+use crate::meta::R;
 use crate::syntax::Syntax;
 use std::sync::Arc;
 
@@ -18,7 +19,8 @@ use std::sync::Arc;
 #[derive(Clone)]
 pub(super) struct NfConfig {
     main: Arc<SimpCtx>,
-    clean: Arc<SimpCtx>,
+    /// None for `mode := .raw`.
+    clean: Option<Arc<SimpCtx>>,
 }
 
 /// The step of the traversal of `parent`; `root` when it is the expression the tactic was given.
@@ -30,9 +32,9 @@ pub(in crate::elab) struct RingStep {
 
 impl<C: Core> Elab<C> {
     /// The context of `RecurseM.run`, for the traversal.
-    pub(in crate::elab) fn recurse_context(&mut self, zeta_delta: bool) -> R<SimpCtx> {
+    pub(in crate::elab) fn recurse_context(&mut self, cfg: &AtomConfig) -> R<SimpCtx> {
         let prio = 1000;
-        let mut main = SimpCtx::new(Vec::new(), SimpCfg { zeta_delta, single_pass: true, ..SimpCfg::default() });
+        let mut main = SimpCtx::new(Vec::new(), SimpCfg { zeta_delta: cfg.zeta_delta, contextual: cfg.contextual, single_pass: true, ..SimpCfg::default() });
         main.only_base = true;
         main.simprocs = false;
         main.lean_dpre = LeanMethod::NoOp;
@@ -44,10 +46,13 @@ impl<C: Core> Elab<C> {
     }
 
     /// The contexts of `RecurseM.run` and `cleanup`.
-    fn nf_config(&mut self, zeta_delta: bool) -> R<NfConfig> {
+    fn nf_config(&mut self, cfg: &AtomConfig) -> R<NfConfig> {
         let prio = 1000;
-        let main = self.recurse_context(zeta_delta)?;
-        let mut clean = SimpCtx::new(Vec::new(), SimpCfg { zeta_delta, ..SimpCfg::default() });
+        let main = self.recurse_context(cfg)?;
+        if cfg.raw {
+            return Ok(NfConfig { main: Arc::new(main), clean: None });
+        }
+        let mut clean = SimpCtx::new(Vec::new(), SimpCfg { zeta_delta: cfg.zeta_delta, ..SimpCfg::default() });
         clean.only_base = true;
         clean.simprocs = false;
         const NF: &str = "Mathlib.Tactic.RingNF.";
@@ -58,7 +63,7 @@ impl<C: Core> Elab<C> {
             lemmas.push((self.m.n(&format!("{NF}{n}")), false, false, prio));
         }
         self.add_local_thms(&mut clean, &lemmas)?;
-        Ok(NfConfig { main: Arc::new(main), clean: Arc::new(clean) })
+        Ok(NfConfig { main: Arc::new(main), clean: Some(Arc::new(clean)) })
     }
 
     /// `evalAtom` of the context of `AtomM`: the atom, with the terms in it in normal form under `ring_nf`.
@@ -100,8 +105,8 @@ impl<C: Core> Elab<C> {
 
     /// `cleanup`.
     fn nf_cleanup(&mut self, s: &Atoms, r: SRes) -> R<SRes> {
-        let Some(cfg) = &s.recurse else { return Ok(r) };
-        let mut ctx = (*cfg.clean).clone();
+        let Some(clean) = s.recurse.as_ref().and_then(|cfg| cfg.clean.as_ref()) else { return Ok(r) };
+        let mut ctx = (**clean).clone();
         let next = self.simp_main(&mut ctx, r.expr)?;
         self.trans(r, next)
     }
@@ -147,13 +152,11 @@ impl<C: Core> Elab<C> {
     }
 
     /// `RecurseM.run`'s state, for the options of the syntax.
-    fn nf_atoms(&mut self, bang: bool, cfg: &Syntax) -> R<Atoms> {
-        if cfg.nargs() > 0 && cfg.arg(0).nargs() > 0 {
-            return Err(unsupported("a configuration of `ring_nf`".to_string()));
-        }
-        let mut s = self.atoms(if bang { Transparency::Default } else { Transparency::Reducible })?;
-        s.recurse = Some(self.nf_config(bang)?);
-        Ok(s)
+    fn nf_atoms(&mut self, bang: bool, cfg: &Syntax) -> R<(Atoms, AtomConfig)> {
+        let cfg = self.atom_config(cfg, "ring_nf", bang)?;
+        let mut s = self.atoms(cfg.red)?;
+        s.recurse = Some(self.nf_config(&cfg)?);
+        Ok((s, cfg))
     }
 
     /// `ring_nf` and `ring_nf!`: `"ring_nf" "!"? cfg loc?`.
@@ -161,10 +164,10 @@ impl<C: Core> Elab<C> {
         let bang = stx.arg(1).nargs() > 0;
         let g = self.main_goal(goals)?;
         self.enter_goal(g);
-        let s = self.nf_atoms(bang, &stx.arg(2))?;
-        let how = How { what: "ring_nf", error_if_unchanged: true, close_from_hyp: false, nondep_props: false };
+        let (s, cfg) = self.nf_atoms(bang, &stx.arg(2))?;
+        let how = How { what: "ring_nf", error_if_unchanged: cfg.error_if_unchanged, close_from_hyp: false, nondep_props: false };
         self.transform_at_location(&how, &stx.arg(3), goals, &mut |me, _, e| {
-            let zeta = me.m.enter_zeta_delta(bang, Default::default());
+            let zeta = me.m.enter_zeta_delta(cfg.zeta_delta, Default::default());
             let r = me.on_subexpressions(&s, e, true);
             me.m.exit_zeta_delta(zeta);
             r
@@ -176,9 +179,9 @@ impl<C: Core> Elab<C> {
         let bang = stx.arg(1).nargs() > 0;
         let g = self.main_goal(goals)?;
         self.enter_goal(g);
-        let s = self.nf_atoms(bang, &stx.arg(2))?;
+        let (s, cfg) = self.nf_atoms(bang, &stx.arg(2))?;
         let (lhs, _) = self.conv_sides(g)?;
-        let zeta = self.m.enter_zeta_delta(bang, Default::default());
+        let zeta = self.m.enter_zeta_delta(cfg.zeta_delta, Default::default());
         let r = self.on_subexpressions(&s, lhs, true);
         self.m.exit_zeta_delta(zeta);
         self.conv_apply_simp(r?, goals)
@@ -189,8 +192,8 @@ impl<C: Core> Elab<C> {
         let bang = stx.arg(1).nargs() > 0;
         let g = self.main_goal(goals)?;
         self.enter_goal(g);
-        let mut s = self.nf_atoms(bang, &stx.arg(2))?;
-        let zeta = self.m.enter_zeta_delta(bang, Default::default());
+        let (mut s, cfg) = self.nf_atoms(bang, &stx.arg(2))?;
+        let zeta = self.m.enter_zeta_delta(cfg.zeta_delta, Default::default());
         let r = self.ring_prove_eq(&mut s, g);
         self.m.exit_zeta_delta(zeta);
         r?;

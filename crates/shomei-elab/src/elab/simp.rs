@@ -302,6 +302,8 @@ pub(super) enum ToolStep {
     Push(super::push::PushStep),
     /// `field_simp`'s step in place of simp's steps before the parts.
     Field(std::sync::Arc<super::field_simp::FieldStep>),
+    /// `reduce_mod_char`'s evaluation, after simp's steps before the parts; `true` for `reduce_mod_char!`.
+    ModChar(bool),
     /// `abel_nf`'s evaluation, likewise.
     Abel(std::sync::Arc<super::abel::AbelStep>),
     /// `aesop`'s unfolding, in place of all of simp's: the definitions with the theorems that unfold them.
@@ -587,6 +589,15 @@ impl<C: Core> Elab<C> {
         let E::Const(c, us) = self.m.st_ref().get(f) else { return Ok(None) };
         Ok((c == self.m.k().eq && args.len() == 3).then(|| (args[0], args[1], args[2], us)))
     }
+    /// `infer h` of `Lean/Meta/AppBuilder.lean`, read as an equality: the type of a proof, unfolded until it is one.
+    fn proof_eq_parts(&mut self, h: Expr) -> R<Option<(Expr, Expr, Expr, crate::level::Levels)>> {
+        let t = self.m.infer(h)?;
+        if let Some(parts) = self.eq_parts(t)? {
+            return Ok(Some(parts));
+        }
+        let t = self.whnf_d(t)?;
+        self.eq_parts(t)
+    }
     pub(super) fn mk_const_app(&mut self, n: &str, us: &[Level], args: &[Expr]) -> Expr {
         let c = self.m.n(n);
         let c = self.m.st().cnst(c, us);
@@ -609,15 +620,12 @@ impl<C: Core> Elab<C> {
         if args.len() == 2 && matches!(self.m.st_ref().get(f), E::Const(n, _) if self.m.st_ref().names.display(n) == "eq_true") {
             return Ok(args[1]);
         }
-        let ht = self.m.infer(h)?;
-        let ht = self.m.instantiate_mvars(ht);
-        let Some((_, p, _, _)) = self.eq_parts(ht)? else { return err("of_eq_true: equality expected") };
+        let Some((_, p, _, _)) = self.proof_eq_parts(h)? else { return err("of_eq_true: equality expected") };
+        let p = self.m.instantiate_mvars(p);
         Ok(self.mk_const_app("of_eq_true", &[], &[p, h]))
     }
     pub(super) fn mk_eq_trans(&mut self, p1: Expr, p2: Expr) -> R<Expr> {
-        let t1 = self.m.infer(p1)?;
-        let t2 = self.m.infer(p2)?;
-        let (Some((a, x, y, us)), Some((_, _, z, _))) = (self.eq_parts(t1)?, self.eq_parts(t2)?) else { return err("Eq.trans: equalities expected") };
+        let (Some((a, x, y, us)), Some((_, _, z, _))) = (self.proof_eq_parts(p1)?, self.proof_eq_parts(p2)?) else { return err("Eq.trans: equalities expected") };
         let us = self.m.st_ref().lv.list_get(us).to_vec();
         Ok(self.mk_const_app("Eq.trans", &us, &[a, x, y, z, p1, p2]))
     }
@@ -685,8 +693,7 @@ impl<C: Core> Elab<C> {
             let f2 = self.m.st().lam(x, BI::Default, alpha, body);
             return self.mk_congr_arg(f2, h1);
         }
-        let ht = self.m.infer(h)?;
-        let Some((a, x, y, _)) = self.eq_parts(ht)? else { return err("congrArg: equality expected") };
+        let Some((a, x, y, _)) = self.proof_eq_parts(h)? else { return err("congrArg: equality expected") };
         let fx = self.m.st().app(f, x);
         let b = self.m.infer(fx)?;
         let u = self.m.get_level(a)?;
@@ -706,8 +713,7 @@ impl<C: Core> Elab<C> {
             let f2 = self.m.st().lam(x, BI::Default, alpha, body);
             return self.mk_congr_arg(f2, h1);
         }
-        let ht = self.m.infer(h)?;
-        let Some((ft, f, g, _)) = self.eq_parts(ht)? else { return err("congrFun: equality expected") };
+        let Some((ft, f, g, _)) = self.proof_eq_parts(h)? else { return err("congrFun: equality expected") };
         let ft = self.whnf_d(ft)?;
         let E::Pi(x, _, d, b) = self.m.st_ref().get(ft) else { return err("congrFun: function expected") };
         let beta = self.m.st().lam(x, BI::Default, d, b);
@@ -728,9 +734,7 @@ impl<C: Core> Elab<C> {
         if is_refl_app(self, h2) && let E::App(_, a) = self.m.st_ref().get(h2) {
             return self.mk_congr_fun(h1, a);
         }
-        let t1 = self.m.infer(h1)?;
-        let t2 = self.m.infer(h2)?;
-        let (Some((_, f, g, _)), Some((a, x, y, _))) = (self.eq_parts(t1)?, self.eq_parts(t2)?) else { return err("congr: equalities expected") };
+        let (Some((_, f, g, _)), Some((a, x, y, _))) = (self.proof_eq_parts(h1)?, self.proof_eq_parts(h2)?) else { return err("congr: equalities expected") };
         let fx = self.m.st().app(f, x);
         let b = self.m.infer(fx)?;
         let u = self.m.get_level(a)?;
@@ -1024,6 +1028,14 @@ impl<C: Core> Elab<C> {
                 let search = search.clone();
                 self.conv_pattern_step(&search, e)
             }
+            &ToolStep::ModChar(expensive) => match self.simp_pre_core(ctx, e)? {
+                Step::Continue(None) => self.mod_char_step(ctx, expensive, e),
+                Step::Continue(Some(r)) => {
+                    let next = self.mod_char_step(ctx, expensive, r.expr)?;
+                    self.trans_step(r, next)
+                }
+                step => Ok(step),
+            },
             ToolStep::NormNum(false) => self.try_norm_num(ctx, e),
             // `andThen`.
             ToolStep::NormNum(true) => match self.simp_pre_core(ctx, e)? {
@@ -1308,7 +1320,7 @@ impl<C: Core> Elab<C> {
         match &ctx.tool {
             ToolStep::Push(_) => Ok(Step::Continue(None)),
             ToolStep::Unfold(_) | ToolStep::Pattern(_) => Ok(Step::Done(SRes::same(e))),
-            ToolStep::None | ToolStep::Ring(_) | ToolStep::Field(_) | ToolStep::Abel(_) => self.simp_post_core(ctx, e),
+            ToolStep::None | ToolStep::Ring(_) | ToolStep::Field(_) | ToolStep::Abel(_) | ToolStep::ModChar(_) => self.simp_post_core(ctx, e),
             ToolStep::NormNum(false) => self.try_norm_num(ctx, e),
             // `andThen`.
             ToolStep::NormNum(true) => match self.simp_post_core(ctx, e)? {
@@ -2807,8 +2819,7 @@ impl<C: Core> Elab<C> {
         let saved = self.m.lctx();
         let xv = self.m.push_local(x, d, None, bi, false);
         let h = self.m.st().instantiate1(hb, xv);
-        let ht = self.m.infer(h)?;
-        let Some((bt, fx, gx, _)) = self.eq_parts(ht)? else { return err("funext: equality expected") };
+        let Some((bt, fx, gx, _)) = self.proof_eq_parts(h)? else { return err("funext: equality expected") };
         let lemma_x = self.m.n("x");
         let motive = |me: &mut Self, e: Expr| -> R<Expr> {
             let l = me.m.mk_lambda(&[xv], e)?;
@@ -3778,6 +3789,9 @@ impl<C: Core> Elab<C> {
             }
             let proof = self.get_proof(r)?;
             return Ok(Some(self.mk_of_eq_true(proof)?));
+        }
+        if matches!(ctx.tool, ToolStep::ModChar(_)) {
+            return Err(super::lean_meta::unsupported("a hypothesis of a theorem of `reduce_mod_char`"));
         }
         // `dischargeGround`.
         if ctx.seval || matches!(ctx.tool, ToolStep::NormNum(_)) {
@@ -5043,12 +5057,20 @@ impl<C: Core> Elab<C> {
         self.m.restore(s);
         let ps = ps?;
         let plain = !inv && eq?;
-        // A theorem's type carries its no_index annotations. Compute its path in the current
-        // environment, including reducibility attributes installed after the theorem was declared.
+        // The path is computed in the current environment, including reducibility attributes installed after the
+        // theorem was declared.  The type of a library's theorem has lost its `no_index` annotations, though (the
+        // kernel export drops them): for one that had any the host recorded the keys.
+        let recorded = self.m.info().no_index_keys.get(&(c, inv));
+        if recorded.as_ref().is_some_and(|keys| keys.len() != ps.len()) {
+            return Err(super::lean_meta::unsupported("a theorem with `no_index` whose keys were recorded otherwise"));
+        }
         let mut out = Vec::new();
         for i in 0..ps.len() {
             let proof = if plain { LocalProof::Const(c) } else { LocalProof::ConstPre(c, i as u32, inv) };
-            if let Some((keys, perm)) = self.local_proof_keys_val(proof)? {
+            if let Some((mut keys, perm)) = self.local_proof_keys_val(proof)? {
+                if let Some(recorded) = &recorded {
+                    keys.clone_from(&recorded[i]);
+                }
                 out.push((proof, keys, perm));
             }
         }

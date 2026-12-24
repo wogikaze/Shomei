@@ -77,9 +77,10 @@ fn the_library_tactics_shomei_has_prove_the_fixture() {
         match decl.origin.name() {
             "own" => {
                 own += 1;
-                kernel += decl.kernel_time;
-                making += decl.elab_time;
-                slowest = slowest.max((decl.kernel_time, decl.name.clone()));
+                let cost = decl.proof_cost.expect("the cost of a proof made in this run");
+                kernel += cost.kernel;
+                making += cost.making;
+                slowest = slowest.max((cost.kernel, decl.name.clone()));
             }
             "proofBody" => println!("[mathlib] the host's proof stands for {}: {}", decl.name, decl.reason.as_deref().unwrap_or("")),
             origin => {
@@ -89,6 +90,8 @@ fn the_library_tactics_shomei_has_prove_the_fixture() {
             }
         }
     }
+    let over = support::show_costs("mathlib", &shomei_build::costs::by_procedure(&ws, &[], &checked).unwrap());
+    assert!(over.is_empty(), "over the budget: {over:?}");
     println!("[mathlib] {}", checked.summary().lines().nth(2).unwrap_or_default());
     assert!(checked.discrepancies.is_empty(), "{:?}", checked.discrepancies);
     assert_eq!(checked.totals().failed, 0, "{}", checked.summary());

@@ -273,16 +273,18 @@ impl Plan<'_> {
         stage: &ProjectModule,
         has_text: bool,
         name: &str,
+        decl: &Decl,
         then: Option<&Known>,
         statement: Option<&crate::statements::TheoremRecord>,
         everything: &View,
+        proof_auxiliaries: &FxHashMap<NameId, &Decl>,
         asked: Asked,
-    ) -> (Origin, Duration, Option<String>) {
+    ) -> (Origin, Duration, Option<String>, Option<ProofCost>) {
         let store = &self.env.store;
         let Asked { checker, discrepancies, rejected } = asked;
         match (then, self.staged, stage.is_dependency || !has_text) {
-            (Some(then), ..) => (then.origin, then.elab_time, then.reason.clone()),
-            (None, false, _) | (None, true, true) => (Origin::ModuleFallback, Duration::ZERO, None),
+            (Some(then), ..) => (then.origin, then.elab_time, then.reason.clone(), None),
+            (None, false, _) | (None, true, true) => (Origin::ModuleFallback, Duration::ZERO, None, None),
             (None, true, false) => match statement.map(|s| (&s.verdict, s.seconds)) {
                 Some((crate::statements::Verdict::Agrees, seconds)) => {
                     // The proof Shomei made, when it made one: the theorem is its own when the kernel accepts
@@ -291,16 +293,24 @@ impl Plan<'_> {
                     let statement = statement.expect("a statement that agrees");
                     let time = Duration::from_secs_f64(seconds + statement.proof_seconds);
                     match &statement.proof {
-                        crate::statements::Proof::NotTried => (Origin::ProofFallback, time, None),
-                        crate::statements::Proof::Unsupported(why) => (Origin::ProofFallback, time, Some(format!("unsupported: {}", crate::statements::first_line(why)))),
-                        crate::statements::Proof::Failed(why) => (Origin::ProofFallback, time, Some(format!("failed: {}", crate::statements::first_line(why)))),
+                        crate::statements::Proof::NotTried => (Origin::ProofFallback, time, None, None),
+                        crate::statements::Proof::Unsupported(why) => (Origin::ProofFallback, time, Some(format!("unsupported: {}", crate::statements::first_line(why))), None),
+                        crate::statements::Proof::Failed(why) => (Origin::ProofFallback, time, Some(format!("failed: {}", crate::statements::first_line(why))), None),
                         crate::statements::Proof::Own { theorem, apart } => match checker {
-                            None => (Origin::ProofFallback, time, Some("the kernel is not asked".to_string())),
+                            None => (Origin::ProofFallback, time, Some("the kernel is not asked".to_string()), None),
                             Some(checker) => {
                                 // What the proof made for itself goes to the kernel under names of its own,
                                 // and stays there beside the host's; the theorem is only asked about (the
                                 // host's is what the environment gets).
                                 let mut refused = None;
+                                // What the proof mentions of the libraries is loaded first: the first proof of a
+                                // session to mention it would pay for all the later ones, the host's among them.
+                                let clock = Timer::start();
+                                for decl in apart.iter().chain([theorem]) {
+                                    checker.load(everything, decl);
+                                }
+                                let loading = clock.stop().0;
+                                let clock = Timer::start();
                                 for extra in apart {
                                     // What the host made the same is the host's: an axiom here is one of
                                     // Shomei's own, which nothing stands behind.
@@ -324,17 +334,24 @@ impl Plan<'_> {
                                     }
                                 }
                                 match refused {
-                                    Some(why) => (Origin::ProofFallback, time, Some(why)),
+                                    Some(why) => (Origin::ProofFallback, time, Some(why), None),
                                     None => match checker.check_dry(everything, theorem) {
-                                        Outcome::Accepted => (Origin::Own, time, None),
-                                        Outcome::Undecided(message) => (Origin::ProofFallback, time, Some(format!("the kernel has no verdict on the proof Shomei made: {}", crate::statements::first_line(&message)))),
+                                        Outcome::Accepted => {
+                                            let kernel = clock.stop().0;
+                                            let auxiliary = |name: NameId| proof_auxiliaries.get(&name).copied();
+                                            let size = crate::kernel::term_size(self.env, apart.iter().chain([theorem]), auxiliary);
+                                            let host_size = crate::kernel::term_size(self.env, [decl], auxiliary);
+                                            let cost = ProofCost { making: Duration::from_secs_f64(statement.proof_seconds), loading, kernel, size, host_size };
+                                            (Origin::Own, time, None, Some(cost))
+                                        }
+                                        Outcome::Undecided(message) => (Origin::ProofFallback, time, Some(format!("the kernel has no verdict on the proof Shomei made: {}", crate::statements::first_line(&message))), None),
                                         Outcome::Rejected(message) => {
                                             rejected.push(theorem.clone());
                                             discrepancies.push(format!("{}: {name}: the kernel rejects the proof Shomei made: {}", stage.display, crate::statements::first_line(&message)));
-                                            (Origin::ProofFallback, time, Some("the kernel rejects the proof Shomei made".to_string()))
+                                            (Origin::ProofFallback, time, Some("the kernel rejects the proof Shomei made".to_string()), None)
                                         }
                                         Outcome::Refused(Refusal::NotVisible(constant)) => {
-                                            (Origin::ProofFallback, time, Some(format!("the proof Shomei made mentions `{}`, which is not in the environment", store.names.display(constant))))
+                                            (Origin::ProofFallback, time, Some(format!("the proof Shomei made mentions `{}`, which is not in the environment", store.names.display(constant))), None)
                                         }
                                     },
                                 }
@@ -352,9 +369,9 @@ impl Plan<'_> {
                         }
                         crate::statements::Verdict::NotInHost | crate::statements::Verdict::Agrees => String::new(),
                     };
-                    (Origin::DeclFallback, Duration::from_secs_f64(seconds), Some(reason))
+                    (Origin::DeclFallback, Duration::from_secs_f64(seconds), Some(reason), None)
                 }
-                None => (Origin::DeclFallback, Duration::ZERO, None),
+                None => (Origin::DeclFallback, Duration::ZERO, None, None),
             },
         }
     }
@@ -374,6 +391,17 @@ impl Plan<'_> {
         let mut accepted: Vec<Decl> = Vec::new();
         let mut aux_entries = stage.entries.clone();
         let mut written: Vec<Found> = Vec::new();
+        // The declarations of the module the host's proofs made for themselves.
+        let proof_auxiliaries: FxHashMap<NameId, &Decl> = stage
+            .planned
+            .iter()
+            .map(|&index| &stream[index].1)
+            .filter(|d| {
+                let name = store.names.display(d.main_name());
+                ["._proof_", "._simp_", ".match_"].iter().any(|part| name.contains(part))
+            })
+            .map(|d| (d.main_name(), d))
+            .collect();
         for &index in &stage.planned {
             let decl = &stream[index].1;
             let names = &mentions[index];
@@ -383,7 +411,7 @@ impl Plan<'_> {
             let statement = progress.statements.get(&name).filter(|_| matches!(decl, Decl::Thm { .. }));
             let clock = Timer::start();
             let asked = Asked { checker: progress.checker.as_mut(), discrepancies: &mut progress.discrepancies, rejected: &mut progress.rejected };
-            let (origin, elab_time, reason) = self.origin_of(stage, source.text.is_some(), &name, then, statement, &everything, asked);
+            let (origin, elab_time, reason, proof_cost) = self.origin_of(stage, source.text.is_some(), &name, decl, then, statement, &everything, &proof_auxiliaries, asked);
 
             let own_kernel_time = match statement.map(|s| &s.proof) {
                 Some(crate::statements::Proof::Own { .. }) if then.is_none() => clock.stop().0,
@@ -462,6 +490,7 @@ impl Plan<'_> {
                 elab_time,
                 split: statement.map(|s| s.split).unwrap_or_default(),
                 host_time,
+                proof_cost,
                 parts: statement.map(|s| s.parts.clone()).unwrap_or_default(),
             });
         }

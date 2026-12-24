@@ -47,6 +47,8 @@ pub mod instances;
 pub mod match_elab;
 pub mod matcher;
 pub mod solve_overlap;
+pub mod steps;
+pub mod display_info;
 pub mod pattern_vars;
 pub mod meta_cases;
 pub mod method_specs;
@@ -58,10 +60,16 @@ mod mathlib_degree;
 mod mathlib_module;
 mod mathlib_more;
 mod order;
+mod cancel_iso;
+mod conv_more;
+mod dep_rewrite;
+mod generalize_proofs;
+mod move_add;
 mod mathlib_small;
 mod mathlib_tactics;
 mod fun_prop;
 mod abel;
+mod atom_config;
 mod aesop;
 mod exists_eq;
 mod linear_combination;
@@ -82,6 +90,7 @@ pub mod kinds;
 pub mod lean_meta;
 pub(crate) mod log;
 pub mod let_rec;
+mod library_procs;
 pub mod local_entries;
 mod module_list;
 mod level_errors;
@@ -103,6 +112,7 @@ pub mod simp_args;
 pub mod simp_attr;
 pub mod simp_lit;
 mod simp_procs;
+mod sint_procs;
 mod width_procs;
 pub mod simp_stats;
 pub mod size_of;
@@ -510,6 +520,12 @@ pub struct Elab<C: Core> {
     messages: log::MessageLog,
     /// The taking apart of proofs into independent parts, when asked for.
     pub sub_proofs: Option<Box<sub_proof::SubProofs>>,
+    /// The proof states kept from one elaboration to the next, when asked for.
+    pub steps: Option<Box<steps::Steps<C>>>,
+    /// What is recorded of a declaration for an editor, when asked for.
+    pub display: Option<Box<display_info::Recorder>>,
+    /// The messages of the last command, with their places.
+    pub said: Vec<crate::editor::Said>,
     /// The message logs of the command's snapshot tasks (`Core.logSnapshotTask`), used only when the
     /// Lean meta runtime is unloaded (otherwise native tasks append directly to `messages.snapshot_tasks`).
     task_logs: Vec<TaskLog>,
@@ -782,7 +798,7 @@ pub struct Elab<C: Core> {
     /// `WF.eqnInfoExt`), under each function of their clique.
     pub(in crate::elab) rec_eqn_infos: rustc_hash::FxHashMap<Name, std::sync::Arc<predef::fun_ind::RecEqnInfo>>,
     /// The fresh names Lean's `mkAppM` would have drawn in the engine's application builder (`app_builder.rs`).
-    pub(in crate::elab) app_builder_fresh: u64,
+    pub(crate) app_builder_fresh: u64,
     /// The fixpoint information of the functions defined by `partial_fixpoint` and its lattice variants
     /// (`PartialFixpoint.eqnInfoExt`).
     pub(in crate::elab) pf_eqn_infos: rustc_hash::FxHashMap<Name, std::sync::Arc<predef::partial_fixpoint::EqnInfo>>,
@@ -1089,6 +1105,9 @@ impl<C: Core> Elab<C> {
             reference: Syntax::missing(),
             messages: Default::default(),
             sub_proofs: None,
+            steps: None,
+            display: None,
+            said: Vec::new(),
             defer_task_logs: false,
             task_logs: Vec::new(),
             task_had_err_or_sorry: false,
@@ -1419,7 +1438,8 @@ impl<C: Core> Elab<C> {
     fn undo_aux(&mut self, mut r: decl::AuxRestore) { self.exchange_aux(&mut r); }
 
     pub fn reset(&mut self) {
-        let large_scratch = self.in_file && self.m.st_ref().ex.local_len() >= 1 << 20;
+        self.keep_or_drop_steps();
+        let large_scratch = self.in_file && self.steps.is_none() && self.m.st_ref().ex.local_len() >= 1 << 20;
         // The info trees recorded so far outlive the declaration's terms as Lean's.
         self.freeze_info_trees();
         let forwarded = lean_meta::in_forwarded_command::<C>();

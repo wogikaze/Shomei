@@ -36,7 +36,7 @@ impl<C: Core> Elab<C> {
             "evalNNRealRPow" => self.nn_rpow(t, e, true),
             "evalRealSqrt" => self.nn_real_sqrt(t, e, false),
             "evalNNRealSqrt" => self.nn_real_sqrt(t, e, true),
-            _ => return None,
+            _ => return self.nn_log_extension(short, t, e),
         })
     }
 
@@ -203,7 +203,7 @@ impl<C: Core> Elab<C> {
     // Propositions decided by another.
 
     /// `deriveBoolOfIff`: `iff : e ↔ p`, and `p` decided.
-    fn nn_by_iff(&mut self, e: Expr, iff: Expr) -> R<NRes> {
+    pub(super) fn nn_by_iff(&mut self, e: Expr, iff: Expr) -> R<NRes> {
         let ty = self.m.infer(iff)?;
         let ty = self.m.instantiate_mvars(ty);
         let (_, args) = self.m.st_ref().app_args(ty);
@@ -281,12 +281,7 @@ impl<C: Core> Elab<C> {
             NRes::NegNat { lit, p, .. } => ("iff_isSquare_of_isInt_int", lit, p),
             _ => return self.nn_fail(),
         };
-        let iff = self.nn(lemma, &[], &[a, n, p]);
-        let ty = self.m.infer(iff)?;
-        let (_, args) = self.m.st_ref().app_args(ty);
-        let &[l, r] = &args[..] else { return self.nn_fail() };
-        let iff = self.mk_const_app("Iff.symm", &[], &[l, r, iff]);
-        self.nn_by_iff(e, iff)
+        self.nn_square_by(lemma, e, &[a, n, p])
     }
 
     // Floors.

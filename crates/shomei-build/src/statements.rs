@@ -397,6 +397,11 @@ fn statement_command(names: &Names, stx: &Stx, examples: bool) -> Option<Stx> {
     theorem_command(names, stx, examples, false)
 }
 
+/// The theorem `stx` declares with `sorry` for its proof, and everything else as written.
+pub(crate) fn without_proof(names: &Names, stx: &Stx) -> Option<Stx> {
+    map_innermost(names, stx, &mut |inner| catalog::theorem_without_proof(names, inner))
+}
+
 /// The same with the theorem's proof kept (`proof`): what is elaborated to get the theorem as Shomei proves it.
 fn theorem_command(names: &Names, stx: &Stx, examples: bool, proof: bool) -> Option<Stx> {
     map_innermost(names, stx, &mut |inner| {
@@ -1011,7 +1016,7 @@ impl Placement {
 /// with the `attribute` command that gave it the attribute.  None for a record that no command is to bring: a
 /// namespace and an alias of `export` are registered as the commands that make them are elaborated here, and a
 /// use of another module says nothing to the elaborator.
-fn subject(record: &Record) -> Option<Name> {
+pub(crate) fn subject(record: &Record) -> Option<Name> {
     use shomei_elab::record::Tag;
     Some(match record {
         Record::Tag(Tag::Namespace, _) | Record::Alias { .. } | Record::ExtraModUse { .. } | Record::DeclRanges { .. } => return None,

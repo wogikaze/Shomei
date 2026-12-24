@@ -26,6 +26,7 @@
 //! syntax (`crate::elab::syntax_cmds`); this driver is Shomei's.
 
 mod host;
+pub mod again;
 pub mod macros;
 mod wire;
 
@@ -783,7 +784,7 @@ impl Session {
         let mut plan = Plan::default();
         let mut passes = 0;
         loop {
-            let mut parsed = self.read_once(module, text, &plan);
+            let mut parsed = self.read_once(module, text, &plan, None).into_file();
             passes += 1;
             let Some(recorded) = &recorded else { return parsed };
             let made: Vec<(Option<Name>, Entry)> = parsed.commands.iter().flat_map(|c| c.added.iter().cloned()).collect();
@@ -798,7 +799,18 @@ impl Session {
         }
     }
 
-    fn read_once(&mut self, module: &str, text: &str, plan: &Plan) -> ParsedFile {
+    /// Read the text again after an edit, from the reading `previous` as far as it goes ([`again`]).  Not for the
+    /// source of a module of the environment, which is read against the host's record.
+    pub fn read_again(&mut self, module: &str, text: &str, previous: Option<&again::Reading>) -> again::Reading {
+        let name = self.st.names.of(module);
+        let again = again::Again::new(previous, name, text, self.interfaces.len());
+        self.read_once(module, text, &Plan::default(), Some(again))
+    }
+
+    /// Without `again` the states between the commands are not kept.
+    fn read_once(&mut self, module: &str, text: &str, plan: &Plan, again: Option<again::Again>) -> again::Reading {
+        let keeps = again.is_some();
+        let mut again = again.unwrap_or_else(|| again::Again::new(None, Name::ANON, "", 0));
         let Session { store, st, full, export, ps, k, interfaces, failures, extent } = self;
         let extent = *extent;
         let module_name = st.names.of(module);
@@ -817,12 +829,16 @@ impl Session {
         }
         let mut fe = fe;
         fe.imports = imports.clone();
+        again.header(fe.file.pos, &imports, is_module);
         // What the file sees of the environment's modules: the ones it
         // imports, and the ones it reaches through the modules read here
         // (a project's own), as Lean's import follows them.
         let mut known: Vec<ImportOf> = Vec::new();
         let mut reached: FxHashMap<String, (bool, bool)> = FxHashMap::default();
         let mut work: Vec<(String, bool, bool)> = imports.iter().map(|i| (i.module.clone(), !is_module || i.all, i.exported)).collect();
+        if again.previous().is_some() {
+            work.clear();
+        }
         while let Some((module, all, exported)) = work.pop() {
             let name = st.names.of(&module);
             if there(store, extent, name).is_some() {
@@ -845,13 +861,18 @@ impl Session {
                 work.push((import.module.clone(), !is_module || merged.0 && import.all, merged.1 && import.exported));
             }
         }
-        let view = match store.view(is_module, &known) {
-            Ok(view) => view,
-            Err(message) => {
+        let view = match again.previous() {
+            Some(previous) => previous.view.clone(),
+            None => store.view(is_module, &known).unwrap_or_else(|message| {
                 notes.push(Note::Import { module: message });
                 View::empty(store.module_count())
-            }
+            }),
         };
+        let header_notes = match again.previous() {
+            Some(previous) => previous.header_notes.clone(),
+            None => std::mem::take(&mut notes),
+        };
+        let of = again::ReadingOf { module: module_name, text: text.clone(), is_module, header, known: interfaces.len(), view: view.clone(), header_notes };
         let root = Frame { header: Name::ANON, ns: Name::ANON, opens: Arc::new(Vec::new()), hygiene: true, public: false };
         let mut reading = Reading {
             fs: FileState {
@@ -885,15 +906,18 @@ impl Session {
             ps,
         };
         reading.import_interfaces(export, interfaces, &imports, is_module);
-        {
+        if again.previous().is_none() {
             let Reading { fs, fe, ps } = &mut reading;
             fe.start_plain(ps, &mut Src::new(fs, None), export);
         }
-        let mut commands = Vec::new();
         // The parsers that are code and were tried so far, in the order of their names.
         let mut tried: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+        again.begin(&mut reading.fs, &mut reading.fe, &mut tried);
         loop {
             let start = reading.fe.file.pos;
+            if keeps && again.before(&reading.fs, &reading.fe, &tried) {
+                break;
+            }
             if let Some(entries) = plan.before.get(&start) {
                 reading.take_recorded(entries);
             }
@@ -909,7 +933,6 @@ impl Session {
                 }
                 break;
             }
-            let first_note = reading.fs.notes.len();
             let failed = !reading.fe.file.errors.is_empty();
             for (pos, _, message) in reading.fe.file.errors.clone() {
                 reading.fs.notes.push(Note::ParseError { pos, message });
@@ -941,12 +964,13 @@ impl Session {
             let end = reading.fe.file.pos;
             let terminal = Frontend::is_terminal(reading.ps, &stx);
             let opens = reading.fs.frame().opens.clone();
-            commands.push(Command { stx, start, end, namespace, notes: first_note..reading.fs.notes.len(), added, syntax, defined, opens });
+            let notes = std::mem::take(&mut reading.fs.notes);
+            again.read(Command { stx, start, end, namespace, notes: 0..0, added, syntax, defined, opens }, notes);
             if terminal {
                 break;
             }
         }
-        let Reading { fs, ps, .. } = reading;
+        let Reading { mut fs, ps, .. } = reading;
         // The parsers of this file's declarations are its own: another file
         // may give the same names to other declarations.
         for decl in &fs.made {
@@ -955,7 +979,8 @@ impl Session {
         for (decl, message) in ps.failures.drain(..) {
             failures.push((fs.st.names.display(decl), message));
         }
-        ParsedFile { module: module_name, is_module, header, commands, notes: fs.notes, interface: fs.interface, recorded: None }
+        let tail = std::mem::take(&mut fs.notes);
+        again.finish(of, &fs, tail)
     }
 }
 
