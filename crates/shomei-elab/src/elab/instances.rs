@@ -402,7 +402,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `isTypeFormer`: whether `e`'s type is a sort after its binders.
-    fn is_type_former(&mut self, e: Expr) -> R<bool> {
+    pub(super) fn is_type_former(&mut self, e: Expr) -> R<bool> {
         let mut ty = self.m.infer(e)?;
         let mut result = ty;
         while let E::Pi(_, _, _, body) = self.m.st_ref().get(result) {

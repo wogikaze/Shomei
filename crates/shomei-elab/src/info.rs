@@ -1,6 +1,7 @@
 //! Elaboration data beyond kernel terms, from `TermElab.lean meta`.
 #![forbid(unsafe_code)]
 mod flat;
+pub mod grind;
 mod load;
 pub use flat::{
     AuxParentProjMap, ClassMap, CongrKindsMap, InfoNameSet, InfoNameSetIdentity, InstVec, MatcherMap, NoIndexMap,
@@ -709,7 +710,7 @@ pub const CONSTS_FORMAT: u32 = 0xC057_0002;
 
 /// A fingerprint of the sources of the types `Info` is written as, which `elab.bin` records: data written by an
 /// elaborator whose types differ is refused rather than misread.
-const SCHEMA: u64 = fnv(include_bytes!("info.rs")) ^ fnv(include_bytes!("meta/discr.rs")).rotate_left(1) ^ fnv(include_bytes!("name_set.rs")).rotate_left(2) ^ fnv(include_bytes!("info/flat.rs")).rotate_left(3);
+const SCHEMA: u64 = fnv(include_bytes!("info.rs")) ^ fnv(include_bytes!("meta/discr.rs")).rotate_left(1) ^ fnv(include_bytes!("name_set.rs")).rotate_left(2) ^ fnv(include_bytes!("info/flat.rs")).rotate_left(3) ^ fnv(include_bytes!("info/grind.rs")).rotate_left(4);
 
 /// The layout of the files [`Info::save`] writes, as a number that changes when the layout does.
 pub fn schema() -> u64 {
@@ -1982,6 +1983,8 @@ pub struct Info {
     pub simprocs: crate::shared::Shared<Vec<SimprocEntry>>,
     /// The entries of the extensions of libraries, in load order.
     pub lib_entries: crate::shared::Shared<Vec<LibEntry>>,
+    /// The entries of `grind`'s attributes, in load order.
+    pub grind: crate::shared::Shared<grind::GrindLog>,
     pub red: Reducibility,
     pub instances: InstVec,
     /// Total instance records loaded or added (matches `instances.len()` outside local-only appends).

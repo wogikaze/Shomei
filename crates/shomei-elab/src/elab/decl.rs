@@ -1290,8 +1290,12 @@ impl<C: Core> Elab<C> {
             }
             "instance" => self.scope_instance_event(crate::info::InstanceScopeAction::Erase(decl)),
             "ext" => self.with_ref(ident, |me| me.erase_ext(decl, ident))?,
-            _ if self.in_file => self.with_ref(ident, |me| me.lean_meta_erase_attribute(decl, attr, ident))?,
-            _ => {}
+            _ => {
+                self.attr_erased = true;
+                if self.in_file {
+                    self.with_ref(ident, |me| me.lean_meta_erase_attribute(decl, attr, ident))?;
+                }
+            }
         }
         Ok(())
     }
@@ -2947,7 +2951,7 @@ impl<C: Core> Elab<C> {
             _ => {}
         }
     }
-    fn level_params_of(&self, l: Level, out: &mut Vec<Name>) {
+    pub(super) fn level_params_of(&self, l: Level, out: &mut Vec<Name>) {
         match self.m.st_ref().lv.get(l) {
             LNode::Param(n) => {
                 if !out.contains(&n) {

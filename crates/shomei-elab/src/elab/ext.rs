@@ -104,28 +104,7 @@ impl<C: Core> Elab<C> {
         let tgt = self.goal_type(g);
         let tgt = self.m.whnf(tgt)?;
         let Some((alpha, _, _)) = self.match_eq(tgt)? else { return err("ext: the target is not an equation") };
-        // `getExtTheorems`: the matches of the type among the theorems in force (global ones, scoped ones of the
-        // active namespaces, then the scope's local ones, as `extExtension`'s state adds them), stably sorted by
-        // priority, reversed, without the erased ones.
-        let scope = &self.scope;
-        let info = self.m.info();
-        let mut global: Vec<&(crate::info::ExtEntry, u32)> = info.ext_theorems.iter()
-            .filter(|(e, _)| e.scope.is_none_or(|ns| scope.active.contains(&ns))).collect();
-        info.entry_rank.sort(&mut global, |&&(_, m)| m);
-        let theorems: Vec<(crate::name::Name, u32, &[crate::meta::discr::Key])> = global.into_iter().map(|(e, _)| e)
-            .chain(scope.local_ext.iter())
-            .filter(|e| !scope.ext_erased(e.name))
-            .map(|e| (e.name, e.prio, e.keys.as_slice())).collect();
-        let mut trie = crate::meta::discr::Trie::new();
-        for (i, &(_, _, keys)) in theorems.iter().enumerate() {
-            trie.insert(keys, i as u32);
-        }
-        let theorems: Vec<(crate::name::Name, u32)> = theorems.into_iter().map(|(n, p, _)| (n, p)).collect();
-        let mut cands: Vec<u32> = self.m.dt_get_match_with_extra(&trie, alpha)?.into_iter().filter(|&(_, extra)| extra == 0).map(|(i, _)| i).collect();
-        cands.sort_by_key(|&i| theorems[i as usize].1);
-        cands.reverse();
-        for i in cands {
-            let name = theorems[i as usize].0;
+        for name in self.ext_theorems_of(alpha)? {
             let s = self.save_elab();
             // The theorem's conclusion must unify with the target as it is (`withNewMCtxDepth`).
             let fits = {
@@ -163,5 +142,30 @@ impl<C: Core> Elab<C> {
             "No applicable extensionality theorem found for type", crate::meta::msg_data::MsgData::Indent(alpha),
             crate::meta::msg_data::MsgData::note("Extensionality theorems can be registered by marking them with the `[ext]` attribute"),
         ])
+    }
+
+    /// `getExtTheorems`: the extensionality theorems in force for the type `alpha`, the one to be tried first first.
+    pub(super) fn ext_theorems_of(&mut self, alpha: crate::expr::Expr) -> R<Vec<crate::name::Name>> {
+        // `getExtTheorems`: the matches of the type among the theorems in force (global ones, scoped ones of the
+        // active namespaces, then the scope's local ones, as `extExtension`'s state adds them), stably sorted by
+        // priority, reversed, without the erased ones.
+        let scope = &self.scope;
+        let info = self.m.info();
+        let mut global: Vec<&(crate::info::ExtEntry, u32)> = info.ext_theorems.iter()
+            .filter(|(e, _)| e.scope.is_none_or(|ns| scope.active.contains(&ns))).collect();
+        info.entry_rank.sort(&mut global, |&&(_, m)| m);
+        let theorems: Vec<(crate::name::Name, u32, &[crate::meta::discr::Key])> = global.into_iter().map(|(e, _)| e)
+            .chain(scope.local_ext.iter())
+            .filter(|e| !scope.ext_erased(e.name))
+            .map(|e| (e.name, e.prio, e.keys.as_slice())).collect();
+        let mut trie = crate::meta::discr::Trie::new();
+        for (i, &(_, _, keys)) in theorems.iter().enumerate() {
+            trie.insert(keys, i as u32);
+        }
+        let theorems: Vec<(crate::name::Name, u32)> = theorems.into_iter().map(|(n, p, _)| (n, p)).collect();
+        let mut cands: Vec<u32> = self.m.dt_get_match_with_extra(&trie, alpha)?.into_iter().filter(|&(_, extra)| extra == 0).map(|(i, _)| i).collect();
+        cands.sort_by_key(|&i| theorems[i as usize].1);
+        cands.reverse();
+        Ok(cands.into_iter().map(|i| theorems[i as usize].0).collect())
     }
 }

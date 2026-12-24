@@ -659,7 +659,7 @@ impl<C: Core> Elab<C> {
         Ok(SymRes::step(r, h))
     }
 
-    pub(super) fn mk_str_lit(&mut self, s: &str) -> Expr {
+    pub(in crate::elab) fn mk_str_lit(&mut self, s: &str) -> Expr {
         let i = self.m.st().ex.strs.intern(s.into());
         self.m.st().mk(E::Str(i))
     }

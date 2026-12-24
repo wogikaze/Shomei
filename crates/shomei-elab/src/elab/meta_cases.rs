@@ -47,10 +47,10 @@ pub(super) struct CasesSubgoal {
 }
 
 /// Lean's `GeneralizeIndicesSubgoal`.
-struct GeneralizeIndices {
-    g: u32,
-    indices: Vec<u32>,
-    fvar: u32,
+pub(super) struct GeneralizeIndices {
+    pub(super) g: u32,
+    pub(super) indices: Vec<u32>,
+    pub(super) fvar: u32,
     num_eqs: usize,
 }
 
@@ -483,12 +483,19 @@ impl<C: Core> Elab<C> {
     /// Lean's `generalizeIndices`: `Ctx, j' : J, h' : I A j' ⊢ j = j' → x = h' → T`, the indices and `x`
     /// generalized with their equations.
     fn generalize_indices(&mut self, g: u32, x: u32) -> R<GeneralizeIndices> {
-        let target = self.goal_type(g);
+        self.goal_type(g);
         let lctx = self.m.lctx();
         let var_name = self.m.local_name(lctx, x);
         let e = self.m.st().fvar(x);
         let ty = self.m.fdecl(x).ty;
         let ty = self.m.whnf(ty)?;
+        self.generalize_indices_of(g, e, ty, var_name)
+    }
+
+    /// Lean's `generalizeIndices'`: the same of the term `e`, of the type `ty` in weak head normal form.
+    pub(super) fn generalize_indices_of(&mut self, g: u32, e: Expr, ty: Expr, var_name: Name) -> R<GeneralizeIndices> {
+        let target = self.goal_type(g);
+        let lctx = self.m.lctx();
         let (f, args) = self.m.st_ref().app_args(ty);
         let args = args.to_vec();
         let Some(Kind::Induct { nparams, nindices, .. }) = self.m.st_ref().head_const(ty).and_then(|c| self.m.const_kind(c)).cloned() else {

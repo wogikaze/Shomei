@@ -539,9 +539,9 @@ impl Info {
                 self.congr_kinds.insert(*name, kinds);
             }
             Record::FunIndInfo { .. } | Record::Macro { .. }
-            | Record::TermElab { .. } | Record::DeprecatedArg { .. } | Record::GrindSymbolPrio { .. } | Record::GrindEmatch { .. }
-            | Record::GrindExt { .. } | Record::GrindCases { .. } | Record::GrindInj { .. } | Record::GrindFunCC { .. }
-            | Record::DeclRanges { .. } => {}
+            | Record::TermElab { .. } | Record::DeprecatedArg { .. } | Record::DeclRanges { .. } => {}
+            Record::GrindSymbolPrio { .. } | Record::GrindEmatch { .. } | Record::GrindExt { .. } | Record::GrindCases { .. }
+            | Record::GrindInj { .. } | Record::GrindFunCC { .. } => self.grind.push(names, r, module),
         }
     }
 }
@@ -1197,6 +1197,7 @@ impl Clone for Info {
             inst_restage_delta: None,
             simprocs: self.simprocs.clone(),
             lib_entries: self.lib_entries.clone(),
+            grind: self.grind.clone(),
             red: self.red.clone(),
             instances: self.instances.clone(),
             instance_records: self.instance_records,

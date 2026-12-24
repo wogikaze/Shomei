@@ -17,3 +17,4 @@ import MTac.Goals
 import MTac.Linear
 import MTac.GRewrite
 import MTac.Aesop
+import MTac.Grind

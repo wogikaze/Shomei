@@ -35,6 +35,7 @@ pub mod ext;
 pub mod ext_attr;
 pub mod goal;
 mod location;
+mod grind;
 pub mod grind_attr;
 pub mod hygiene;
 pub mod induction;
@@ -764,6 +765,10 @@ pub struct Elab<C: Core> {
     /// The auxiliary lemmas the module made before the current declaration (Lean's module-local `auxLemmasExt`),
     /// from the corpus line, then the current declaration's.
     pub module_aux_lemmas: ModuleList<AuxLemma>,
+    /// Whether the file erased an attribute whose set the native tactics still see: Lean's tactics may now do less.
+    attr_erased: bool,
+    /// The states of `grind`'s attributes that runs started from, by what they are made of.
+    grind_bases: rustc_hash::FxHashMap<u64, grind::store::Base>,
     /// The structural and well-founded recursive definitions the file made (Lean's `Structural.eqnInfoExt` and
     /// `WF.eqnInfoExt`), under each function of their clique.
     pub(in crate::elab) rec_eqn_infos: rustc_hash::FxHashMap<Name, std::rc::Rc<predef::fun_ind::RecEqnInfo>>,
@@ -1190,6 +1195,8 @@ impl<C: Core> Elab<C> {
             module_macros: LocalEntries::default(),
             macro_seq: 0,
             module_aux_lemmas: ModuleList::new(&module_marks, ListKind::Lemmas),
+            attr_erased: false,
+            grind_bases: rustc_hash::FxHashMap::default(),
             module_marks,
             rec_eqn_infos: Default::default(),
             pf_eqn_infos: Default::default(),

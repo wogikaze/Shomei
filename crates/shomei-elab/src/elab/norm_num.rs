@@ -8,7 +8,7 @@
 
 mod big_ops;
 mod extensions;
-mod result;
+pub(super) mod result;
 
 use super::Elab;
 use super::lean_meta::unsupported;

@@ -311,6 +311,8 @@ pub(super) enum ToolStep {
 /// What `simp` rewrites with, and its state during one call.
 #[derive(Clone)]
 pub struct SimpCtx {
+    /// `grind`'s normalizer (its simprocs and discharger), and the names and settings it runs with.
+    pub(super) grind: Option<std::rc::Rc<(super::grind::names::GNames, super::sym::SymState)>>,
     /// Simp sets, in order (`@[simp]` first unless `only`).
     pub sets: Vec<Name>,
     /// The call's first theorem set's simp set (Lean's `thmsArray[0]`, which also holds the arguments): `@[simp]`
@@ -508,6 +510,7 @@ impl SimpCtx {
 
     pub fn new(sets: Vec<Name>, cfg: SimpCfg) -> SimpCtx {
         SimpCtx {
+            grind: None,
             sets,
             base: None,
             only_base: false,
@@ -968,7 +971,7 @@ impl<C: Core> Elab<C> {
 
     /// Lean's `==` on `Expr` (`Expr.eqv`): equal up to binder names and annotations, invariant across
     /// mid-declaration promotion of closed terms to persistent storage.
-    fn eqv(&mut self, ctx: &mut SimpCtx, a: Expr, b: Expr) -> bool {
+    pub(super) fn eqv(&mut self, ctx: &mut SimpCtx, a: Expr, b: Expr) -> bool {
         let st = self.m.st_ref();
         a == b || ctx.alpha_keys.key(st, a) == ctx.alpha_keys.key(st, b)
     }
@@ -1226,7 +1229,7 @@ impl<C: Core> Elab<C> {
 
     /// Lean's `simpMatchDiscrs?`: the matcher application with each discriminant simplified, or `dsimp`ed when later
     /// arguments depend on it; none when no discriminant changes.
-    fn simp_match_discrs(&mut self, ctx: &mut SimpCtx, mi: &crate::info::MatcherInfo, e: Expr) -> R<Option<SRes>> {
+    pub(super) fn simp_match_discrs(&mut self, ctx: &mut SimpCtx, mi: &crate::info::MatcherInfo, e: Expr) -> R<Option<SRes>> {
         let (head, args) = self.m.st_ref().app_args(e);
         let args = args.to_vec();
         let prefix = mi.num_params as usize + 1;
@@ -3754,6 +3757,21 @@ impl<C: Core> Elab<C> {
         if let Some(h) = ctx.lean_disch.clone() {
             return self.lean_meta_discharge(&h, ctx, ty);
         }
+        if ctx.grind.is_some() {
+            // `grind`'s `discharge?`.
+            let ty = self.cleanup_annotations(ty);
+            let r = self.simp(ctx, ty)?;
+            if let Some(p) = self.discharge_rfl(&ctx.cfg.clone(), r.expr)? {
+                let e = r.expr;
+                let h = self.get_proof(r)?;
+                return Ok(Some(self.mk_const_app("Eq.mpr", &[crate::level::LevelStore::ZERO], &[ty, e, h, p])));
+            }
+            if !self.is_true(r.expr) {
+                return Ok(None);
+            }
+            let proof = self.get_proof(r)?;
+            return Ok(Some(self.mk_of_eq_true(proof)?));
+        }
         // `dischargeGround`.
         if ctx.seval || matches!(ctx.tool, ToolStep::NormNum(_)) {
             let r = self.simp(ctx, ty)?;
@@ -4488,6 +4506,11 @@ impl<C: Core> Elab<C> {
     /// and `dreduceDIte`, which take the branch of a conditional whose condition `simp` settles and whose instance
     /// evaluates to the same.
     fn native_dsimproc_pre(&mut self, ctx: &mut SimpCtx, e: Expr) -> R<Option<Step>> {
+        if ctx.grind.is_some()
+            && let Some(r) = self.grind_dsimproc_pre(ctx, e)?
+        {
+            return Ok(Some(r));
+        }
         let (f, args) = {
             let (f, args) = self.m.st_ref().app_args(e);
             (f, args.to_vec())
@@ -4529,6 +4552,12 @@ impl<C: Core> Elab<C> {
 
     /// The default simprocs leap-elab implements, by Lean's names.
     fn simproc(&mut self, ctx: &mut SimpCtx, e: Expr, post: bool) -> R<Option<Step>> {
+        if ctx.grind.is_some() {
+            let r = if post { self.grind_simproc_post(ctx, e)? } else { self.grind_simproc_pre(ctx, e)? };
+            if r.is_some() {
+                return Ok(r);
+            }
+        }
         let (f, args) = self.m.st_ref().app_args(e);
         let Some(c) = self.m.st_ref().const_name(f) else { return Ok(None) };
         let (ite, dite) = (self.m.k().ite, self.m.k().dite);

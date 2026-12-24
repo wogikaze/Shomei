@@ -1,0 +1,96 @@
+//! The constants `grind` looks for, interned once per run.
+#![forbid(unsafe_code)]
+use crate::name::{Name, Names};
+
+macro_rules! grind_names {
+    ($($field:ident = $s:literal),* $(,)?) => {
+        #[derive(Clone, Copy, Debug)]
+        pub(in crate::elab) struct GNames { $(pub $field: Name),* }
+        impl GNames {
+            pub fn new(names: &mut Names) -> GNames {
+                GNames { $($field: names.of($s)),* }
+            }
+        }
+    };
+}
+
+grind_names! {
+    nested_proof = "Lean.Grind.nestedProof",
+    nested_decidable = "Lean.Grind.nestedDecidable",
+    match_cond = "Lean.Grind.MatchCond",
+    pre_match_cond = "Lean.Grind.PreMatchCond",
+    eq_match = "Lean.Grind.EqMatch",
+    simp_match_discrs_only = "Lean.Grind.simpMatchDiscrsOnly",
+    heq = "HEq",
+    not = "Not",
+    and = "And",
+    or = "Or",
+    iff = "Iff",
+    exists = "Exists",
+    true_ = "True",
+    false_ = "False",
+    beq = "BEq.beq",
+    bool_ = "Bool",
+    band = "Bool.and",
+    bor = "Bool.or",
+    bnot = "Bool.not",
+    decide = "Decidable.decide",
+    decidable = "Decidable",
+    ite = "ite",
+    dite = "dite",
+    cond = "cond",
+    subtype = "Subtype",
+    cast = "cast",
+    eq_rec = "Eq.rec",
+    eq_ndrec = "Eq.ndrec",
+    eq_rec_on = "Eq.recOn",
+    injective = "Function.Injective",
+    char_to_nat = "Char.toNat",
+    char_val = "Char.val",
+    char_of_nat = "Char.ofNat",
+    of_nat = "OfNat.ofNat",
+    nat = "Nat",
+    int = "Int",
+    bitvec = "BitVec",
+    bitvec_of_nat = "BitVec.ofNat",
+    bitvec_of_nat_lt = "BitVec.ofNatLT",
+    fin = "Fin",
+    fin_of_nat = "Fin.ofNat",
+    list = "List",
+    ordering = "Ordering",
+    le = "LE.le",
+    lt = "LT.lt",
+    dvd = "Dvd.dvd",
+    hadd = "HAdd.hAdd",
+    hsub = "HSub.hSub",
+    hmul = "HMul.hMul",
+    hdiv = "HDiv.hDiv",
+    hmod = "HMod.hMod",
+    hpow = "HPow.hPow",
+    nat_zero = "Nat.zero",
+    nat_succ = "Nat.succ",
+    inst_of_nat_nat = "instOfNatNat",
+    inst_of_nat_int = "instOfNat",
+    neg = "Neg.neg",
+    int_neg_nat = "Int.instNegInt",
+    int_to_nat = "Int.toNat",
+    int_nat_abs = "Int.natAbs",
+    nat_cast = "NatCast.natCast",
+    nat_cast2 = "Nat.cast",
+    int_cast = "IntCast.intCast",
+    inst_nat_cast_int = "instNatCastInt",
+    inv = "Inv.inv",
+    unit = "Unit",
+    empty = "Empty",
+    nonempty = "Nonempty",
+    rat = "Rat",
+    offset = "Lean.Grind.offset",
+    gen_pattern = "Lean.Grind.genPattern",
+    gen_heq_pattern = "Lean.Grind.genHEqPattern",
+    eq_bwd_pattern = "Lean.Grind.eqBwdPattern",
+    already_norm = "Lean.Grind.alreadyNorm",
+    eq_mp = "Eq.mp",
+    false_elim = "False.elim",
+    false_cases = "False.casesOn",
+    id = "id",
+}

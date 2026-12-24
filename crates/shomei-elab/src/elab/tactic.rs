@@ -510,6 +510,9 @@ impl<C: Core> Elab<C> {
         if k == kk.tactic_exact {
             return self.tac_exact(&stx.arg(1), goals);
         }
+        if self.attr_erased {
+            return Err(crate::elab::lean_meta::unsupported("a tactic after an attribute of Lean code was erased"));
+        }
         if k == kk.tactic_open {
             return self.with_open(&stx.arg(1), |me| me.eval_tactic(&stx.arg(3), goals));
         }
@@ -992,6 +995,9 @@ impl<C: Core> Elab<C> {
         }
         if (k == self.k.tactic_grind && !self.m.opts().terminal_tactics_as_sorry) || k == self.k.tactic_grind_trace {
             self.realize_grind_param_eqns(&stx.arg(3))?;
+        }
+        if [self.k.tactic_grind, self.k.tactic_lia, self.k.tactic_grobner, self.k.tactic_grind_linarith, self.k.tactic_grind_order].contains(&k) {
+            return self.tac_grind(stx, goals);
         }
         // No native handler: Lean's handlers of the kind (`eval_tactic_core`).
         self.native_tactic_unhandled = true;
