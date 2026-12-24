@@ -17,7 +17,8 @@ pub(in crate::elab) struct AtomConfig {
     pub contextual: bool,
     /// `ifUnchanged := .error` (`ring_nf` alone has a choice).
     pub error_if_unchanged: bool,
-    /// `mode := .raw`: the result as the evaluation leaves it.
+    /// `mode := .raw`: the result as the evaluation leaves it.  Only `abel_nf`'s: that of `ring_nf` shows instances
+    /// that Shomei's evaluation reaches by other ways than Mathlib's.
     pub raw: bool,
 }
 
@@ -43,7 +44,7 @@ impl<C: Core> Elab<C> {
                     ("red", "instances") => out.red = Transparency::Instances,
                     ("ifUnchanged", "error") if ring => out.error_if_unchanged = true,
                     ("ifUnchanged", "silent" | "warning") if ring => out.error_if_unchanged = false,
-                    ("mode", "raw") => out.raw = true,
+                    ("mode", "raw") if !ring => out.raw = true,
                     ("mode", "SOP") if ring => out.raw = false,
                     ("mode", "term") if !ring => out.raw = false,
                     _ => return Err(unsupported(format!("a setting of `{of}` that is not read here"))),

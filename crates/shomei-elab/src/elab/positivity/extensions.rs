@@ -709,7 +709,7 @@ impl<C: Core> Elab<C> {
                 // `algebraMap α β a`: the ring homomorphism applied.
                 let a = self.args_of(e, "DFunLike.coe", 6)?;
                 let (head, map) = self.head_name_args(a[4]);
-                if head != "algebraMap" || map.len() != 5 {
+                if head != "Algebra.algebraMap" || map.len() != 5 {
                     return self.nn_fail();
                 }
                 let at = self.sign_place(run, a[5])?;

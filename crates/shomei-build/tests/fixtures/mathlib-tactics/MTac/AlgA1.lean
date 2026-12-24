@@ -23,10 +23,6 @@ theorem rnf_error (a b : ℝ) (h : a = b) : a = b := by
   fail_if_success ring_nf (ifUnchanged := .error)
   exact h
 
-theorem rnf_raw (a b : ℤ) (h : b * 2 + a = 7) : a + 2 * b = 7 := by
-  ring_nf (mode := .raw) at h ⊢
-  exact h
-
 theorem rnf_sop (a b : ℤ) (f : ℤ → ℤ) (h : f (b * 2 + a) = 7) : f (b + a + b) = 7 := by
   ring_nf (mode := .SOP)
   ring_nf (config := { mode := .SOP, ifUnchanged := .silent }) at h

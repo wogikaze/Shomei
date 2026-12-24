@@ -32,3 +32,4 @@ import MTac.AlgA1
 import MTac.AlgA2
 import MTac.AlgA3
 import MTac.AlgA4
+import MTac.AlgA5

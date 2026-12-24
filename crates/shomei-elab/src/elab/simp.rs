@@ -5055,12 +5055,20 @@ impl<C: Core> Elab<C> {
         self.m.restore(s);
         let ps = ps?;
         let plain = !inv && eq?;
-        // A theorem's type carries its no_index annotations. Compute its path in the current
-        // environment, including reducibility attributes installed after the theorem was declared.
+        // The path is computed in the current environment, including reducibility attributes installed after the
+        // theorem was declared.  The type of a library's theorem has lost its `no_index` annotations, though (the
+        // kernel export drops them): for one that had any the host recorded the keys.
+        let recorded = self.m.info().no_index_keys.get(&(c, inv));
+        if recorded.as_ref().is_some_and(|keys| keys.len() != ps.len()) {
+            return Err(super::lean_meta::unsupported("a theorem with `no_index` whose keys were recorded otherwise"));
+        }
         let mut out = Vec::new();
         for i in 0..ps.len() {
             let proof = if plain { LocalProof::Const(c) } else { LocalProof::ConstPre(c, i as u32, inv) };
-            if let Some((keys, perm)) = self.local_proof_keys_val(proof)? {
+            if let Some((mut keys, perm)) = self.local_proof_keys_val(proof)? {
+                if let Some(recorded) = &recorded {
+                    keys.clone_from(&recorded[i]);
+                }
                 out.push((proof, keys, perm));
             }
         }
