@@ -343,7 +343,7 @@ fn env_command(args: &Args, sub: &[String]) -> Result<u8, Failure> {
                 timeout,
                 threads: args.jobs.unwrap_or_else(shomei_build::read::default_threads),
             };
-            let report = build_pack(host, workspace, &roots, &pack_file, &options)?;
+            let report = shomei_build::elab_data::making(&pack_file, || build_pack(host, workspace, &roots, &pack_file, &options))?;
             println!("{}", pack_file.display());
             eprintln!(
                 "pack {}: {} modules, {} constants, {} instances, {} simp entries, {:.1} MiB, {}",

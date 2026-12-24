@@ -914,16 +914,18 @@ fn check_on_this_thread(host: &Host, workspace: &Workspace, options: &ProjectOpt
     let location = locate(workspace, &roots)?;
     // Its data for the elaborator, too, are those of this version (without them every module would be the host's).
     let elaborates = options.stages && host.kind == shomei_host::HostKind::Lean;
-    let usable = |p: &Pack| is_current(&p.info) && (!elaborates || crate::elab_data::is_present(&location.pack, &p.info));
-    let found = match &options.pack {
-        Some(path) => Some(open(path)?),
-        // One that cannot be read (another version's format) is as good as none.
-        None if location.pack.is_file() => open(&location.pack).ok().filter(usable),
-        None => None,
+    let with_data = |path: &Path, pack: Pack| -> Result<(Pack, Option<shomei_elab::info::Info>)> {
+        let data = (elaborates && crate::elab_data::is_present(path, &pack.info)).then(|| crate::elab_data::open(path, &pack.info)).transpose()?;
+        Ok((pack, data))
     };
-    let pack = match found {
-        Some(pack) => pack,
-        None => {
+    // One that cannot be read (another version's format) is as good as none.
+    let find = || {
+        let pack = location.pack.is_file().then(|| open(&location.pack).ok()).flatten().filter(|p| is_current(&p.info))?;
+        with_data(&location.pack, pack).ok().filter(|(_, data)| !elaborates || data.is_some())
+    };
+    let (pack, base_info) = match &options.pack {
+        Some(path) => with_data(path, open(path)?)?,
+        None => crate::elab_data::found_or_made(&location.pack, find, || {
             build(&mut meter, &mut host_time)?;
             let pack_options = PackOptions {
                 exports: options.pack_options.exports.clone().or_else(|| Some(location.exports.clone())),
@@ -931,8 +933,8 @@ fn check_on_this_thread(host: &Host, workspace: &Workspace, options: &ProjectOpt
             };
             build_pack(host, workspace, &roots, &location.pack, &pack_options)?;
             meter.lap("pack: build");
-            open(&location.pack)?
-        }
+            with_data(&location.pack, open(&location.pack)?)
+        })?,
     };
     meter.lap("pack: open");
 
@@ -985,14 +987,9 @@ fn check_on_this_thread(host: &Host, workspace: &Workspace, options: &ProjectOpt
         std::fs::write(&note, &fingerprint).map_err(|e| HostError(format!("{}: {e}", note.display())))?;
         meter.lap("host: export");
     }
-    let pack_path = options.pack.clone().unwrap_or_else(|| location.pack.clone());
     // With the official Lean as the host, and a pack that carries what elaboration needs, a module goes through
     // the stages below the module's: Shomei elaborates what it can itself.
-    let staged = options.stages && host.kind == shomei_host::HostKind::Lean && crate::elab_data::is_present(&pack_path, &pack.info);
-    let base_info = match staged {
-        true => Some(crate::elab_data::open(&pack_path, &pack.info)?),
-        false => None,
-    };
+    let staged = base_info.is_some();
     let Pack { env, info: pack_info, parser, macros, .. } = pack;
     let env = Arc::new(env);
     let store = &env.store;
