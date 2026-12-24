@@ -14,10 +14,11 @@
 use crate::project::{ProjectOptions, check_project, project_modules};
 use crate::statements::lean_options;
 use rustc_hash::FxHashMap;
+use sha2::{Digest, Sha256};
 use shomei_host::{Host, HostError, Workspace};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 type Result<T> = std::result::Result<T, HostError>;
 
@@ -286,6 +287,78 @@ pub fn mutate(module: &str, text: &str, round: u64) -> (String, Vec<Mutant>) {
     (out.join("\n"), mutants)
 }
 
+fn verdicts_key(workspace: &Workspace, module: &str, text: &str, options: &[(String, String)]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(shomei_host::tool::verdicts_version_id().as_bytes());
+    hasher.update(module.as_bytes());
+    hasher.update([0]);
+    hasher.update(text.as_bytes());
+    for (name, value) in options {
+        hasher.update(format!("\0{name}={value}").as_bytes());
+    }
+    for name in ["lean-toolchain", "lakefile.toml", "lakefile.lean", "lake-manifest.json"] {
+        if let Ok(bytes) = std::fs::read(workspace.root.join(name)) {
+            hasher.update(name.as_bytes());
+            hasher.update([0]);
+            hasher.update(&bytes);
+        }
+    }
+    hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn parse_verdicts(listed: &str) -> Vec<(usize, String)> {
+    listed.lines().filter_map(|l| {
+        let mut parts = l.splitn(3, ' ');
+        let line = parts.next()?.parse::<usize>().ok()?;
+        Some((line, parts.nth(1).unwrap_or_default().to_string()))
+    }).collect()
+}
+
+fn write_cache(path: &Path, text: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| HostError(format!("{}: {e}", parent.display())))?;
+    }
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("verdicts");
+    let temp = path.with_file_name(format!(".{name}.{}.{next}.tmp", std::process::id()));
+    std::fs::write(&temp, text).map_err(|e| HostError(format!("{}: {e}", temp.display())))?;
+    std::fs::rename(&temp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&temp);
+        HostError(format!("{}: {e}", path.display()))
+    })
+}
+
+/// The lines of the errors the official Lean finds in the changed file `text` of `module`, cached under the
+/// project's `.lake/shomei/verdicts` by the source, options, configuration and the program that judged it.
+fn host_verdicts(
+    host: &Host,
+    workspace: &Workspace,
+    module: &str,
+    text: &str,
+    options: &[(String, String)],
+    scratch: &Path,
+    timeout: Duration,
+) -> Result<Vec<(usize, String)>> {
+    let key = verdicts_key(workspace, module, text, options);
+    let cache = workspace.root.join(".lake/shomei/verdicts").join(format!("{key}.errors"));
+    if let Ok(listed) = std::fs::read_to_string(&cache) {
+        return Ok(parse_verdicts(&listed));
+    }
+    let file = scratch.join(format!("{module}.{key}.lean"));
+    let out = scratch.join(format!("{module}.{key}.errors"));
+    let listed = (|| -> Result<String> {
+        std::fs::write(&file, text).map_err(|e| HostError(format!("{}: {e}", file.display())))?;
+        host.export_verdicts(workspace, &file, module, options, &out, timeout)?;
+        std::fs::read_to_string(&out).map_err(|e| HostError(format!("{}: {e}", out.display())))
+    })();
+    let _ = std::fs::remove_file(&file);
+    let _ = std::fs::remove_file(&out);
+    let listed = listed?;
+    write_cache(&cache, &listed)?;
+    Ok(parse_verdicts(&listed))
+}
+
 /// Judge `rounds` rounds of changed proofs of the project at `workspace`: the official Lean each changed file,
 /// Shomei the project with the changed texts in the places of its sources.  `jobs`: files Lean judges at once.
 pub fn check_mutations(host: &Host, workspace: &Workspace, options: &ProjectOptions, rounds: usize, jobs: usize) -> Result<MutationReport> {
@@ -316,21 +389,8 @@ pub fn check_mutations(host: &Host, workspace: &Workspace, options: &ProjectOpti
                     loop {
                         let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let Some((module, text, _, _)) = changed.get(i) else { break };
-                        let file = scratch.join(format!("{module}.{round}.lean"));
-                        let out = scratch.join(format!("{module}.{round}.errors"));
-                        let judged = std::fs::write(&file, text)
-                            .map_err(|e| HostError(format!("{}: {e}", file.display())))
-                            .and_then(|()| host.export_verdicts(workspace, &file, module, &lean_options(workspace, module), &out, options.timeout))
-                            .and_then(|()| std::fs::read_to_string(&out).map_err(|e| HostError(format!("{}: {e}", out.display()))))
-                            .map(|listed| {
-                                listed.lines().filter_map(|l| {
-                                    let mut parts = l.splitn(3, ' ');
-                                    let line = parts.next()?.parse::<usize>().ok()?;
-                                    Some((line, parts.nth(1).unwrap_or_default().to_string()))
-                                }).collect()
-                            });
-                        let _ = std::fs::remove_file(&file);
-                        let _ = std::fs::remove_file(&out);
+                        let lean = lean_options(workspace, module);
+                        let judged = host_verdicts(host, workspace, module, text, &lean, &scratch, options.timeout);
                         errors.lock().unwrap().insert(module.clone(), judged);
                     }
                 });

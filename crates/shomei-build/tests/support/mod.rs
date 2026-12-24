@@ -10,7 +10,7 @@ use std::{
 
 /// The repository root, from this crate.
 pub fn repository() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap()
 }
 
 /// The project directory of a gate fixture, under the repository's `.cache/gates`.
@@ -25,15 +25,28 @@ pub fn cache_dir(name: &str) -> PathBuf {
 }
 
 /// Copy the files of `from` into `to`, leaving an unchanged file's timestamp alone (so Lake does not build it
-/// again), and leaving everything else in `to` (`.lake`, the host's files) as it is.
-pub fn sync_dir(from: &Path, to: &Path) {
+/// again), and keeping `keep` at the top level of `to` (`.lake`, the host's files and build state).
+fn sync_tree(from: &Path, to: &Path, keep: &[&str]) {
     fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(to).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        if name.to_str().is_some_and(|n| keep.contains(&n)) || from.join(&name).exists() {
+            continue;
+        }
+        let target = entry.path();
+        if entry.file_type().unwrap().is_dir() {
+            fs::remove_dir_all(&target).unwrap();
+        } else {
+            fs::remove_file(&target).unwrap();
+        }
+    }
     for entry in fs::read_dir(from).unwrap() {
         let entry = entry.unwrap();
         let source = entry.path();
         let target = to.join(entry.file_name());
         if entry.file_type().unwrap().is_dir() {
-            sync_dir(&source, &target);
+            sync_tree(&source, &target, &[]);
         } else {
             let bytes = fs::read(&source).unwrap();
             if fs::read(&target).ok().as_deref() != Some(bytes.as_slice()) {
@@ -44,8 +57,9 @@ pub fn sync_dir(from: &Path, to: &Path) {
 }
 
 /// The persistent project of a fixture under `crates/shomei-build/tests/fixtures`, under `.cache/gates/<name>`.
+/// Files the fixture no longer has are removed; `.lake` is kept.
 pub fn fixture(name: &str, fixture: &str) -> PathBuf {
     let dir = cache_dir(name);
-    sync_dir(&repository().join(fixture), &dir);
+    sync_tree(&repository().join(fixture), &dir, &[".lake"]);
     dir
 }
