@@ -230,6 +230,18 @@ impl Status {
     }
 }
 
+/// What a proof Shomei made costs.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ProofCost {
+    /// The time the proof took to make.
+    pub making: Duration,
+    /// The time the kernel took for it, with the declarations the proof made for itself.
+    pub kernel: Duration,
+    /// The number of distinct terms in it, with those declarations, and in the host's proof with its own.
+    pub size: usize,
+    pub host_size: usize,
+}
+
 /// One declaration unit of the project.
 #[derive(Clone, Debug)]
 pub struct DeclRecord {
@@ -247,6 +259,9 @@ pub struct DeclRecord {
     pub kernel_time: Duration,
     /// The time Shomei took to elaborate what it made of the declaration.
     pub elab_time: Duration,
+    /// What the proof Shomei made costs, for a theorem of its own processed in this run (`kernel_time` is the
+    /// time of what the environment gets, which is the host's declaration).
+    pub proof_cost: Option<ProofCost>,
     /// The parts its proof was taken into ([`ProjectOptions::parts`]).
     pub parts: Vec<crate::parts::PartRecord>,
 }

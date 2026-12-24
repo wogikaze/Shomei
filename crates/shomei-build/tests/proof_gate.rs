@@ -14,6 +14,8 @@ use std::{
     time::Duration,
 };
 
+mod support;
+
 const TIMEOUT: Duration = Duration::from_secs(4 * 3600);
 
 fn required() -> bool {
@@ -71,8 +73,10 @@ fn census(what: &str, report: &ProjectReport) -> (usize, usize) {
         match decl.origin.name() {
             "own" => {
                 own += 1;
-                kernel += decl.kernel_time;
-                making += decl.elab_time;
+                if let Some(cost) = decl.proof_cost {
+                    kernel += cost.kernel;
+                    making += cost.making;
+                }
             }
             "proofBody" => {
                 host += 1;
@@ -89,7 +93,7 @@ fn census(what: &str, report: &ProjectReport) -> (usize, usize) {
         100.0 * own as f64 / (own + host).max(1) as f64
     );
     println!(
-        "[proofs] {what}: the kernel checks its own theorems in {:.1} s of processor time; making them takes {:.1} s",
+        "[proofs] {what}: the kernel checks the proofs Shomei made in {:.2} s; making them takes {:.2} s",
         kernel.as_secs_f64(),
         making.as_secs_f64()
     );
@@ -112,6 +116,7 @@ fn census(what: &str, report: &ProjectReport) -> (usize, usize) {
 fn the_proofs_of_the_corpora() {
     let Some(host) = host() else { return };
     let (mut own, mut other) = (0, 0);
+    let mut over_budget = Vec::new();
     for name in corpora() {
         let dir = corpora_dir().join(&name);
         if !dir.is_dir() {
@@ -120,12 +125,17 @@ fn the_proofs_of_the_corpora() {
             continue;
         }
         let ws = Workspace::resolve(&dir, &host.lean).unwrap();
-        let targets = std::env::var("SHOMEI_ONLY").map(|v| v.split(',').map(str::to_string).collect()).unwrap_or_default();
-        let options = ProjectOptions { allow_compiler_trust: true, pack_roots: pack_roots(&dir), timeout: TIMEOUT, reuse_modules: false, targets, ..ProjectOptions::default() };
+        let targets: Vec<String> = std::env::var("SHOMEI_ONLY").map(|v| v.split(',').map(str::to_string).collect()).unwrap_or_default();
+        let options = ProjectOptions { allow_compiler_trust: true, pack_roots: pack_roots(&dir), timeout: TIMEOUT, reuse_modules: false, targets: targets.clone(), ..ProjectOptions::default() };
         let report = check_project(&host, &ws, &options).unwrap();
         let totals = report.totals();
         println!("[proofs] {name}:\n{}", report.summary());
         let (o, h) = census(&name, &report);
+        let over = support::show_costs("proofs", &shomei_build::costs::by_procedure(&ws, &targets, &report).unwrap());
+        for what in &over {
+            println!("[proofs] {name}: OVER THE BUDGET {what}");
+        }
+        over_budget.extend(over);
         own += o;
         other += h;
         // For finding out why the kernel turns down a proof Shomei made: the environment with the theorems as
@@ -138,5 +148,6 @@ fn the_proofs_of_the_corpora() {
         assert!(report.discrepancies.is_empty(), "the kernel turned down a proof Shomei made, or a statement is not the host's");
         assert_eq!(totals.failed, 0, "{:?}", report.problems().iter().take(5).collect::<Vec<_>>());
     }
+    assert!(over_budget.is_empty(), "{over_budget:?}");
     println!("[proofs] all: {own} of {} theorems are Shomei's own ({:.1} %)", own + other, 100.0 * own as f64 / (own + other).max(1) as f64);
 }
