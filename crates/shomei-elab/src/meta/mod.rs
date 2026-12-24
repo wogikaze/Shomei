@@ -16,6 +16,7 @@ pub(crate) mod diagnostics;
 mod diagnostic_state;
 pub mod discr;
 pub mod fvbound;
+mod inductive;
 pub mod infer;
 pub mod inst;
 pub mod kabstract;

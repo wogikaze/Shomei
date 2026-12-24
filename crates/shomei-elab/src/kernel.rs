@@ -322,12 +322,6 @@ pub mod worker {
 }
 
 impl crate::meta::Meta {
-    /// Name the binders of an inductive block's recursors as Lean's kernel names them.  The kernel makes the
-    /// recursors: without one there are none to name.
-    pub(crate) fn name_inductive_recursors(&mut self, _checked: &mut [Const]) -> Result<(), String> {
-        Err("the elaborator has no kernel".into())
-    }
-
     /// What a kernel query of the terms `roots` needs.
     pub(crate) fn kernel_inputs(&mut self, _roots: &[Expr]) -> crate::meta::R<(Vec<u32>, Vec<Name>, Vec<Const>)> {
         Err(crate::meta::Ex::error("the elaborator has no kernel"))

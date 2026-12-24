@@ -215,15 +215,9 @@ impl Meta {
         let Some(i) = self.env.index_of(n) else { return !self.st.names.is_private(n) };
         self.modules.as_ref().expect("the snapshot's modules").contains_public(i, self.visible_constants.as_ref())
     }
-    /// Add a constant the elaboration of a command made (Lean's `addDecl`), for the rest of the run: its terms are
-    /// persisted, `find` sees it at once, and with the snapshot's modules it is a constant of the current module,
-    /// which importers not seeing that module's private part see as `export` says.
-    /// Lean's `addDecl` of an inductive block (its types and constructors, `Kind::Induct`'s flags placeholders): the
-    /// kernel checks it at once, and its types with the kernel's flags, its constructors and the kernel's recursors
-    /// (their binders named as Lean's kernel names them) are added as `add_const` adds constants. Errs without a
-    /// kernel, and with the kernel's error.
-    /// The module's constants before the block are declared first, as Lean's `addDecl` has checked them at their
-    /// commands.
+    /// Lean's `addDecl` of an inductive block (its types and constructors, `Kind::Induct`'s flags placeholders): its
+    /// types with their flags, its constructors and the recursors `make_inductive` makes as Lean's kernel does are
+    /// added as `add_const` adds constants. Errs with the kernel's error for a block it would refuse on their account.
     pub fn declare_inductive(&mut self, block: &[Const], nested: NestedRecursors) -> Result<(), String> {
         let mut names = rustc_hash::FxHashSet::default();
         for c in block {
@@ -231,16 +225,7 @@ impl Meta {
                 return Err(format!("(kernel) constant has already been declared '{}'", self.st.names.display(c.name)));
             }
         }
-        self.select_kernel_branch();
-        let Some(kernel) = self.kernel.as_mut() else {
-            self.kernel_missed = true;
-            return Err("no kernel".into());
-        };
-        let before: Vec<Const> = self.kernel_pending.iter().filter_map(|&n| self.env.get(&self.st, n).cloned()).collect();
-        kernel.check(&self.st, &self.env, &before.iter().collect::<Vec<_>>())?;
-        // Raw inductive blocks take addDecl’s synchronous path and retain their kernel form in the export.
-        let mut checked = kernel.inductive(&mut self.st, &self.env, block)?;
-        self.name_inductive_recursors(&mut checked)?;
+        let checked = self.make_inductive(block)?;
         for c in checked {
             let kernel_only = nested == NestedRecursors::Kernel && matches!(c.kind, Kind::Rec { .. })
                 && !block.iter().any(|decl| matches!(decl.kind, Kind::Induct { .. })
@@ -254,6 +239,9 @@ impl Meta {
         self.kernel_pending.clear();
         Ok(())
     }
+    /// Add a constant the elaboration of a command made (Lean's `addDecl`), for the rest of the run: its terms are
+    /// persisted, `find` sees it at once, and with the snapshot's modules it is a constant of the current module,
+    /// which importers not seeing that module's private part see as `export` says.
     pub fn add_const(&mut self, c: Const, export: Exported) {
         self.add_const_inner(c, export, None);
     }
