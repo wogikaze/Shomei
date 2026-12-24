@@ -382,6 +382,7 @@ impl<C: Core> Elab<C> {
                 return err("no alternative of `first`");
             }
             "Lean.Parser.Tactic.Conv.pattern" => return self.conv_pattern(&stx.arg(1), &stx.arg(2), goals),
+            "Mathlib.Tactic.Abel.abelNFConv" => return self.conv_abel_nf(stx, goals),
             "Mathlib.Tactic.RingNF.ringNFConv" => return self.conv_ring_nf(stx, goals),
             "Mathlib.Tactic.normNumConv" => {
                 // `elabNormNumConv`: `"norm_num" cfg only? args?`.

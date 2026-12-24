@@ -670,12 +670,21 @@ impl<C: Core> Elab<C> {
                 }
             };
             let ok = match *c {
-                Cnstr::DefEq(i, _, n, e) | Cnstr::NotDefEq(i, _, n, e) => {
+                Cnstr::DefEq(i, holes, n, e) | Cnstr::NotDefEq(i, holes, n, e) => {
                     let l = lhs(self, i)?;
                     let e = self.em_subst(e, decl, us, args);
                     let depth = self.m.enter_depth();
                     let r = (|| {
                         let mut e = e;
+                        let holes: Vec<_> = {
+                            let st = self.m.st_ref();
+                            let holes = st.lv.list_get(holes).to_vec();
+                            holes.iter().filter_map(|&u| if let crate::level::LNode::Param(n) = st.lv.get(u) { Some(n) } else { None }).collect()
+                        };
+                        if !holes.is_empty() {
+                            let us: Vec<_> = holes.iter().map(|_| self.m.new_lmvar()).collect();
+                            e = self.m.st().instantiate_lparams(e, &holes, &us);
+                        }
                         for _ in 0..n {
                             let E::Lam(_, _, d, b) = self.m.st_ref().get(e) else { break };
                             let m = self.m.new_mvar(d, crate::meta::MKind::Natural);
