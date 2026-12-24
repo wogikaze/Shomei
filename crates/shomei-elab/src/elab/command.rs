@@ -2342,6 +2342,12 @@ impl<C: Core> Elab<C> {
             }
             Ok(())
         })?;
+        // `getDefaultFnForField?` and the rest look for the functions by their names.
+        for field in &mut fields {
+            field.default = self.field_default_fn(s, field.name, "_default");
+            field.inherited_default = if field.default.is_some() { None } else { self.field_default_fn(s, field.name, "_inherited_default") };
+            field.auto_param = self.field_default_fn(s, field.name, "_autoParam");
+        }
         let mut parents = Vec::new();
         for p in &state.parents {
             let proj = self.m.st().names.append_scoped(s, p.field);

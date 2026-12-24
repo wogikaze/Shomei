@@ -3,6 +3,7 @@
 //! E-matching ([`pattern`], [`ematch`]), case splits ([`search`]) and the solvers. The steps and limits
 //! are Lean's, so what this proves Lean's proves too; what is not ported is refused.
 #![forbid(unsafe_code)]
+pub(super) mod attr;
 pub(super) mod ac;
 pub(super) mod ac_proof;
 pub(super) mod arith;

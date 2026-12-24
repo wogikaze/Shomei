@@ -1,8 +1,7 @@
-//! Lean's `grind` attributes (`grind`, `grind!`, `grind?`, `grind!?`, `lia`, …; `mkGrindAttr`) in a file build. The
-//! kinds that need no E-matching pattern are native: `cases`, `ext`, `funCC`, `symbol`, and `norm` and `unfold`
-//! (grind's normalizer, a simp set). Their entries are the elaboration-data records stock writes (`TermElab.lean
-//! meta`'s `emitGrindEntries`). The pattern kinds (`=`, `.`, `→`, `←`, `intro`, a bare attribute and the rest) and
-//! `inj` (whose handler traces `grind.inj`) run Lean's own attribute code on the meta layer, which gives the records.
+//! Lean's `grind` attributes (`grind`, `grind!`, `grind?`, `grind!?`, `lia`, …; `mkGrindAttr`).  Their entries are the
+//! elaboration-data records the host writes (`emitGrindEntries`): here those of the kinds that need no E-matching
+//! pattern, `cases`, `ext`, `funCC`, `symbol`, and `norm` and `unfold` (grind's normalizer, a simp set); those with
+//! patterns are `grind/attr.rs`'s.  `inj` and local attributes are not supported.
 use super::Elab;
 use super::instances::AttrKind;
 use crate::core::Core;
@@ -21,11 +20,24 @@ impl<C: Core> Elab<C> {
         let m = if modifier.nargs() > 0 { self.text(&modifier.arg(0)) } else { String::new() };
         let toks: Vec<&str> = m.split_whitespace().collect();
         let simple = matches!(toks.as_slice(), ["cases"] | ["cases", "eager"] | ["ext"] | ["funCC"] | ["symbol", ..] | ["norm", ..] | ["unfold"]);
-        if kind == AttrKind::Local || !simple {
+        if kind == AttrKind::Local {
             return self.lean_meta_grind_attribute(decl, inst, name);
         }
         let set = self.m.st().names.str(Name::ANON, ext);
         let scope = (kind == AttrKind::Scoped).then_some(self.scope.ns);
+        if !simple {
+            let modifier = (modifier.nargs() > 0).then(|| modifier.arg(0));
+            // A constructor's `sizeOf` lemma gets its attribute before its block's constants can be realized for.
+            let barriers = self.realization_barriers.len();
+            if let Some(block) = self.realizations_off.remove(&decl) {
+                self.realization_barriers.push(block);
+            }
+            let entries = self.grind_attr_entries(set, decl, modifier.as_ref(), name.contains('!'), scope);
+            self.realization_barriers.truncate(barriers);
+            let entries = entries?;
+            entries.into_iter().for_each(|rec| self.pend_entry(rec));
+            return Ok(());
+        }
         let decl_kind = self.m.find(decl).map(|c| c.kind.clone()).ok_or_else(|| Ex::error("unknown constant"))?;
         let only_grind = |what: &str| if ext == "grind" { Ok(()) } else { err(format!("{what} must be set using the default `[grind]` attribute")) };
         let rec = match toks.as_slice() {

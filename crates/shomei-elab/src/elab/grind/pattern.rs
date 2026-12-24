@@ -24,6 +24,24 @@ pub(super) enum Kind {
 }
 
 impl Kind {
+    /// `toAttributeCore`.
+    pub fn text(self) -> &'static str {
+        match self {
+            Kind::EqLhs(true) => "= gen",
+            Kind::EqLhs(false) => "=",
+            Kind::EqRhs(true) => "=_ gen",
+            Kind::EqRhs(false) => "=_",
+            Kind::EqBwd => "←=",
+            Kind::Fwd => "→",
+            Kind::Bwd(false) => "←",
+            Kind::Bwd(true) => "← gen",
+            Kind::LeftRight => "=>",
+            Kind::RightLeft => "<=",
+            Kind::Default(false) => ".",
+            Kind::Default(true) => ". gen",
+        }
+    }
+
     pub fn gen_(self) -> bool {
         match self {
             Kind::EqLhs(g) | Kind::EqRhs(g) | Kind::Bwd(g) | Kind::Default(g) => g,
@@ -939,7 +957,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `mkEMatchTheoremAndSuggest` without its messages: the first modifier that gives a theorem.
-    pub(super) fn gr_infer_thm(&mut self, g: &mut Grind, n: Name, min_indexable: bool, is_param: bool) -> R<Thm> {
+    pub(super) fn gr_infer_thm(&mut self, g: &mut Grind, n: Name, min_indexable: bool, is_param: bool) -> R<(Kind, Thm)> {
         let proof = self.gr_proof_for(n)?;
         let eqs = [(Kind::EqLhs(false), false), (Kind::EqRhs(false), false)];
         let core = [Kind::Default(false), Kind::Bwd(false), Kind::Fwd, Kind::RightLeft, Kind::LeftRight];
@@ -958,7 +976,7 @@ impl<C: Core> Elab<C> {
                     }
                 }
                 if let [a, b] = &thms[..] {
-                    return Ok(if a.patterns == b.patterns { b.clone() } else { a.clone() });
+                    return Ok((k, if a.patterns == b.patterns { b.clone() } else { a.clone() }));
                 }
             }
             eqs.to_vec()
@@ -968,7 +986,7 @@ impl<C: Core> Elab<C> {
         for (k, min) in order {
             let r = self.gr_mk_thm_with_kind(g, Origin::Decl(n), &[], proof, k, true, min);
             if let Some(t) = crate::meta::none_on_error(r)? {
-                return Ok(t);
+                return Ok((k, t));
             }
         }
         err("invalid `grind` theorem, failed to find a usable pattern using different modifiers")

@@ -192,7 +192,7 @@ impl Run<'_> {
             Ok(d) if !d.outcome.unsupported.is_empty() => Made::Unsupported(d.outcome.unsupported.join("; ")),
             Ok(d) if !d.outcome.errors.is_empty() => Made::Failed(d.outcome.errors[0].clone()),
             Ok(d) => {
-                let differences = self.differences(d, &host, &demanded, k);
+                let differences = self.differences(d, &host, &on_demand, &demanded, k);
                 if differences.is_empty() {
                     let hosts: FxHashSet<NameId> = host.iter().map(|d| d.main_name()).collect();
                     own = d.decls.iter().flatten().filter(|d| hosts.contains(&d.main_name()) && !host.contains(d)).cloned().collect();
@@ -255,16 +255,18 @@ impl Run<'_> {
     }
 
     /// Every way in which what Shomei made of a command is not what the host made of it.
-    fn differences(&mut self, made: &Declared, host: &[&Decl], demanded: &FxHashSet<NameId>, k: usize) -> Vec<String> {
+    fn differences(&mut self, made: &Declared, host: &[&Decl], on_demand: &[&Decl], demanded: &FxHashSet<NameId>, k: usize) -> Vec<String> {
         let store = &self.work.env.store;
         let show = |n: NameId| store.names.display(n).to_string();
         let mut out = Vec::new();
-        let theorems: FxHashSet<NameId> = host.iter().copied().chain(made.decls.iter().flatten()).filter(|d| matches!(d, Decl::Thm { .. })).map(|d| d.main_name()).collect();
+        let theorems: FxHashSet<NameId> = host.iter().chain(on_demand).copied().chain(made.decls.iter().flatten()).filter(|d| matches!(d, Decl::Thm { .. })).map(|d| d.main_name()).collect();
         let env = self.work.env.clone();
         let everything = View::everything(env.module_count());
         let is_theorem = |n: NameId| theorems.contains(&n) || env.find_const(&everything, n).is_some_and(|c| ConstKind::from_index(c.row.kind) == ConstKind::Thm);
         let mut comparison = Comparison::new(store, &is_theorem);
-        let hosts: FxHashMap<NameId, &Decl> = host.iter().map(|&d| (d.main_name(), d)).collect();
+        // What the command made on demand is compared as the rest, but nothing is missing when it did not make it: the
+        // host may have made it for something later.
+        let hosts: FxHashMap<NameId, &Decl> = host.iter().chain(on_demand).map(|&d| (d.main_name(), d)).collect();
         let mut seen: FxHashSet<NameId> = FxHashSet::default();
         for decl in &made.decls {
             let decl = match decl {

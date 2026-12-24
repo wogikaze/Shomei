@@ -373,7 +373,7 @@ impl<C: Core> Elab<C> {
 
     /// Lean's own `grind` attribute `name` (`grind`, `lia` and their `?` and `!` forms) with a pattern kind applied to `decl` (`inst`, an `attrInstance`): Lean's handl.
     pub(in crate::elab) fn lean_meta_grind_attribute(&mut self, _decl: crate::name::Name, _inst: &Stx, _name: &str) -> R<()> {
-        Err(unsupported("the `grind` attribute"))
+        Err(unsupported("a local `grind` attribute"))
     }
 
     /// Lean's handler of the attribute `name`, whichever module registers it, applied to `decl` (`inst`, an `attrInstance`) through `LeapMeta.runAttribute`.

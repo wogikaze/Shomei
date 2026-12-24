@@ -29,9 +29,24 @@ pub(super) struct Params {
     facts: Vec<Expr>,
 }
 
+impl Params {
+    /// What there is without parameters: the attributes `sets`' own.
+    fn new(cfg: Config, sets: Vec<Name>, marks: Vec<Name>) -> Self {
+        Params {
+            cfg, sets, marks, cases: Vec::new(), not_cases: Vec::new(), fun_cc: Vec::new(), prios: Vec::new(), erased: Vec::new(),
+            extra: Vec::new(), extra_inj: Vec::new(), facts: Vec::new(),
+        }
+    }
+
+    /// What the patterns of a theorem of the attribute `set` are found with.
+    pub(super) fn of_attr(set: Name) -> Self {
+        Self::new(Config::default(), vec![set], vec![set])
+    }
+}
+
 /// Lean's `AttrKind`, those that a parameter may have.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Modifier {
+pub(super) enum Modifier {
     Infer,
     Pattern(Kind),
     /// `_=_`.
@@ -86,19 +101,7 @@ impl<C: Core> Elab<C> {
             _ if only => (vec![], vec![grind]),
             _ => (vec![grind], vec![grind]),
         };
-        let mut p = Params {
-            cfg,
-            sets,
-            marks,
-            cases: Vec::new(),
-            not_cases: Vec::new(),
-            fun_cc: Vec::new(),
-            prios: Vec::new(),
-            erased: Vec::new(),
-            extra: Vec::new(),
-            extra_inj: Vec::new(),
-            facts: Vec::new(),
-        };
+        let mut p = Params::new(cfg, sets, marks);
         self.grind_params(&mut p, &items, only)?;
         self.grind_close(g, p)?;
         goals.remove(0);
@@ -109,19 +112,7 @@ impl<C: Core> Elab<C> {
     #[allow(dead_code)]
     pub(in crate::elab) fn grind_goal(&mut self, g: u32) -> R<()> {
         let grind = self.m.n("grind");
-        let p = Params {
-            cfg: Config::default(),
-            sets: vec![grind],
-            marks: vec![grind],
-            cases: Vec::new(),
-            not_cases: Vec::new(),
-            fun_cc: Vec::new(),
-            prios: Vec::new(),
-            erased: Vec::new(),
-            extra: Vec::new(),
-            extra_inj: Vec::new(),
-            facts: Vec::new(),
-        };
+        let p = Params::of_attr(grind);
         self.grind_close(g, p)
     }
 
@@ -195,7 +186,7 @@ impl<C: Core> Elab<C> {
     // Parameters.
 
     /// `getAttrKindCore`.
-    fn grind_modifier(&mut self, stx: &Syntax) -> R<Modifier> {
+    pub(super) fn grind_modifier(&mut self, stx: &Syntax) -> R<Modifier> {
         let text = self.text(stx);
         let words: Vec<&str> = text.split_whitespace().collect();
         let gen_ = words.last() == Some(&"gen");
@@ -423,7 +414,7 @@ impl<C: Core> Elab<C> {
                 p.extra.push(t);
             }
             _ => {
-                let t = self.gr_infer_thm(&mut g, c, min, true)?;
+                let (_, t) = self.gr_infer_thm(&mut g, c, min, true)?;
                 p.extra.push(t);
             }
         }
@@ -513,7 +504,7 @@ impl<C: Core> Elab<C> {
     // A run.
 
     /// `mkGoalCore` of the goal `mvar`, with the attributes' state that `p` says.
-    fn grind_start(&mut self, p: &Params, mvar: u32) -> R<Grind> {
+    pub(super) fn grind_start(&mut self, p: &Params, mvar: u32) -> R<Grind> {
         let base = self.grind_base(&p.sets, &p.marks);
         let mut exts = base.0;
         if !(p.cases.is_empty() && p.not_cases.is_empty() && p.fun_cc.is_empty() && p.prios.is_empty()) {
