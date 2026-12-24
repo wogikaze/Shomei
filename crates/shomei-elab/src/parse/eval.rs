@@ -10,10 +10,10 @@ use crate::env::Kind;
 use crate::expr::{E, Expr};
 use crate::name::{Name, Names, Part};
 use rustc_hash::FxHashMap;
-use std::cell::{OnceCell, RefCell};
+use std::sync::{Mutex, OnceLock};
 use std::sync::Arc;
 
-pub type Th = Arc<RefCell<Thunk>>;
+pub type Th = Arc<Mutex<Thunk>>;
 
 pub enum Thunk {
     Val(V),
@@ -403,7 +403,7 @@ const ID_TOKENS: [(bool, &str); 6] = [
 #[derive(Default)]
 pub struct Memo {
     consts: crate::shared::LaneMap<Name, V>,
-    builtins: Arc<OnceCell<Builtins>>,
+    builtins: Arc<OnceLock<Builtins>>,
 }
 
 impl Memo {
@@ -426,23 +426,23 @@ impl<'a, 'b> Eval<'a, 'b> {
     }
 
     fn val(v: V) -> Th {
-        Arc::new(RefCell::new(Thunk::Val(v)))
+        Arc::new(Mutex::new(Thunk::Val(v)))
     }
     fn lazy(env: &Arc<Vec<Th>>, e: Expr) -> Th {
-        Arc::new(RefCell::new(Thunk::Lazy(env.clone(), e)))
+        Arc::new(Mutex::new(Thunk::Lazy(env.clone(), e)))
     }
 
     fn force(&mut self, t: &Th) -> R<V> {
-        if let Thunk::Val(v) = &*t.borrow() {
+        if let Thunk::Val(v) = &*t.lock().unwrap() {
             return Ok(v.clone());
         }
-        let st = std::mem::replace(&mut *t.borrow_mut(), Thunk::Busy);
+        let st = std::mem::replace(&mut *t.lock().unwrap(), Thunk::Busy);
         let v = match st {
             Thunk::Val(v) => v,
             Thunk::Lazy(env, e) => self.eval(&env, e)?,
             Thunk::Busy => return Err("cyclic value".into()),
         };
-        *t.borrow_mut() = Thunk::Val(v.clone());
+        *t.lock().unwrap() = Thunk::Val(v.clone());
         Ok(v)
     }
 

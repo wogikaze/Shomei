@@ -828,7 +828,7 @@ pub fn check_statements(host: &Host, workspace: &Workspace, options: &StatementO
             let lean = if own { lean_options(workspace, &module.display) } else { Vec::new() };
             // First with nothing of the host's for the file, when asked: what stands of that is kept.
             let before = match options.optimistic && judge {
-                true => Some(elaborate_with_holes(&prepared, module, &text, &parsed, &lean)?),
+                true => Some(elaborate_with_holes(&prepared.env, prepared.env.extent(), &prepared.info, module, &text, &parsed, &lean)?),
                 false => None,
             };
             let work = ModuleWork {
