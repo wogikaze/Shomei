@@ -101,9 +101,18 @@ const VERDICTS_SOURCE: &str = include_str!("../lean-goals/Verdicts.lean");
 
 /// The identifier of the goals program and of what it writes with.
 pub fn goals_version_id() -> String {
+    script_version_id(GOALS_SOURCE)
+}
+
+/// The identifier of the verdicts program and of what it writes with.
+pub fn verdicts_version_id() -> String {
+    script_version_id(VERDICTS_SOURCE)
+}
+
+fn script_version_id(source: &str) -> String {
     let mut hash = Sha256::new();
     hash.update(part_id(&["ShomeiHost/Out.lean"]).as_bytes());
-    hash.update(GOALS_SOURCE.as_bytes());
+    hash.update(source.as_bytes());
     hash.finalize().iter().take(12).map(|b| format!("{b:02x}")).collect()
 }
 
@@ -336,10 +345,7 @@ impl HostTool {
     /// Run a program of the tool's that Lean interprets (`lean --run`) on a file: `name` with the text `source`.
     #[allow(clippy::too_many_arguments)]
     fn script(&self, name: &str, source: &str, what: &str, lean_path: &[PathBuf], file: &Path, module: &str, options: &[(String, String)], out: &Path, timeout: Duration) -> Result<()> {
-        let mut hash = Sha256::new();
-        hash.update(part_id(&["ShomeiHost/Out.lean"]).as_bytes());
-        hash.update(source.as_bytes());
-        let id: String = hash.finalize().iter().take(12).map(|b| format!("{b:02x}")).collect();
+        let id = script_version_id(source);
         let dir = cache_dir()?.join("host-goals").join(id);
         let script = dir.join(format!("{name}.lean"));
         if !script.is_file() {

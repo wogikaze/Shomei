@@ -53,6 +53,7 @@ pub mod native_macros;
 pub mod norm_cast;
 mod linarith;
 mod mathlib_tactics;
+mod fun_prop;
 mod gcongr;
 mod mathlib_terms;
 mod term_congr;
@@ -722,6 +723,8 @@ pub struct Elab<C: Core> {
     pub(in crate::elab) norm_nums: [Option<std::rc::Rc<norm_num::NormNums>>; 2],
     /// The tables of `Elab::lib_table`, by the extension.
     pub(in crate::elab) lib_tables: rustc_hash::FxHashMap<Name, std::rc::Rc<norm_num::LibTable>>,
+    /// The keys `fun_prop` finds a theorem by, on a morphism or from one property to another.
+    pub(in crate::elab) fun_prop_keys: rustc_hash::FxHashMap<Name, std::rc::Rc<Vec<Vec<fun_prop::RKey>>>>,
     pub(in crate::elab) inst_paths: rustc_hash::FxHashMap<(&'static str, &'static str), std::rc::Rc<[Name]>>,
     /// The simproc tables made so far, by the entries of the environment they are made of (`simp_procs`).
     pub(in crate::elab) simproc_tables: rustc_hash::FxHashMap<u64, (std::rc::Rc<Vec<lean_meta::LeanSimproc>>, crate::meta::discr::Trie, crate::meta::discr::Trie)>,
@@ -1162,6 +1165,7 @@ impl<C: Core> Elab<C> {
             simproc_tables: Default::default(),
             norm_nums: [None, None],
             lib_tables: Default::default(),
+            fun_prop_keys: Default::default(),
             inst_paths: Default::default(),
             extra_mod_uses_of: Default::default(),
             lean_handlers: Default::default(),

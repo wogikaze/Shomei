@@ -18,6 +18,8 @@ use std::{
     time::Duration,
 };
 
+mod support;
+
 const TIMEOUT: Duration = Duration::from_secs(4 * 3600);
 
 fn required() -> bool {
@@ -31,19 +33,6 @@ fn host() -> Option<Host> {
             assert!(!required(), "the official Lean toolchain is required: {e}");
             eprintln!("[goals] NOT RUN: {e}");
             None
-        }
-    }
-}
-
-fn copy_dir(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_dir(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), &target).unwrap();
         }
     }
 }
@@ -74,9 +63,7 @@ fn show(what: &str, report: &GoalReport) {
 #[test]
 fn the_goals_after_each_step_are_the_hosts() {
     let Some(host) = host() else { return };
-    let dir = std::env::temp_dir().join(format!("shomei-m21-goals-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tactics"), &dir);
+    let dir = support::fixture("goals-tactics", "crates/shomei-build/tests/fixtures/tactics");
     let ws = Workspace::resolve(&dir, &host.lean).unwrap();
     let checked = check_project(&host, &ws, &ProjectOptions { kernel: KernelPolicy::EachDecl, reuse_modules: false, ..ProjectOptions::default() }).unwrap();
     for decl in checked.modules.iter().flat_map(|m| &m.decls).filter(|d| d.origin.name() == "proofBody") {
@@ -95,7 +82,6 @@ fn the_goals_after_each_step_are_the_hosts() {
     // The steps are the nodes of the info trees, which are Lean's: both sides record the same tactics, as often.
     assert_eq!((report.uneven, report.without_host), (0, 0), "the tactics recorded are not the host's");
     assert!(report.failed >= 3, "{}", report.failed);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// `n` rewrites of one shape by one `simp`: a balanced tree of conjunctions of `(a + i) + 0 = a + i`.
@@ -115,13 +101,10 @@ fn rewrites(n: usize) -> String {
 fn simp_takes_time_in_proportion_to_the_rewrites() {
     use shomei_build::{pack_build::locate, project::{dependency_roots, project_modules}, server::{Limits, Server, Status}};
     let Some(host) = host() else { return };
-    let dir = std::env::temp_dir().join(format!("shomei-m21-simp-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tactics"), &dir);
+    let dir = support::fixture("simp-tactics", "crates/shomei-build/tests/fixtures/tactics");
     let ws = Workspace::resolve(&dir, &host.lean).unwrap();
     check_project(&host, &ws, &ProjectOptions { kernel: KernelPolicy::Skip, ..ProjectOptions::default() }).unwrap();
     let pack = locate(&ws, &dependency_roots(&ws, &host, &project_modules(&ws, &[]).unwrap()).unwrap()).unwrap().pack;
-    let _ = std::fs::remove_dir_all(&dir);
     let server = Server::new(1, None);
     let snapshot = server.open(&pack, &[]).unwrap();
     // Warm: the first request elaborates the snapshot's text and loads what `simp` needs.

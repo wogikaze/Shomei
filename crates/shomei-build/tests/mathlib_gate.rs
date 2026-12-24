@@ -15,6 +15,8 @@ use std::{
     time::Duration,
 };
 
+mod support;
+
 const TIMEOUT: Duration = Duration::from_secs(3600);
 
 fn required() -> bool {
@@ -58,9 +60,8 @@ fn the_library_tactics_shomei_has_prove_the_fixture() {
         eprintln!("[mathlib] NOT RUN: no built checkout of PFR under {}", corpora_dir().display());
         return;
     }
-    let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let dir = std::env::temp_dir().join(format!("shomei-mathlib-tactics-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
+    let repository = support::repository();
+    let dir = support::cache_dir("mathlib-tactics");
     let made = std::process::Command::new("bash").arg(repository.join("scripts/mathlib-fixture.sh")).arg(&dir).arg("--copy").output().unwrap();
     assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
     let written = theorems_written(&dir.join("MTac"));
@@ -99,5 +100,4 @@ fn the_library_tactics_shomei_has_prove_the_fixture() {
     assert_eq!(report.steps - report.agreeing, 0, "a step leaves other goals than Lean's");
     assert_eq!((report.uneven, report.without_host), (0, 0), "the tactics recorded are not the host's");
     assert_eq!(report.theorems, written);
-    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -181,7 +181,20 @@ impl FileElab {
     ///
     /// `keep`: a theorem made without an error or anything unsupported stays in the environment, with `sorry` for
     /// its proof, for the statements after it (a file elaborated with nothing of the host's to take up).
+    ///
+    /// The instance answers the statement found stay, as Lean's do (`Environment.synthCache`): a later statement that
+    /// asks for the same up to the names of binders gets the names of the first.
     pub fn statement(&mut self, stx: &Stx, syntax: Syntax, keep: bool) -> (Vec<Stated>, Outcome) {
+        self.theorem_command(stx, syntax, keep, true)
+    }
+
+    /// Elaborate the theorem command `stx` with its proof, keeping nothing of it: Lean elaborates a proof on a branch
+    /// of the environment, which nothing after it sees.
+    pub fn proof(&mut self, stx: &Stx, syntax: Syntax) -> (Vec<Stated>, Outcome) {
+        self.theorem_command(stx, syntax, false, false)
+    }
+
+    fn theorem_command(&mut self, stx: &Stx, syntax: Syntax, keep: bool, keep_answers: bool) -> (Vec<Stated>, Outcome) {
         crate::elab::lean_meta::set_syntax_view(syntax);
         crate::elab::lean_meta::take_unsupported();
         let e = &mut self.e;
@@ -191,6 +204,7 @@ impl FileElab {
         let mut stated = Vec::new();
         // What the command adds is given up once its statements are read.
         let before = e.m.environment_checkpoint();
+        let answered = e.m.xcache.stored;
         let kept = e.kept_mark();
         let namespaces = (e.file_namespaces.clone(), e.new_namespaces.len());
         let result = e.run_handler_command(HandlerCommand::Elaborate(stx.clone()), None);
@@ -253,7 +267,13 @@ impl FileElab {
         let mut unsupported = crate::elab::lean_meta::take_unsupported();
         unsupported.extend(self.always.iter().cloned());
         if !(keep && errors.is_empty() && unsupported.is_empty() && !stated.is_empty()) {
+            let mut answers = crate::core::Core::stash_xcache(&mut e.m);
+            if !keep_answers {
+                answers.keep_stored_by(answered);
+            }
             e.m.restore_environment(&before);
+            let now = crate::core::Core::stash_xcache(&mut e.m);
+            e.m.xcache = answers.outlive(now, e.m.env.len());
             e.forget_kept_since(kept);
             e.file_namespaces = namespaces.0;
             e.new_namespaces.truncate(namespaces.1);

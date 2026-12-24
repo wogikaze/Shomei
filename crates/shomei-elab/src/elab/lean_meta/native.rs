@@ -678,6 +678,8 @@ impl<C: Core> Elab<C> {
                         let show = self.stx(r#"(Lean.Parser.Tactic.show "show" $t)"#, &[("t", crate::elab::stx_tmpl::Bind::One(stx.arg(1)))]);
                         self.eval_tactic(&show, goals)
                     }
+                    "Mathlib.Meta.FunProp.funPropTacStx" => self.tac_fun_prop(stx, goals),
+                    "Mathlib.Tactic.inferOptParam" => self.tac_infer_param(goals),
                     "Mathlib.Tactic.GCongr.gcongr" => self.tac_gcongr(stx, goals),
                     "Mathlib.Tactic.GCongr.gconvert" => self.tac_gconvert(stx, goals),
                     "Mathlib.Tactic.GCongr.tacticRel[_]" => self.tac_rel(stx, goals),

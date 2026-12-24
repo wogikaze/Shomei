@@ -1576,7 +1576,7 @@ impl<'a> Run<'a> {
             let with_proof = theorem_command(self.elab.names(), &command.stx, false, true);
             if let Some(with_proof) = with_proof {
                 let started = Instant::now();
-                let (_, outcome) = self.elab.statement(&with_proof, syntax.clone(), false);
+                let (_, outcome) = self.elab.proof(&with_proof, syntax.clone());
                 let proof = if !outcome.unsupported.is_empty() {
                     Proof::Unsupported(outcome.unsupported.join("; "))
                 } else if let Some(error) = outcome.errors.first() {

@@ -14,6 +14,8 @@ use std::{
     time::Duration,
 };
 
+mod support;
+
 const TIMEOUT: Duration = Duration::from_secs(4 * 3600);
 
 fn required() -> bool {
@@ -27,19 +29,6 @@ fn host() -> Option<Host> {
             assert!(!required(), "the official Lean toolchain is required: {e}");
             eprintln!("[mutants] NOT RUN: {e}");
             None
-        }
-    }
-}
-
-fn copy_dir(from: &Path, to: &Path) {
-    std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
-        let entry = entry.unwrap();
-        let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
-            copy_dir(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), &target).unwrap();
         }
     }
 }
@@ -58,9 +47,7 @@ fn show(what: &str, report: &shomei_build::mutation::MutationReport) {
 #[test]
 fn a_broken_proof_of_the_fixture_is_not_taken() {
     let Some(host) = host() else { return };
-    let dir = std::env::temp_dir().join(format!("shomei-m22-mutants-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tactics"), &dir);
+    let dir = support::fixture("mutants-tactics", "crates/shomei-build/tests/fixtures/tactics");
     let ws = Workspace::resolve(&dir, &host.lean).unwrap();
     let options = ProjectOptions { kernel: KernelPolicy::EachDecl, reuse_modules: false, timeout: TIMEOUT, ..ProjectOptions::default() };
     check_project(&host, &ws, &options).unwrap();
@@ -71,7 +58,6 @@ fn a_broken_proof_of_the_fixture_is_not_taken() {
     assert!(report.mutants >= 300, "{}", report.mutants);
     assert!(report.host_rejects * 2 >= report.mutants, "{} of {} rejected", report.host_rejects, report.mutants);
     assert_eq!(report.unmatched, 0);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn corpora_dir() -> PathBuf {

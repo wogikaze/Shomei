@@ -883,6 +883,14 @@ impl XCache {
     pub(crate) fn keep_stored_by(&mut self, stored: u64) {
         self.map.retain(|_, (_, _, _, _, at)| *at <= stored);
     }
+    /// The answers after a rollback to an environment of `consts` constants with the cache `now`, which Lean's would
+    /// outlive: those found with more constants are left out.
+    pub(crate) fn outlive(mut self, now: Self, consts: usize) -> Self {
+        self.keep_older_than(consts);
+        self.stored = self.stored.max(now.stored);
+        (self.inst_prefixes, self.scoped, self.red_version) = (now.inst_prefixes, now.scoped, now.red_version);
+        self
+    }
     pub(crate) fn environment(&self) -> Self {
         Self { red_version: self.red_version, inst_prefixes: self.inst_prefixes.clone(), scoped: self.scoped.clone(), stored: self.stored, ..Self::default() }
     }

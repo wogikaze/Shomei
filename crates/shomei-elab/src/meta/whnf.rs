@@ -50,7 +50,7 @@ impl Meta {
         Some(self.can_unfold_default(n))
     }
     /// Lean's `canUnfoldDefault`.
-    fn can_unfold_default(&self, n: Name) -> bool {
+    pub(crate) fn can_unfold_default(&self, n: Name) -> bool {
         let r = self.info.red(n);
         match self.transparency {
             T::None => false,

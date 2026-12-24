@@ -1507,7 +1507,7 @@ impl<C: Core> Elab<C> {
             }
         }
     }
-    fn opt_param_default(&self, d: Expr) -> Option<Expr> {
+    pub(super) fn opt_param_default(&self, d: Expr) -> Option<Expr> {
         let (f, args) = self.m.st_ref().app_args(d);
         if self.m.st_ref().const_name(f) == Some(self.m.k().opt_param) && args.len() == 2 { Some(args[1]) } else { None }
     }

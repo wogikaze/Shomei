@@ -7,3 +7,4 @@ import MTac.Small
 import MTac.Convert
 import MTac.Notation
 import MTac.GCongr
+import MTac.FunProp

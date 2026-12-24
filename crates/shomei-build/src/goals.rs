@@ -86,8 +86,8 @@ fn hex(digest: impl AsRef<[u8]>) -> String {
     digest.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The host's file of the goals of the module at `source`: written again when the source, the options or the
-/// program that writes it have changed.
+/// The host's file of the goals of the module at `source`: written again when the source, the options, the
+/// project's configuration or the program that writes it have changed.
 fn host_goals(host: &Host, workspace: &Workspace, module: &str, source: &Path, text: &str, lean: &[(String, String)], timeout: Duration) -> Result<PathBuf> {
     let dir = workspace.root.join(".lake/shomei/goals");
     std::fs::create_dir_all(&dir).map_err(|e| HostError(format!("{}: {e}", dir.display())))?;
@@ -97,6 +97,13 @@ fn host_goals(host: &Host, workspace: &Workspace, module: &str, source: &Path, t
     hasher.update(text.as_bytes());
     for (name, value) in lean {
         hasher.update(format!("\0{name}={value}").as_bytes());
+    }
+    for name in ["lean-toolchain", "lakefile.toml", "lakefile.lean", "lake-manifest.json"] {
+        if let Ok(bytes) = std::fs::read(workspace.root.join(name)) {
+            hasher.update(name.as_bytes());
+            hasher.update([0]);
+            hasher.update(&bytes);
+        }
     }
     let key = hex(hasher.finalize());
     if file.is_file() && std::fs::read_to_string(&note).is_ok_and(|k| k == key) {
