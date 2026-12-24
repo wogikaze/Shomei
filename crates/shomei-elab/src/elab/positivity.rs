@@ -79,6 +79,16 @@ impl<C: Core> Elab<C> {
         Ok(())
     }
 
+    /// `solve` where a failure is nothing; `passed` is an extension left out that could have said more.
+    pub(super) fn try_positivity(&mut self, target: Expr, passed: &mut Option<String>) -> R<Option<Expr>> {
+        let mut run = Run::default();
+        let found = self.observing(|me| me.positivity_solve(&mut run, target))?;
+        if found.is_none() {
+            *passed = run.passed;
+        }
+        Ok(found)
+    }
+
     /// `solve`.
     fn positivity_solve(&mut self, run: &mut Run, target: Expr) -> R<Expr> {
         let (head, a) = self.head_name_args(target);
@@ -103,7 +113,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `a` and `b` of `a ≠ b`, however it is written.
-    fn ne_sides(&mut self, t: Expr) -> Option<(Expr, Expr, Expr)> {
+    pub(super) fn ne_sides(&mut self, t: Expr) -> Option<(Expr, Expr, Expr)> {
         let (head, a) = self.head_name_args(t);
         match (head.as_str(), &a[..]) {
             ("Ne", &[t, a, b]) => Some((t, a, b)),

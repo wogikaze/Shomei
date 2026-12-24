@@ -669,6 +669,8 @@ impl<C: Core> Elab<C> {
                     "Mathlib.Tactic.Ring.ring1" => self.tac_ring1(stx.arg(1).nargs() > 0, goals),
                     "Mathlib.Tactic.RingNF.ringNF" => self.tac_ring_nf(stx, goals),
                     "Mathlib.Tactic.RingNF.ring1NF" => self.tac_ring1_nf(stx, goals),
+                    "Mathlib.Tactic.FieldSimp.fieldSimp" => self.tac_field_simp(stx, goals),
+                    "Mathlib.Tactic.FieldSimp.field" => self.tac_field(stx, goals),
                     "Mathlib.Tactic.linarith" => self.tac_linarith(stx, false, goals),
                     "Mathlib.Tactic.nlinarith" => self.tac_linarith(stx, true, goals),
                     "Batteries.Tactic.tacticPick_goal_" => self.tac_pick_goal(stx, goals),
@@ -680,6 +682,8 @@ impl<C: Core> Elab<C> {
                     }
                     "Mathlib.Meta.FunProp.funPropTacStx" => self.tac_fun_prop(stx, goals),
                     "Mathlib.Tactic.inferOptParam" => self.tac_infer_param(goals),
+                    "Mathlib.Tactic.filterUpwards" => self.tac_filter_upwards(stx, goals),
+                    "Mathlib.Tactic.intervalCases" => self.tac_interval_cases(stx, goals),
                     "Mathlib.Tactic.GCongr.gcongr" => self.tac_gcongr(stx, goals),
                     "Mathlib.Tactic.GCongr.gconvert" => self.tac_gconvert(stx, goals),
                     "Mathlib.Tactic.GCongr.tacticRel[_]" => self.tac_rel(stx, goals),

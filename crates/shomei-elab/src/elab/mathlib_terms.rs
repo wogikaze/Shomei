@@ -71,7 +71,7 @@ impl<C: Core> Elab<C> {
         )
     }
 
-    fn app_stx(&mut self, f: Syntax, args: Vec<Syntax>) -> Syntax {
+    pub(super) fn app_stx(&mut self, f: Syntax, args: Vec<Syntax>) -> Syntax {
         self.stx("(Lean.Parser.Term.app $f (null $args*))", &[("f", Bind::One(f)), ("args", Bind::Many(args))])
     }
 

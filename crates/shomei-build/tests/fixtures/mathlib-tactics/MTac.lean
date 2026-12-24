@@ -8,3 +8,5 @@ import MTac.Convert
 import MTac.Notation
 import MTac.GCongr
 import MTac.FunProp
+import MTac.Cases
+import MTac.FieldSimp

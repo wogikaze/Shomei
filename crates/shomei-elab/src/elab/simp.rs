@@ -300,6 +300,8 @@ pub(super) enum ToolStep {
     Ring(std::rc::Rc<super::ring::nf::RingStep>),
     /// `push`'s step, in place of all of simp's.
     Push(super::push::PushStep),
+    /// `field_simp`'s step in place of simp's steps before the parts.
+    Field(std::rc::Rc<super::field_simp::FieldStep>),
 }
 
 /// What `simp` rewrites with, and its state during one call.
@@ -381,6 +383,8 @@ pub struct SimpCtx {
     pub(super) tool: ToolStep,
     /// Whether `Simp.Methods.discharge?` is proven to always return `none`.
     pub lean_disch_none: bool,
+    /// Whether the discharger is `field_simp`'s.
+    pub(super) field_disch: bool,
     /// The discharger of Lean code that calls `Simp.main` (`lean_meta`), which replaces the default one.
     pub lean_disch: Option<super::lean_meta::LeanDisch>,
     /// `Simp.Methods.wellBehavedDischarge` of the Lean code's methods that calls `Simp.main` (`lean_meta`): whether its
@@ -540,6 +544,7 @@ impl SimpCtx {
             lean_dpost: super::lean_meta::LeanMethod::Default,
             tool: ToolStep::None,
             lean_disch_none: false,
+            field_disch: false,
             lean_disch: None,
             lean_well_behaved_discharge: true,
             lean_env: None,
@@ -992,6 +997,10 @@ impl<C: Core> Elab<C> {
                 let step = step.clone();
                 self.ring_step(ctx, &step, e)
             }
+            ToolStep::Field(step) => {
+                let step = step.clone();
+                self.field_step(ctx, &step, e)
+            }
             &ToolStep::Push(step) => self.push_step(ctx, step, e),
             ToolStep::NormNum(false) => self.try_norm_num(ctx, e),
             // `andThen`.
@@ -1234,7 +1243,7 @@ impl<C: Core> Elab<C> {
     pub(crate) fn simp_post(&mut self, ctx: &mut SimpCtx, e: Expr) -> R<Step> {
         match &ctx.tool {
             ToolStep::Push(_) => Ok(Step::Continue(None)),
-            ToolStep::None | ToolStep::Ring(_) => self.simp_post_core(ctx, e),
+            ToolStep::None | ToolStep::Ring(_) | ToolStep::Field(_) => self.simp_post_core(ctx, e),
             ToolStep::NormNum(false) => self.try_norm_num(ctx, e),
             // `andThen`.
             ToolStep::NormNum(true) => match self.simp_post_core(ctx, e)? {
@@ -3684,6 +3693,9 @@ impl<C: Core> Elab<C> {
         if ctx.lean_disch_none {
             return Ok(None);
         }
+        if ctx.field_disch {
+            return self.field_discharge(ctx, ty);
+        }
         if let Some(h) = ctx.lean_disch.clone() {
             return self.lean_meta_discharge(&h, ctx, ty);
         }
@@ -3798,7 +3810,7 @@ impl<C: Core> Elab<C> {
 
     /// Lean's `dischargeUsingAssumption?`: the latest local declaration of type `ty`, not an implementation detail,
     /// and without `contextual` none the run introduced (whose index is `lctxInitIndices` or later).
-    fn discharge_using_assumption(&mut self, ctx: &SimpCtx, ty: Expr) -> R<Option<Expr>> {
+    pub(super) fn discharge_using_assumption(&mut self, ctx: &SimpCtx, ty: Expr) -> R<Option<Expr>> {
         let xs = self.m.ctx_fvars(self.m.lctx());
         for (i, &x) in xs.iter().enumerate().rev() {
             let d = self.m.fdecl(x);

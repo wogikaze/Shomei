@@ -198,14 +198,14 @@ impl<C: Core> Elab<C> {
     }
 
     /// `Expr.nat?`: the number of `OfNat.ofNat _ n _`.
-    fn numeral_nat(&self, e: Expr) -> Option<num_bigint::BigUint> {
+    pub(super) fn numeral_nat(&self, e: Expr) -> Option<num_bigint::BigUint> {
         let st = self.m.st_ref();
         let (f, a) = st.app_args(e);
         (a.len() == 3 && st.const_name(f) == Some(self.m.k().of_nat)).then(|| self.raw_nat_lit(a[1])).flatten()
     }
 
     /// `Expr.int?`: a numeral or the negation of one that is not zero.
-    fn numeral_int(&self, e: Expr) -> Option<BigInt> {
+    pub(super) fn numeral_int(&self, e: Expr) -> Option<BigInt> {
         let st = self.m.st_ref();
         let (f, a) = st.app_args(e);
         if a.len() == 3 && st.const_name(f) == Some(self.m.k().neg_neg) {

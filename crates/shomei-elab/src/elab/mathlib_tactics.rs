@@ -216,6 +216,54 @@ impl<C: Core> Elab<C> {
         Ok(e)
     }
 
+    /// `filter_upwards [h₁, …] with a₁ … using e` (`Mathlib/Order/Filter/Defs.lean`).
+    pub(in crate::elab) fn tac_filter_upwards(&mut self, stx: &Syntax, goals: &mut Goals) -> R<()> {
+        let rest = {
+            self.main_goal(goals)?;
+            goals.split_off(1)
+        };
+        let args: Vec<Syntax> = stx.arg(1).arg(1).args().iter().step_by(2).cloned().collect();
+        for e in args.iter().rev() {
+            let g = self.main_goal(goals)?;
+            let target = self.enter_goal(g);
+            let ty = self.m.new_type_mvar();
+            let m = self.m.new_mvar(ty, crate::meta::MKind::Natural);
+            let (f, hole) = (self.quoted_global("Filter.mp_mem"), self.expr_to_syntax(m)?);
+            let app = self.app_stx(f, vec![e.clone(), hole]);
+            let lemma = self.elab_term_ensuring(&app, target)?;
+            self.m.assign(g, lemma);
+            goals[0] = self.mvar_id(m);
+        }
+        let g = self.main_goal(goals)?;
+        self.enter_goal(g);
+        let lemma = self.m.n("Filter.univ_mem'");
+        let lemma = self.const_fresh(lemma);
+        let cfg = super::tactic::ApplyConfig { new_goals: super::tactic::ApplyNewGoals::NonDependentOnly, ..Default::default() };
+        let new = self.apply_core_cfg(g, lemma, cfg, crate::meta::ApplySubject::Term)?;
+        goals.splice(0..1, new);
+        let zeta = Syntax::ident(self.m.n("zeta"));
+        let lemma = self.quoted_global("Set.mem_ofPred_eq");
+        let dsimp = self.stx(
+            r#"(Lean.Parser.Tactic.tacticTry_ "try" (Lean.Parser.Tactic.tacticSeq (Lean.Parser.Tactic.tacticSeq1Indented (null
+                (Lean.Parser.Tactic.dsimp "dsimp" (Lean.Parser.Tactic.optConfig (null (Lean.Parser.Tactic.configItem (Lean.Parser.Tactic.negConfigItem "-" $zeta))))
+                  (null) (null "only") (null "[" (null (Lean.Parser.Tactic.simpLemma (null) (null) $lemma)) "]") (null))))))"#,
+            &[("zeta", Bind::One(zeta)), ("lemma", Bind::One(lemma))],
+        );
+        self.eval_tactic(&dsimp, goals)?;
+        if stx.arg(2).nargs() > 0 {
+            let names = stx.arg(2).arg(1).args().to_vec();
+            let intro = self.stx(r#"(Lean.Parser.Tactic.intro "intro" (null $xs*))"#, &[("xs", Bind::Many(names))]);
+            self.eval_tactic(&intro, goals)?;
+        }
+        if stx.arg(3).nargs() > 0 {
+            let exact = self.stx(r#"(Lean.Parser.Tactic.exact "exact" $e)"#, &[("e", Bind::One(stx.arg(3).arg(1)))]);
+            self.eval_tactic(&exact, goals)?;
+        }
+        self.prune(goals);
+        goals.extend(rest);
+        Ok(())
+    }
+
     /// `set!? a (: ty)? := val (with ←? h)?`.
     pub(in crate::elab) fn tac_set(&mut self, stx: &Syntax, goals: &mut Goals) -> R<()> {
         let rest = stx.arg(2);
