@@ -4,7 +4,7 @@ use crate::{
     kernel::{Kernel, Task},
     reader::{export::Export, ndjson},
 };
-use serde_json::Value;
+use crate::reader::json;
 use crate::reader::export::Scanned;
 use std::io::{BufRead, Cursor, Read};
 
@@ -48,12 +48,6 @@ fn scan_block(mut block: Block) -> Block {
 
 static SIZE_HINT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-#[cfg(feature = "unsafe-skip-checks")]
-fn load_only() -> bool {
-    std::env::var("AITP_LOAD_ONLY").is_ok_and(|v| v == "1")
-}
-
-#[cfg(not(feature = "unsafe-skip-checks"))]
 #[inline(always)]
 const fn load_only() -> bool {
     false
@@ -66,8 +60,12 @@ fn default_threads(size: usize, skip: bool) -> usize {
     let all = std::thread::available_parallelism().map_or(1, |n| n.get().min(24));
     if skip || size == 0 {
         all.min(8)
-    } else if size >= (2 << 20) {
+    } else if size >= (256 << 20) {
+        // Init (397 MB) checks in 0.69 s on 8 threads, 0.77 s on 4, for the
+        // same instructions (c4-standard-8).
         all.min(8)
+    } else if size >= (2 << 20) {
+        all.min(4)
     } else {
         1
     }
@@ -82,26 +80,6 @@ pub(crate) fn unindexed_by_default(threads: usize, large: bool, _skip_checks: bo
     threads > 1 && large
 }
 
-fn fast_scan_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("AITP_FAST_SCAN").map_or(true, |v| v != "0"))
-}
-
-fn force_workers() -> bool {
-    static FORCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FORCE.get_or_init(|| std::env::var("AITP_FORCE_WORKERS").is_ok_and(|v| v == "1"))
-}
-
-fn chunk_override() -> Option<usize> {
-    static CHUNK: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
-    *CHUNK.get_or_init(|| {
-        std::env::var("AITP_CHUNK_SIZE")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&n| n > 0)
-    })
-}
-
 /// The input's size in bytes, when known, to size tables before loading.
 pub fn set_size_hint(bytes: u64) {
     SIZE_HINT.store(bytes, std::sync::atomic::Ordering::Relaxed);
@@ -111,7 +89,7 @@ pub fn set_size_hint(bytes: u64) {
 /// loader (with at least two workers): even a few MB load several times
 /// faster than through the line-by-line reader, which also checks nothing
 /// until the whole export is read.
-const FAST_SCAN_MIN: u64 = 1 << 20;
+const FAST_SCAN_MIN: u64 = 200 << 10;
 
 /// Bytes of export per expression node, rounded down (mathlib: about 59).
 const BYTES_PER_NODE: u64 = 56;
@@ -146,9 +124,7 @@ pub fn check_file(mut file: std::fs::File, file_len: u64) -> Result<usize> {
             && file.read_exact_at(&mut magic, 0).is_ok()
             && &magic == b"SUSZ\r\n\x1a\n"
         {
-            let bytes = if std::env::var("AITP_MMAP").map_or(true, |v| v != "0")
-                && let Some(mapped) = crate::reader::loader::MappedFile::map(&file, file_len)
-            {
+            let bytes = if let Some(mapped) = crate::reader::loader::MappedFile::map(&file, file_len) {
                 std::sync::Arc::new(crate::reader::loader::FileBytes::Mapped(mapped))
             } else {
                 let mut buf = Vec::with_capacity(usize::try_from(file_len).unwrap_or(0));
@@ -172,37 +148,41 @@ pub fn check_file(mut file: std::fs::File, file_len: u64) -> Result<usize> {
             );
         }
         if file_len >= FAST_SCAN_MIN {
-            let threads = std::env::var("AITP_THREADS")
+            let threads_env = std::env::var("AITP_THREADS")
                 .ok()
-                .and_then(|value| value.parse().ok())
+                .and_then(|value| value.parse::<usize>().ok());
+            let threads = threads_env
                 .unwrap_or_else(|| default_threads(file_len as usize, load_only()))
                 .max(1);
-            let unindexed_override = std::env::var("AITP_UNINDEXED_ARENA").ok();
-            let allow_unindexed = unindexed_override.as_deref() != Some("0");
-            if fast_scan_enabled() && allow_unindexed {
-                let mut kernel = Kernel::default();
-                kernel.disable_arena_index();
-                kernel.defer_checks();
-                match crate::reader::parallel_ndjson::load_parallel_file(
-                    &file,
-                    file_len,
-                    &mut kernel,
-                    threads,
-                )? {
-                    Some(count) => {
-                        if load_only() {
-                            return Ok(count);
-                        }
-                        let tasks = kernel.take_tasks();
-                        if let Some(failure) = check_parallel(&mut kernel, tasks, threads) {
-                            return Err(failure);
-                        }
+            // As the line-by-line reader does for inputs of this size: start
+            // on one thread, and add workers if checking turns out slow.
+            let adaptive_threads = if threads_env.is_none() && threads == 1 && file_len >= (512 << 10) {
+                std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+            } else {
+                1
+            };
+            let mut kernel = Kernel::default();
+            kernel.disable_arena_index();
+            kernel.defer_checks();
+            match crate::reader::parallel_ndjson::load_parallel_file(
+                &file,
+                file_len,
+                &mut kernel,
+                threads,
+            )? {
+                Some(count) => {
+                    if load_only() {
                         return Ok(count);
                     }
-                    None => {
-                        file.seek(SeekFrom::Start(0))
-                            .map_err(|err| Error::new(err.to_string()))?;
+                    let tasks = kernel.take_tasks();
+                    if let Some(failure) = check_tasks(&mut kernel, tasks, threads, adaptive_threads) {
+                        return Err(failure);
                     }
+                    return Ok(count);
+                }
+                None => {
+                    file.seek(SeekFrom::Start(0))
+                        .map_err(|err| Error::new(err.to_string()))?;
                 }
             }
         }
@@ -249,39 +229,64 @@ fn check_inner(mut input: &mut (dyn BufRead + Send)) -> Result<usize> {
             return Ok(0);
         }
         line += 1;
-        if !first.iter().all(u8::is_ascii_whitespace) {
-            break;
+        if first.iter().all(u8::is_ascii_whitespace) {
+            return Err(Error::new(format!(
+                "line {line}: unexpected blank line in export"
+            )));
         }
+        break;
     }
 
     let mut kernel = Kernel::default();
     let size = SIZE_HINT.load(std::sync::atomic::Ordering::Relaxed);
-    let threads = std::env::var("AITP_THREADS")
+    let threads_env = std::env::var("AITP_THREADS")
         .ok()
-        .and_then(|value| value.parse::<usize>().ok())
+        .and_then(|value| value.parse::<usize>().ok());
+    let threads = threads_env
         .unwrap_or_else(|| default_threads(size as usize, load_only()))
         .max(1);
-    let unindexed_override = std::env::var("AITP_UNINDEXED_ARENA").ok();
-    let use_unindexed = match unindexed_override.as_deref() {
-        Some("1") => true,
-        Some("0") => false,
-        _ => unindexed_by_default(threads, size >= (16 << 20), load_only()),
+    let adaptive_threads = if threads_env.is_none() && threads == 1 && size >= (512 << 10) {
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+    } else {
+        1
     };
+    let use_unindexed = unindexed_by_default(threads, size >= (16 << 20), load_only());
     if use_unindexed {
         kernel.disable_arena_index();
-    } else if size >= 4096 && std::env::var("AITP_PRESIZE").map_or(true, |value| value != "0") {
+    } else if size >= 4096 {
         kernel.reserve_nodes(usize::try_from(size / BYTES_PER_NODE).unwrap_or(usize::MAX));
     }
-    if threads > 1 || use_unindexed {
+    if threads > 1 || adaptive_threads > 1 || use_unindexed {
         kernel.defer_checks();
     }
     let mut count = 0;
-    if let Ok(header) = serde_json::from_slice::<Value>(&first)
+    // lean4export 3.1 exports may start with a UTF-8 BOM; the official
+    // 4.36 checker accepts it, while the 4.38 checker rejects it. Match the
+    // format's checker: accept the BOM only for 3.1.0.
+    if first.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        let version = json::from_slice(&first[3..])
+            .ok()
+            .and_then(|v| {
+                v.get("meta")
+                    .and_then(|m| m.get("format"))
+                    .and_then(|f| f.get("version"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_owned)
+            });
+        if version.as_deref() != Some("3.1.0") {
+            return Err(Error::new(format!(
+                "line {line}: unexpected byte order mark in export"
+            )));
+        }
+        first.drain(..3);
+    }
+    if let Ok(header) = json::from_slice(&first)
         && let Some(meta) = header.get("meta")
     {
         let load_span = crate::profiler::enter_span("load_export");
         let mut export = Export::new(meta, use_unindexed)
             .map_err(|err| err.with_prefix(&format!("line {line}: ")))?;
+        kernel.set_format_v32(export.is_format_v32());
         if size >= 4096 {
             export.reserve(size);
             let est_decls = usize::try_from(size / 8192).unwrap_or(0).min(1 << 21);
@@ -289,10 +294,6 @@ fn check_inner(mut input: &mut (dyn BufRead + Send)) -> Result<usize> {
                 kernel.reserve_decls(est_decls);
             }
         }
-        // Report declarations slower than AITP_SLOW seconds, for profiling.
-        let slow = std::env::var("AITP_SLOW")
-            .ok()
-            .and_then(|value| value.parse::<f64>().ok());
         let mut number = line;
         // One line: `Ok(true)` when it added a declaration.
         let handle = |kernel: &mut Kernel,
@@ -306,11 +307,6 @@ fn check_inner(mut input: &mut (dyn BufRead + Send)) -> Result<usize> {
             if let Some(scanned) = scanned {
                 let is_decl = matches!(scanned, Scanned::Decl(_));
                 let checkpoint = if is_decl { kernel.checkpoint() } else { 0 };
-                let started = if is_decl && slow.is_some() {
-                    Some(std::time::Instant::now())
-                } else {
-                    None
-                };
                 if is_decl {
                     kernel.set_line(number);
                 }
@@ -319,7 +315,7 @@ fn check_inner(mut input: &mut (dyn BufRead + Send)) -> Result<usize> {
                         Ok(added) => added,
                         Err(err) => {
                             let tasks = kernel.take_tasks();
-                            if let Some(failure) = check_parallel(kernel, tasks, threads) {
+                            if let Some(failure) = check_tasks(kernel, tasks, threads, adaptive_threads) {
                                 return Err(failure);
                             }
                             return Err(err.with_prefix(&format!("line {number}: ")));
@@ -327,25 +323,18 @@ fn check_inner(mut input: &mut (dyn BufRead + Send)) -> Result<usize> {
                     };
                     if added {
                         diag::declaration_end(export.take_declaration(), kernel.checkpoint());
-                        if let (Some(limit), Some(started)) = (slow, started) {
-                            let seconds = started.elapsed().as_secs_f64();
-                            if seconds >= limit {
-                                eprintln!("slow: line {number}: {seconds:.2}s");
-                            }
-                        }
                         kernel.discard_temporary(checkpoint);
                     }
                     return Ok(added);
                 }
             }
             if bytes.iter().all(u8::is_ascii_whitespace) {
-                return Ok(false);
+                return Err(at_line("unexpected blank line in export".into()));
             }
             let decode = diag::enter(Phase::Decode, 0, 0);
-            let record = serde_json::from_slice(bytes).map_err(|err| at_line(err.to_string()))?;
+            let record = json::from_slice(bytes).map_err(|err| at_line(err.to_string()))?;
             drop(decode);
             let checkpoint = kernel.checkpoint();
-            let started = slow.map(|_| std::time::Instant::now());
             kernel.set_line(number);
             let added = match export.record(kernel, record) {
                 Ok(added) => added,
@@ -353,7 +342,7 @@ fn check_inner(mut input: &mut (dyn BufRead + Send)) -> Result<usize> {
                     // A deferred declaration before this line may fail too,
                     // and its failure comes first.
                     let tasks = kernel.take_tasks();
-                    if let Some(failure) = check_parallel(kernel, tasks, threads) {
+                    if let Some(failure) = check_tasks(kernel, tasks, threads, adaptive_threads) {
                         return Err(failure);
                     }
                     return Err(err.with_prefix(&format!("line {number}: ")));
@@ -361,17 +350,11 @@ fn check_inner(mut input: &mut (dyn BufRead + Send)) -> Result<usize> {
             };
             if added {
                 diag::declaration_end(export.take_declaration(), kernel.checkpoint());
-                if let (Some(limit), Some(started)) = (slow, started) {
-                    let seconds = started.elapsed().as_secs_f64();
-                    if seconds >= limit {
-                        eprintln!("slow: line {number}: {seconds:.2}s");
-                    }
-                }
                 kernel.discard_temporary(checkpoint);
             }
             Ok(added)
         };
-        let fast_scan = fast_scan_enabled();
+        let fast_scan = true;
         if fast_scan && threads > 1 && (size == 0 || size >= 6 << 20) {
             // Dedicated I/O thread reads blocks into recycled buffers while
             // scanner threads parse them in parallel and the main thread
@@ -531,10 +514,6 @@ fn check_inner(mut input: &mut (dyn BufRead + Send)) -> Result<usize> {
                                     count: &mut usize|
              -> Result<()> {
                 *number += 1;
-                if line_bytes.is_empty() {
-                    diag::read_bytes(1, *number as u64);
-                    return Ok(());
-                }
                 if fast_scan {
                     let checkpoint = kernel.checkpoint();
                     kernel.set_line(*number);
@@ -544,7 +523,7 @@ fn check_inner(mut input: &mut (dyn BufRead + Send)) -> Result<usize> {
                             Ok(added) => added,
                             Err(err) => {
                                 let tasks = kernel.take_tasks();
-                                if let Some(failure) = check_parallel(&mut kernel, tasks, threads) {
+                                if let Some(failure) = check_tasks(&mut kernel, tasks, threads, adaptive_threads) {
                                     return Err(failure);
                                 }
                                 return Err(err.with_prefix(&format!("line {}: ", *number)));
@@ -609,7 +588,7 @@ fn check_inner(mut input: &mut (dyn BufRead + Send)) -> Result<usize> {
             return Ok(count);
         }
         let tasks = kernel.take_tasks();
-        if let Some(failure) = check_parallel(&mut kernel, tasks, threads) {
+        if let Some(failure) = check_tasks(&mut kernel, tasks, threads, adaptive_threads) {
             return Err(failure);
         }
     } else {
@@ -626,74 +605,69 @@ fn check_inner(mut input: &mut (dyn BufRead + Send)) -> Result<usize> {
     Ok(count)
 }
 
+/// Check deferred declarations, staying single-threaded on fast small inputs
+/// (zero worker overhead / RSS) and upgrading to `adaptive_threads` workers
+/// only if checking runs long with enough independent work remaining.
+fn check_tasks(
+    kernel: &mut Kernel,
+    mut tasks: Vec<Task>,
+    threads: usize,
+    adaptive_threads: usize,
+) -> Option<Error> {
+    if tasks.is_empty() {
+        return None;
+    }
+    if threads > 1 || adaptive_threads <= 1 {
+        return check_parallel(kernel, tasks, threads);
+    }
+    let started = std::time::Instant::now();
+    let total = tasks.len();
+    for idx in 0..total {
+        if let Err(err) = kernel.check_task(&tasks[idx]) {
+            return Some(err.with_prefix(&format!("line {}: ", tasks[idx].line)));
+        }
+        if total - (idx + 1) >= 4 && started.elapsed().as_millis() >= 20 {
+            let remaining = tasks.split_off(idx + 1);
+            return check_parallel_inner(kernel, remaining, adaptive_threads, true);
+        }
+    }
+    None
+}
+
 /// Check deferred declarations on `threads` threads; the failure of the
 /// earliest failing one, as checking them in order would report.
 pub(crate) fn check_parallel(
     kernel: &mut Kernel,
+    tasks: Vec<Task>,
+    threads: usize,
+) -> Option<Error> {
+    check_parallel_inner(kernel, tasks, threads, false)
+}
+
+fn check_parallel_inner(
+    kernel: &mut Kernel,
     mut tasks: Vec<Task>,
     threads: usize,
+    force_count: bool,
 ) -> Option<Error> {
     crate::profile_span!("parallel_check");
     use std::sync::{
         Mutex,
-        atomic::{AtomicUsize, Ordering::Relaxed},
+        atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
     };
     #[cfg(feature = "attribution")]
     kernel.profile_reader();
     if tasks.is_empty() {
         return None;
     }
-    let seed = {
-        crate::profile_span!("scheduler_seed");
-        kernel.compact_arena(&mut tasks);
-        let seed = kernel.seed(threads);
-        kernel.release_hc();
-        seed
-    };
-    // With `AITP_ORDER=namespace`, group tasks by their first two namespace
-    // components (preserving first-seen group order and file order within
-    // each group). By default tasks stay in file order: the hash-consed
-    // checker keeps its heap while the visibility limit only moves forward,
-    // and nearby declarations share the most. `first_fail_idx` still tracks
-    // the earliest original index so verdicts remain deterministic.
-    let namespace_order = tasks.len() >= 256
-        && std::env::var("AITP_ORDER").is_ok_and(|v| v == "namespace");
-    let order: Vec<usize> = if namespace_order {
-        let mut group_id: crate::hash::HashMap<&'static str, usize> =
-            crate::hash::HashMap::default();
-        let mut groups: Vec<Vec<usize>> = Vec::new();
-        for (idx, task) in tasks.iter().enumerate() {
-            let key = task.namespace_key();
-            if let Some(&gid) = group_id.get(key) {
-                groups[gid].push(idx);
-            } else {
-                let gid = groups.len();
-                group_id.insert(key, gid);
-                groups.push(vec![idx]);
-            }
-        }
-        let mut flat = Vec::with_capacity(tasks.len());
-        for g in groups {
-            flat.extend(g);
-        }
-        flat
-    } else {
-        (0..tasks.len()).collect()
-    };
-    let use_sliding = !namespace_order && !std::env::var("AITP_SLIDING").is_ok_and(|v| v == "0");
-    let eager_metas = seed.evict_start_ie() == 0
-        || seed.arena_nodes() < 2_000_000
-        || std::env::var("AITP_EAGER_METAS").is_ok_and(|v| v == "1");
-    let parts: Mutex<Vec<std::ops::Range<usize>>> = Mutex::new(Vec::new());
-    let next_pos = AtomicUsize::new(0);
-    let worker_ids = AtomicUsize::new(0);
     // A declaration identical to an earlier one (kind, universe parameters,
     // type and value) is well typed if that one is, as the environment only
     // grows; if that one fails, it is the earlier failure and decides the
     // verdict. Such repeats (Lean's `_proof_N` and matcher auxiliaries are
     // often generated more than once) are not checked again.
-    let repeated: Vec<bool> = {
+    let find_repeated = |tasks: &[Task]| -> Vec<bool> {
         let mut seen = crate::hash::HashSet::default();
+        seen.reserve(tasks.len());
         tasks
             .iter()
             .map(|task| match task.kind {
@@ -707,6 +681,43 @@ pub(crate) fn check_parallel(
             })
             .collect()
     };
+    let (seed, repeated) = {
+        crate::profile_span!("scheduler_seed");
+        kernel.compact_arena(&mut tasks);
+        let mut freeze = || {
+            let seed = kernel.seed(threads);
+            kernel.release_hc();
+            seed
+        };
+        if threads > 1 && tasks.len() >= 10_000 {
+            std::thread::scope(|scope| {
+                let repeated = scope.spawn(|| find_repeated(&tasks));
+                let seed = freeze();
+                (seed, repeated.join().expect("finding repeated declarations"))
+            })
+        } else {
+            (freeze(), find_repeated(&tasks))
+        }
+    };
+    // SAFETY: tasks are only read from here on.
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    let task_pages = unsafe {
+        crate::arena::interner::move_to_file(&[std::ptr::slice_from_raw_parts(
+            tasks.as_ptr().cast(),
+            size_of_val(&tasks[..]),
+        )])
+    };
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    let task_pages = crate::arena::interner::FilePages::default();
+    // Tasks stay in file order: the hash-consed checker keeps its heap while
+    // the visibility limit only moves forward, and nearby declarations share
+    // the most.
+    let use_sliding = true;
+    let eager_metas = (seed.evict_start_ie() == 0 && !seed.arena_is_file_backed())
+        || seed.arena_nodes() < 2_000_000;
+    let parts: Mutex<Vec<std::ops::Range<usize>>> = Mutex::new(Vec::new());
+    let next_pos = AtomicUsize::new(0);
+    let worker_ids = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
     // Lock-free earliest failing original task index (`usize::MAX` = none).
     let first_fail_idx = AtomicUsize::new(usize::MAX);
@@ -726,7 +737,7 @@ pub(crate) fn check_parallel(
             *failure = Some((index, err.with_prefix(&format!("line {line}: "))));
         }
     };
-    let force = force_workers();
+    let force = force_count;
     let worker_count = if force {
         threads.min(tasks.len().max(1))
     } else {
@@ -749,6 +760,9 @@ pub(crate) fn check_parallel(
     const EVICT_STEP_IE: usize = WAVE_ALIGN;
     let arena_total = seed.arena_nodes();
     let evict_start = seed.evict_start_ie().max(WAVE_ALIGN).min(arena_total);
+    // Half of the arena's bytes. Less than the 560 MiB makes mathlib read the
+    // same pages again and again: with 320 MiB it took 8 % longer.
+    let file_budget = (arena_total * 8).min(560 << 20);
     let max_claimed_ie = AtomicUsize::new(evict_start);
     let checked_since_evict = AtomicUsize::new(0);
     let evict_lock = Mutex::new((evict_start, 0u32));
@@ -759,7 +773,7 @@ pub(crate) fn check_parallel(
     }
     if !use_sliding {
         *parts.lock().unwrap() = (0..worker_count)
-            .map(|w| order.len() * w / worker_count..order.len() * (w + 1) / worker_count)
+            .map(|w| tasks.len() * w / worker_count..tasks.len() * (w + 1) / worker_count)
             .collect();
     }
     let claim = |worker: usize, size: usize| -> Option<std::ops::Range<usize>> {
@@ -768,13 +782,13 @@ pub(crate) fn check_parallel(
         if use_sliding {
             loop {
                 let cur = next_pos.load(Relaxed);
-                if cur >= order.len() {
+                if cur >= tasks.len() {
                     active_lo[worker].store(usize::MAX, Relaxed);
                     active_hi[worker].store(0, Relaxed);
                     return None;
                 }
-                let rem = order.len() - cur;
-                let small_file = order.len() < 10_000;
+                let rem = tasks.len() - cur;
+                let small_file = tasks.len() < 10_000;
                 let step = if small_file && rem <= worker_count * 128 {
                     1
                 } else if !small_file && rem <= worker_count * 4 {
@@ -792,8 +806,8 @@ pub(crate) fn check_parallel(
                     .is_ok()
                 {
                     let mut max_proof_ie = 0usize;
-                    for &i in &order[cur..cur + step] {
-                        let m = tasks[i].max_expr_index();
+                    for task in &tasks[cur..cur + step] {
+                        let m = task.max_expr_index();
                         if m >= evict_start && m > max_proof_ie {
                             max_proof_ie = m;
                         }
@@ -831,8 +845,15 @@ pub(crate) fn check_parallel(
                         active_hi[worker].store(0, std::sync::atomic::Ordering::Release);
                         0
                     };
-                    if delta > 0
-                        && checked_since_evict.fetch_add(delta, Relaxed) + delta >= EVICT_STEP_IE
+                    let due = delta > 0
+                        && checked_since_evict.fetch_add(delta, Relaxed) + delta >= EVICT_STEP_IE;
+                    // One worker's arena is not split: what it reads again
+                    // lies among the proofs behind it, and is evicted once
+                    // that is too much.
+                    let over = worker_count == 1
+                        && crate::arena::interner::resident_file_bytes()
+                            .map_or(due, |bytes| bytes > file_budget);
+                    if (due || over)
                         && let Ok(mut evicted_floor) = evict_lock.try_lock()
                     {
                         checked_since_evict.store(0, Relaxed);
@@ -848,19 +869,20 @@ pub(crate) fn check_parallel(
                             }
                         }
                         busy[..n_busy].sort_unstable();
-                        let pre_rss = if std::env::var("AITP_LOAD_TIMING").is_ok_and(|v| v == "1") {
-                            std::fs::read_to_string("/proc/self/status").ok().map(|st| {
-                                let pick = |k: &str| {
-                                    st.lines().find(|l| l.starts_with(k)).unwrap_or("").trim().to_string()
-                                };
-                                format!("pre={} {}", pick("RssFile:"), pick("VmHWM:"))
-                            })
-                        } else {
-                            None
-                        };
                         let (ref mut evicted_floor, ref mut sweep_count) = *evicted_floor;
                         *sweep_count = sweep_count.wrapping_add(1);
-                        let full_sweep = (*sweep_count & 7) == 0;
+                        let full_sweep = if worker_count == 1 {
+                            over
+                        } else if arena_total >= 100_000_000 {
+                            (*sweep_count & 3) == 0
+                        } else {
+                            (*sweep_count & 7) == 0
+                        };
+                        if *sweep_count % 32 == 0 {
+                            seed.evict_name_text();
+                            // SAFETY: `tasks` is alive and only read.
+                            unsafe { task_pages.evict() };
+                        }
                         let floor = if full_sweep { evict_start } else { *evicted_floor };
                         let safe_prefix = if n_busy > 0 {
                             busy[0].0.min(limit)
@@ -868,10 +890,8 @@ pub(crate) fn check_parallel(
                             limit
                         } & !511;
                         let mut cursor = floor;
-                        let mut evicted_ie = 0usize;
                         if safe_prefix > cursor {
                             seed.evict_arena_range(cursor, safe_prefix);
-                            evicted_ie += safe_prefix - cursor;
                             if safe_prefix > *evicted_floor {
                                 *evicted_floor = safe_prefix;
                             }
@@ -881,7 +901,6 @@ pub(crate) fn check_parallel(
                             let end = alo.min(limit) & !511;
                             if end > cursor {
                                 seed.evict_arena_range(cursor, end);
-                                evicted_ie += end - cursor;
                             }
                             cursor = cursor.max(ahi);
                         }
@@ -889,18 +908,6 @@ pub(crate) fn check_parallel(
                             let end = limit & !511;
                             if end > cursor {
                                 seed.evict_arena_range(cursor, end);
-                                evicted_ie += end - cursor;
-                            }
-                        }
-                        if let Some(pre) = pre_rss {
-                            if let Ok(st) = std::fs::read_to_string("/proc/self/status") {
-                                let pick = |k: &str| {
-                                    st.lines().find(|l| l.starts_with(k)).unwrap_or("").trim().to_string()
-                                };
-                                eprintln!(
-                                    "[aitp evict] limit={} ev={} {} | post={} {} {} {}",
-                                    limit, evicted_ie, pre, pick("VmRSS:"), pick("VmHWM:"), pick("RssAnon:"), pick("RssFile:")
-                                );
                             }
                         }
                     }
@@ -943,6 +950,57 @@ pub(crate) fn check_parallel(
             malloc_trim(0);
         }
     }
+    // What each worker still holds of the run it claimed, as `start << 32 | end`.
+    // Once no run is left to claim, an idle worker takes the later half of the
+    // longest: a single declaration can take most of a second, and the rest of
+    // its run would wait for it.
+    let held: Vec<AtomicU64> = (0..worker_count).map(|_| AtomicU64::new(0)).collect();
+    let pack = |start: usize, end: usize| (start as u64) << 32 | end as u64;
+    let unpack = |run: u64| ((run >> 32) as usize, run as u32 as usize);
+    let next_held = |worker: usize| -> Option<usize> {
+        let mut run = held[worker].load(Relaxed);
+        loop {
+            let (start, end) = unpack(run);
+            if start >= end {
+                return None;
+            }
+            match held[worker].compare_exchange_weak(run, pack(start + 1, end), Relaxed, Relaxed) {
+                Ok(_) => return Some(start),
+                Err(now) => run = now,
+            }
+        }
+    };
+    let steal = |worker: usize| -> bool {
+        // Shorter runs end before a thief has warmed up.
+        const MIN_LEFT: usize = 32;
+        loop {
+            let (left, victim, run) = held
+                .iter()
+                .enumerate()
+                .map(|(victim, slot)| {
+                    let run = slot.load(Relaxed);
+                    let (start, end) = unpack(run);
+                    (end.saturating_sub(start), victim, run)
+                })
+                .max()
+                .expect("at least one worker");
+            if left < MIN_LEFT {
+                return false;
+            }
+            let (start, end) = unpack(run);
+            let mid = start + left / 2;
+            if held[victim]
+                .compare_exchange(run, pack(start, mid), Relaxed, Relaxed)
+                .is_ok()
+            {
+                use std::sync::atomic::Ordering::Release;
+                active_lo[worker].store(active_lo[victim].load(Relaxed), Release);
+                active_hi[worker].store(active_hi[victim].load(Relaxed), Release);
+                held[worker].store(pack(mid, end), Relaxed);
+                return true;
+            }
+        }
+    };
     let next_slice = AtomicUsize::new(0);
     let finished = (Mutex::new(0usize), std::sync::Condvar::new());
     let panicked = std::sync::atomic::AtomicBool::new(false);
@@ -993,15 +1051,20 @@ pub(crate) fn check_parallel(
                         #[cfg(feature = "attribution")]
                         crate::attribution::worker(worker);
                         let default_chunk = if use_sliding {
-                            let min_chunk = if tasks.len() < 10_000 { 16 } else { 64 };
-                            (tasks.len() / (worker_count * 24)).clamp(min_chunk, 768)
+                            // Every switch to a distant run repeats work that the
+                            // worker before it had cached, so runs are long.
+                            if tasks.len() < 10_000 {
+                                (tasks.len() / (worker_count * 24)).clamp(16, 768)
+                            } else if worker_count == 1 {
+                                // Often enough to look at `file_budget`.
+                                64
+                            } else {
+                                (tasks.len() / (worker_count * 6)).clamp(64, 1024)
+                            }
                         } else {
                             16
                         };
-                        let chunk = chunk_override()
-                            .or_else(|| force.then_some(1))
-                            .unwrap_or(default_chunk);
-                        let mut claimed = 0..0;
+                        let chunk = if force { 1 } else { default_chunk };
                         let mut local_done = 0usize;
                         let cost = crate::declcost::enabled().then(crate::declcost::Counter::new);
                         let mut costs = Vec::new();
@@ -1009,30 +1072,43 @@ pub(crate) fn check_parallel(
                             if panicked.load(Relaxed) {
                                 break;
                             }
-                            if claimed.is_empty() {
+                            let mut stolen = false;
+                            let next = next_held(worker).or_else(|| {
                                 if local_done > 0 {
                                     done.fetch_add(local_done, Relaxed);
                                     local_done = 0;
                                 }
                                 #[cfg(feature = "attribution")]
                                 let claim_time = std::time::Instant::now();
-                                claimed = claim(worker, chunk).unwrap_or(0..0);
+                                let claimed = claim(worker, chunk).unwrap_or(0..0);
+                                held[worker].store(pack(claimed.start, claimed.end), Relaxed);
                                 #[cfg(feature = "attribution")]
                                 crate::attribution::claimed(claimed.len(), claim_time.elapsed().as_nanos() as u64);
-                            }
-                            let Some(pos) = claimed.next() else {
+                                if claimed.is_empty() {
+                                    stolen = steal(worker);
+                                }
+                                next_held(worker)
+                            });
+                            let Some(pos) = next else {
+                                // Others may have taken all it stole.
+                                if stolen {
+                                    continue;
+                                }
                                 break;
                             };
-                            let index = order[pos];
+                            let index = pos;
                             // A fresh kernel now and then frees what the old
-                            // one accumulated (caches, interned levels).
+                            // one accumulated (caches, interned levels). What
+                            // is stolen comes before declarations this worker
+                            // has checked, so it starts from nothing, not even
+                            // the values that a renewal keeps.
                             since_renewal += 1;
                             let renewal = if tasks.len() > 200_000 {
                                 LARGE_RENEWAL
                             } else {
                                 RENEWAL
                             };
-                            if since_renewal > renewal {
+                            if since_renewal > renewal || stolen {
                                 since_renewal = 0;
                                 #[cfg(feature = "attribution")]
                                 if let Some(old) = kernel.as_ref() {
@@ -1041,7 +1117,13 @@ pub(crate) fn check_parallel(
                                         "before":old.profile_tables()
                                     }));
                                 }
-                                let storage = kernel.take().map(|mut k| k.take_hc_storage());
+                                let old = kernel.take();
+                                let storage = if stolen {
+                                    drop(old);
+                                    None
+                                } else {
+                                    old.map(|mut k| k.take_hc_storage())
+                                };
                                 #[cfg(all(target_os = "linux", target_env = "gnu"))]
                                 {
                                     static TRIM_TICK: std::sync::atomic::AtomicUsize =
@@ -1117,6 +1199,8 @@ pub(crate) fn check_parallel(
             }
         }
     });
+    // A declaration nobody took must not pass for a checked one.
+    assert_eq!(done.load(Relaxed), tasks.len(), "declarations lost by the scheduler");
     // Retry with the full recursion limit, on a thread with a full stack.
     let mut retry = retry.into_inner().unwrap();
     retry.sort_unstable();

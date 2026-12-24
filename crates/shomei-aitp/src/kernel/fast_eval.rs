@@ -35,23 +35,19 @@ const QUOT_MK: &str = "s4:Quots2:mk";
 const QUOT_LIFT: &str = "s4:Quots4:lift";
 const QUOT_IND: &str = "s4:Quots3:ind";
 
-/// Nursery GC trigger thresholds (~3.2 MiB nodes + ~1.6 MiB args per half-space).
-const GC_NODE_LIMIT: usize = 200_000;
+/// Nursery GC trigger thresholds (~1.6 MiB nodes + ~0.8 MiB args per half-space).
+/// Every worker has one: on reachability, twice as much saves 2 % of the
+/// instructions for 11 MiB.
+const GC_NODE_LIMIT: usize = 100_000;
 
 fn fast_eval_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("AITP_FAST_EVAL").map_or(true, |v| v != "0"))
 }
 
-fn gc_node_limit() -> usize {
-    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *LIMIT.get_or_init(|| {
-        std::env::var("AITP_GC_LIMIT")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or(GC_NODE_LIMIT)
-    })
+#[inline(always)]
+const fn gc_node_limit() -> usize {
+    GC_NODE_LIMIT
 }
 
 /// Step limit for a single closed-Boolean evaluation.
@@ -62,6 +58,8 @@ const MAX_FRAME_DEPTH: usize = 1 << 22;
 const MAX_INLINE_SIZE: usize = 48;
 const MAX_INLINE_DEPTH: u8 = 16;
 const MAX_IR_NODES: usize = 200_000;
+/// IR nodes an open disproof may add to the compiler (see `fast_eval_disprove_open`).
+const OPEN_IR_BUDGET: usize = 16_384;
 
 // ---------------------------------------------------------------------------
 // Tagged 32-bit value handles (unboxed small Nat / Bool / Erased + heap ptrs)
@@ -301,6 +299,12 @@ enum DefKind {
         /// For a K-like recursor (`Eq.rec`): its constructor's indices,
         /// compiled over the parameters (`Bvar(0)` is the last parameter).
         k_indices: Option<Rc<[IrId]>>,
+        /// For a non-`Prop` 1-constructor structure recursor (`PSigma.rec`,
+        /// `Prod.rec`, `Subtype.rec`, etc.) where structure-eta applies
+        /// unconditionally: pre-compiled `Proj(ctor, i, Bvar(0))` IRs so a
+        /// non-constructor major (e.g. an opaque theorem returning `PSigma`)
+        /// still reduces lazily without forcing unused fields.
+        struct_eta_projs: Option<Rc<[IrId]>>,
         /// Bit `i` (0..64) set iff argument `i` (0..=major_at) is referenced by
         /// any rule or is the major premise.
         used_mask: u64,
@@ -324,6 +328,10 @@ struct IrAnalysis {
     arity: u16,
     used_mask: u64,
     cheap_ctor: bool,
+    /// Whether the node leaves out what tells its term from others: it holds
+    /// a `Stuck` part (every type is one), or a constant with universe
+    /// levels.
+    lossy: bool,
 }
 
 struct Compiler {
@@ -338,10 +346,9 @@ struct Compiler {
     /// and compiling it again on every evaluation would soon fill the IR.
     strings: HashMap<Box<str>, IrId>,
     opt_cache: HashMap<IrId, IrId>,
-    /// Capture depth (`highest_bvar + 1`) for each IR node.
+    /// Capture depth (`highest_bvar + 1`) for each IR node. Exact: a
+    /// variable too deep for it is compiled to `Stuck` (`push_ir`).
     ir_capture: Vec<u16>,
-    // `Bvar(u16::MAX)` needs one more slot than `ir_capture` can represent.
-    capture_overflow: bool,
     analysis: Vec<IrAnalysis>,
     /// Cached `(depth_plus_1, free_bvar_mask)` per `IrId` for `extract_closed_key`.
     ir_free: Vec<(u16, u64)>,
@@ -366,6 +373,12 @@ struct Compiler {
     /// Lazily compiled real Lean bodies for `NatOp` constants, used only when
     /// open-term neutral disproof passes a neutral/local argument to a native op.
     native_fallbacks: [Option<Option<(u16, IrId)>>; 16],
+    /// Compilation stops (compiling to `Stuck`) once `ir` reaches this
+    /// length: `MAX_IR_NODES`, or less for a budgeted open disproof.
+    ir_limit: usize,
+    /// A budgeted compilation ran out: compiled definitions may contain
+    /// `Stuck` parts, so the next evaluation starts from a fresh compiler.
+    ir_exhausted: bool,
 }
 
 impl Compiler {
@@ -380,7 +393,6 @@ impl Compiler {
             strings: HashMap::default(),
             opt_cache: HashMap::default(),
             ir_capture: Vec::with_capacity(1024),
-            capture_overflow: false,
             analysis: Vec::with_capacity(1024),
             ir_free: Vec::with_capacity(1024),
             resolving_depth: 0,
@@ -398,6 +410,8 @@ impl Compiler {
             bool_false_ir: IrId(0),
             stuck_ir: IrId(0),
             native_fallbacks: [None; 16],
+            ir_limit: MAX_IR_NODES,
+            ir_exhausted: false,
         };
         c.bool_true_def = c.intern_def(Name::new(BOOL_TRUE));
         c.bool_false_def = c.intern_def(Name::new(BOOL_FALSE));
@@ -411,6 +425,7 @@ impl Compiler {
         c.bool_true_ir = c.push_ir_raw(Ir::Bool(true), 0);
         c.bool_false_ir = c.push_ir_raw(Ir::Bool(false), 0);
         c.stuck_ir = c.push_ir_raw(Ir::Stuck, 0);
+        c.analysis[c.stuck_ir.0 as usize].lossy = true;
         c
     }
 
@@ -515,9 +530,10 @@ impl Compiler {
             }
         }
         let idx = id.0 as usize;
-        let tag = depth.saturating_add(1);
+        // 0 marks an empty entry; the largest depth has no tag.
+        let tag = depth.wrapping_add(1);
         let (cached_tag, cached_mask) = self.ir_free[idx];
-        if cached_tag == tag {
+        if cached_tag == tag && tag != 0 {
             return cached_mask;
         }
         let mut mask = 0u64;
@@ -550,12 +566,11 @@ impl Compiler {
             Ir::Bool(true) => return self.bool_true_ir,
             Ir::Bool(false) => return self.bool_false_ir,
             Ir::Stuck => return self.stuck_ir,
-            _ if self.ir.len() >= MAX_IR_NODES => return self.stuck_ir,
+            _ if self.ir.len() >= self.ir_limit => return self.stuck_ir,
+            // Its capture depth would not fit.
+            Ir::Bvar(u16::MAX) | Ir::EtaWrap { outer_var: u16::MAX, .. } => return self.stuck_ir,
             Ir::SmallNat(_) | Ir::Nat(_) | Ir::Const(_) | Ir::Local(_) => 0,
-            Ir::Bvar(idx) => {
-                self.capture_overflow |= idx == u16::MAX;
-                idx.saturating_add(1)
-            }
+            Ir::Bvar(idx) => idx + 1,
             Ir::App {
                 head,
                 args_start,
@@ -607,16 +622,54 @@ impl Compiler {
             Ir::Native2 { a, b, .. } => {
                 self.ir_capture[a.0 as usize].max(self.ir_capture[b.0 as usize])
             }
-            Ir::EtaWrap { outer_var, .. } => outer_var.saturating_add(1),
+            Ir::EtaWrap { outer_var, .. } => outer_var + 1,
         };
-        self.push_ir_raw(node, cap)
+        let lossy = self.has_lossy_child(node);
+        let id = self.push_ir_raw(node, cap);
+        self.analysis[id.0 as usize].lossy = lossy;
+        id
+    }
+
+    #[inline]
+    fn is_lossy(&self, id: IrId) -> bool {
+        self.analysis[id.0 as usize].lossy
+    }
+
+    #[inline]
+    fn has_lossy_child(&self, node: Ir) -> bool {
+        match node {
+            Ir::Erased
+            | Ir::Bvar(_)
+            | Ir::SmallNat(_)
+            | Ir::Nat(_)
+            | Ir::Bool(_)
+            | Ir::Const(_)
+            | Ir::Local(_) => false,
+            Ir::Stuck => true,
+            Ir::App { head, args_start, args_len } => {
+                let s = args_start as usize;
+                self.is_lossy(head)
+                    || self.ir_args[s..s + args_len as usize].iter().any(|&a| self.is_lossy(a))
+            }
+            Ir::Lam { body: a, .. }
+            | Ir::Proj { target: a, .. }
+            | Ir::EtaWrap { fallback_lam: a, .. } => self.is_lossy(a),
+            Ir::Let { val: a, body: b } | Ir::Native2 { a, b, .. } => {
+                self.is_lossy(a) || self.is_lossy(b)
+            }
+            Ir::IfBool { cond: a, on_false: b, on_true: c }
+            | Ir::CaseNat { target: a, on_zero: b, on_succ: c }
+            | Ir::CaseList { target: a, on_nil: b, on_cons: c } => {
+                self.is_lossy(a) || self.is_lossy(b) || self.is_lossy(c)
+            }
+        }
     }
 
     fn push_app(&mut self, head: IrId, args: &[IrId]) -> IrId {
         if args.is_empty() {
             return head;
         }
-        if self.ir.len() >= MAX_IR_NODES {
+        if self.ir.len() >= self.ir_limit {
             return self.stuck_ir;
         }
         let Ok(len) = u16::try_from(args.len()) else {
@@ -710,7 +763,7 @@ impl Compiler {
     fn used_params(&self, ir: IrId, arity: u16) -> u64 {
         fn walk(c: &Compiler, id: IrId, arity: u32, depth: u32, mask: &mut u64) {
             // All variables below this node are bound by inner binders.
-            if !c.capture_overflow && u32::from(c.ir_capture[id.0 as usize]) <= depth {
+            if u32::from(c.ir_capture[id.0 as usize]) <= depth {
                 return;
             }
             match c.ir[id.0 as usize] {
@@ -849,7 +902,7 @@ impl Compiler {
         if delta == 0 || self.ir_capture[id.0 as usize] <= cutoff {
             return id;
         }
-        if self.ir.len() >= MAX_IR_NODES {
+        if self.ir.len() >= self.ir_limit {
             return self.stuck_ir;
         }
         match self.ir[id.0 as usize] {
@@ -1153,7 +1206,7 @@ impl Compiler {
         if ar == 0 {
             return body;
         }
-        if self.ir.len() >= MAX_IR_NODES {
+        if self.ir.len() >= self.ir_limit {
             return self.stuck_ir;
         }
         let (uses, under_lam) = self.count_param_uses(body, ar);
@@ -1197,7 +1250,7 @@ impl Compiler {
             if (c.ir_capture[id.0 as usize] as usize) <= depth {
                 return id;
             }
-            if c.ir.len() >= MAX_IR_NODES {
+            if c.ir.len() >= c.ir_limit {
                 return c.stuck_ir;
             }
             match c.ir[id.0 as usize] {
@@ -1396,7 +1449,7 @@ impl Compiler {
     }
 
     fn compile_expr(&mut self, kernel: &Kernel, nats: &mut NatStore, expr: ExprId) -> IrId {
-        if self.ir.len() >= MAX_IR_NODES {
+        if self.ir.len() >= self.ir_limit {
             return self.stuck_ir;
         }
         if let Some(&id) = self.expr_cache.get(&expr) {
@@ -1427,7 +1480,9 @@ impl Compiler {
                         self.push_ir(Ir::Stuck)
                     } else {
                         let def_id = self.intern_def(name);
-                        self.push_ir(Ir::Const(def_id))
+                        let id = self.push_ir(Ir::Const(def_id));
+                        self.analysis[id.0 as usize].lossy |= !levels.is_empty();
+                        id
                     }
                 } else {
                     self.push_ir(Ir::Stuck)
@@ -1479,6 +1534,7 @@ impl Compiler {
                         u16::try_from(info.fields),
                         u16::try_from(idx),
                     )
+                    && num_params.checked_add(num_fields).is_some()
                 {
                     let ctor_def = self.intern_def(info.ctor);
                     let target_ir = self.compile_expr(kernel, nats, target);
@@ -1494,6 +1550,7 @@ impl Compiler {
                 }
             }
             Node::String(value) => self.compile_string(kernel, value.as_str()),
+            Node::ByteArray(value) => self.compile_byte_array(kernel, value.as_bytes()),
             Node::Local(id) => {
                 if id < H_LOCAL_MAX as usize {
                     self.push_ir(Ir::Local(id as u32))
@@ -1518,7 +1575,74 @@ impl Compiler {
         id
     }
 
+    fn compile_byte_array(&mut self, kernel: &Kernel, bytes: &[u8]) -> IrId {
+        const NAMES: [&str; 6] = [
+            "s9:ByteArrays2:mk",
+            "s5:Arrays2:mk",
+            "s5:UInt8",
+            "s5:UInt8s5:ofNat",
+            "s4:Lists3:nil",
+            "s4:Lists4:cons",
+        ];
+        if NAMES
+            .iter()
+            .any(|name| kernel.visible_constant(&Name::new(name)).is_none())
+            || kernel
+                .classify_constructor(&Name::new(NAMES[0]))
+                .map(|(p, f, _)| (p, f))
+                != Some((0, 1))
+            || kernel
+                .classify_constructor(&Name::new(NAMES[1]))
+                .map(|(p, f, _)| (p, f))
+                != Some((1, 1))
+            || kernel
+                .classify_constructor(&Name::new(NAMES[4]))
+                .map(|(p, f, _)| (p, f))
+                != Some((1, 0))
+            || kernel
+                .classify_constructor(&Name::new(NAMES[5]))
+                .map(|(p, f, _)| (p, f))
+                != Some((1, 2))
+        {
+            return self.push_ir(Ir::Stuck);
+        }
+        let [ba_mk, arr_mk, u8_ty, of_nat, nil, cons] = NAMES.map(|name| {
+            let def = self.intern_def(Name::new(name));
+            self.push_ir(Ir::Const(def))
+        });
+        let mut list = self.push_app(nil, &[u8_ty]);
+        for &b in bytes.iter().rev() {
+            let code = self.push_ir(Ir::SmallNat(u32::from(b)));
+            let elem = self.push_app(of_nat, &[code]);
+            list = self.push_app(cons, &[u8_ty, elem, list]);
+        }
+        let arr = self.push_app(arr_mk, &[u8_ty, list]);
+        self.push_app(ba_mk, &[arr])
+    }
+
     fn compile_string_uncached(&mut self, kernel: &Kernel, value: &str) -> IrId {
+        if kernel.format_v32 {
+            let Some(info) = kernel.structures.get(&Name::new(super::literal::STRING)) else {
+                return self.push_ir(Ir::Stuck);
+            };
+            // A deferred `String` has them per worker (`with_fast_eval`).
+            let is_valid_fields = kernel
+                .proof_fields
+                .get(&info.ctor)
+                .or_else(|| kernel.local_proof_fields.get(&info.ctor))
+                .is_some_and(|pf| pf.as_slice() == [false, true]);
+            if info.num_params != 0 || info.fields != 2 || !is_valid_fields {
+                return self.push_ir(Ir::Stuck);
+            }
+            let ba = self.compile_byte_array(kernel, value.as_bytes());
+            if matches!(self.ir[ba.0 as usize], Ir::Stuck) {
+                return self.push_ir(Ir::Stuck);
+            }
+            let ctor_def = self.intern_def(info.ctor);
+            let head = self.push_ir(Ir::Const(ctor_def));
+            let proof = self.push_ir(Ir::Erased);
+            return self.push_app(head, &[ba, proof]);
+        }
         const NAMES: [&str; 5] = [
             "s6:Strings6:ofList",
             "s4:Char",
@@ -1529,6 +1653,14 @@ impl Compiler {
         if NAMES
             .iter()
             .any(|name| kernel.visible_constant(&Name::new(name)).is_none())
+            || kernel
+                .classify_constructor(&Name::new(NAMES[3]))
+                .map(|(p, f, _)| (p, f))
+                != Some((1, 0))
+            || kernel
+                .classify_constructor(&Name::new(NAMES[4]))
+                .map(|(p, f, _)| (p, f))
+                != Some((1, 2))
         {
             return self.push_ir(Ir::Stuck);
         }
@@ -1550,7 +1682,7 @@ impl Compiler {
     /// argument erasure, `Native2`, `IfBool`, `CaseNat`, and 1-ctor structure
     /// recursor projection lowering.
     fn opt_ir(&mut self, kernel: &mut Kernel, nats: &mut NatStore, id: IrId, depth: u8) -> IrId {
-        if self.ir.len() >= MAX_IR_NODES {
+        if self.ir.len() >= self.ir_limit {
             return self.stuck_ir;
         }
         if depth > 0 && self.resolving_depth == 0 && self.ir_capture[id.0 as usize] == 0 {
@@ -1561,7 +1693,7 @@ impl Compiler {
             return cached;
         }
         let out = self.opt_ir_inner(kernel, nats, id, depth);
-        if cacheable && self.ir.len() < MAX_IR_NODES {
+        if cacheable && self.ir.len() < self.ir_limit {
             self.opt_cache.insert(id, out);
             self.opt_cache.insert(out, out);
         }
@@ -2448,7 +2580,7 @@ impl Compiler {
             DefKind::Unresolved(name) => name,
             _ => return,
         };
-        if self.ir.len() >= MAX_IR_NODES {
+        if self.ir.len() >= self.ir_limit {
             self.defs[def_id as usize] = DefKind::Stuck;
             return;
         }
@@ -2637,6 +2769,28 @@ impl Compiler {
                 && ctor_params == 1
                 && rules.len() == 2
                 && k_indices.is_none();
+            let struct_eta_projs = if rec.structure.is_some()
+                && !rec.major_sort_check
+                && rec.structure_sort.is_none()
+                && rules.len() == 1
+            {
+                let (ctor_def, field_arity, _) = rules[0];
+                let bvar0 = self.push_ir(Ir::Bvar(0));
+                let projs: Rc<[IrId]> = (0..field_arity)
+                    .map(|field_idx| {
+                        self.push_ir(Ir::Proj {
+                            ctor_def,
+                            num_params: ctor_params,
+                            num_fields: field_arity,
+                            field_idx,
+                            target: bvar0,
+                        })
+                    })
+                    .collect();
+                Some(projs)
+            } else {
+                None
+            };
             self.resolving_depth -= 1;
             self.defs[def_id as usize] = DefKind::Rec {
                 before,
@@ -2647,6 +2801,7 @@ impl Compiler {
                 is_list_rec,
                 is_decidable_rec,
                 k_indices,
+                struct_eta_projs,
                 used_mask,
                 rules,
             };
@@ -2660,6 +2815,10 @@ impl Compiler {
                 self.defs[def_id as usize] = DefKind::Stuck;
                 return;
             };
+            if num_params.checked_add(num_fields).is_none() {
+                self.defs[def_id as usize] = DefKind::Stuck;
+                return;
+            }
             let proof_mask = if !self.keep_proof_fields {
                 kernel.fast_proof_mask(name, num_params as usize, num_fields as usize)
             } else {
@@ -3446,11 +3605,12 @@ impl FastEvalState {
             (Some(_), None) => false,
             (None, None) => false,
         };
-        let need_full_reset = self.env_len != env_len
+        let need_full_reset = env_len < self.env_len
             || self.has_nat != has_nat
             || self.has_bool != has_bool
             || order_regressed
             || self.compiler.ir.len() >= MAX_IR_NODES
+            || self.compiler.ir_exhausted
             || self.compiler.defs.len() > 8_192
             || self.nats.bytes() > (8 << 20);
         if need_full_reset {
@@ -3465,9 +3625,9 @@ impl FastEvalState {
             // Always clear transient ExprId -> IrId cache so overlay arena
             // truncations can never alias a stale ExprId.
             self.compiler.expr_cache.clear();
-            if self.order_limit != order_limit {
-                // `order_limit` grew monotonically: constants that were
-                // previously invisible (`DefKind::Stuck`) may now be visible.
+            if self.order_limit != order_limit || self.env_len != env_len {
+                // `order_limit` / `env_len` grew monotonically: constants that
+                // were previously invisible (`DefKind::Stuck`) may now be visible.
                 for (i, kind) in self.compiler.defs.iter_mut().enumerate() {
                     if matches!(kind, DefKind::Stuck) {
                         *kind = DefKind::Unresolved(self.compiler.def_names[i]);
@@ -3524,7 +3684,7 @@ impl FastEvalState {
 
 struct Machine<'a> {
     kernel: &'a mut Kernel,
-    compiler: Compiler,
+    pub(super) compiler: Compiler,
     heap: Heap,
     nats: NatStore,
     memo: FnMemo,
@@ -4917,6 +5077,9 @@ impl<'a> Machine<'a> {
                             fallback_lam,
                         } => {
                             let clo = self.eval_eta_wrap(arity, outer_var, drop_mask, fallback_lam);
+                            if clo == H::STUCK {
+                                return Err(Stuck);
+                            }
                             mode = EvalMode::Return(clo);
                         }
                         Ir::Let { val, body } => {
@@ -6631,73 +6794,98 @@ impl<'a> Machine<'a> {
             }
         }
 
-        // General constructor match (including unboxed `Bool` and `Nat`).
+        // General constructor match (including unboxed `Bool` and `Nat`),
+        // falling back to structure-eta for unconditional 1-constructor
+        // structures (e.g. `PSigma.casesOn` on an opaque theorem).
         let mut single_field = H::ERASED;
-        let (ctor_def, fields_start, fields_len, use_single) =
-            if let Some(b) = major.as_bool() {
-                let c = if b {
-                    self.compiler.bool_true_def
-                } else {
-                    self.compiler.bool_false_def
-                };
-                (c, 0, 0, false)
-            } else if let Some(n) = major.as_small_nat() {
-                if !is_nat_rec {
-                    return Err(Stuck);
-                }
-                if n == 0 {
-                    (self.compiler.nat_zero_def, 0, 0, false)
-                } else {
-                    single_field = H::small_nat(n - 1);
-                    (self.compiler.nat_succ_def, 0, 1, true)
-                }
-            } else if major.is_imm() {
-                return Err(Stuck);
+        let matched = if let Some(b) = major.as_bool() {
+            let c = if b {
+                self.compiler.bool_true_def
             } else {
-                match self.heap.nodes[major.0 as usize] {
-                    Obj::App {
-                        def_id,
-                        args_start,
-                        args_len,
-                    } => {
-                        if (args_len as usize) < ctor_params {
-                            return Err(Stuck);
-                        }
-                        (
-                            def_id,
-                            args_start as usize + ctor_params,
-                            args_len as usize - ctor_params,
-                            false,
-                        )
-                    }
-                    Obj::Nat(id) if is_nat_rec => {
-                        if self.nats.is_zero(id) {
-                            (self.compiler.nat_zero_def, 0, 0, false)
-                        } else {
-                            let pred =
-                                self.nats.pred(id, &self.kernel.arena).map_err(|_| Stuck)?;
-                            single_field = if let Some(s) = self.nats.as_small(pred)
-                                && s < SMALL_NAT_LIMIT as u64
-                            {
-                                H::small_nat(s as u32)
-                            } else {
-                                self.heap.alloc(Obj::Nat(pred))
-                            };
-                            (self.compiler.nat_succ_def, 0, 1, true)
-                        }
-                    }
-                    _ => return Err(Stuck),
-                }
+                self.compiler.bool_false_def
             };
-
-        let rule_ir = match &self.compiler.defs[rec_def as usize] {
-            DefKind::Rec { rules, .. } => rules
-                .iter()
-                .find(|&&(c, arity, _)| c == ctor_def && arity as usize == fields_len)
-                .map(|&(_, _, ir)| ir),
-            _ => None,
+            Some((c, 0, 0, false))
+        } else if let Some(n) = major.as_small_nat() {
+            if !is_nat_rec {
+                return Err(Stuck);
+            }
+            if n == 0 {
+                Some((self.compiler.nat_zero_def, 0, 0, false))
+            } else {
+                single_field = H::small_nat(n - 1);
+                Some((self.compiler.nat_succ_def, 0, 1, true))
+            }
+        } else if major.is_imm() {
+            None
+        } else {
+            match self.heap.nodes[major.0 as usize] {
+                Obj::App {
+                    def_id,
+                    args_start,
+                    args_len,
+                } if (args_len as usize) >= ctor_params => Some((
+                    def_id,
+                    args_start as usize + ctor_params,
+                    args_len as usize - ctor_params,
+                    false,
+                )),
+                Obj::Nat(id) if is_nat_rec => {
+                    if self.nats.is_zero(id) {
+                        Some((self.compiler.nat_zero_def, 0, 0, false))
+                    } else {
+                        let pred = self.nats.pred(id, &self.kernel.arena).map_err(|_| Stuck)?;
+                        single_field = if let Some(s) = self.nats.as_small(pred)
+                            && s < SMALL_NAT_LIMIT as u64
+                        {
+                            H::small_nat(s as u32)
+                        } else {
+                            self.heap.alloc(Obj::Nat(pred))
+                        };
+                        Some((self.compiler.nat_succ_def, 0, 1, true))
+                    }
+                }
+                _ => None,
+            }
         };
-        let Some(rule_ir) = rule_ir else {
+
+        let (rule_ir, fields_start, fields_len, use_single) = if let Some((
+            ctor_def,
+            fs,
+            fl,
+            us,
+        )) = matched
+            && let DefKind::Rec { rules, .. } = &self.compiler.defs[rec_def as usize]
+            && let Some(ir) = rules
+                .iter()
+                .find(|&&(c, arity, _)| c == ctor_def && arity as usize == fl)
+                .map(|&(_, _, ir)| ir)
+        {
+            (ir, fs, fl, us)
+        } else if major != H::ERASED
+            && major != H::STUCK
+            && !(self.allow_locals && major.is_local_neutral())
+            && let DefKind::Rec {
+                struct_eta_projs: Some(projs),
+                rules,
+                ..
+            } = &self.compiler.defs[rec_def as usize]
+        {
+            let projs = projs.clone();
+            let rule_ir = rules[0].2;
+            let (env_start, env_len) = self.heap.push_args(&[major]);
+            let fs = self.heap.args.len();
+            let fl = projs.len();
+            self.heap.args.reserve(fl);
+            for &proj_ir in projs.iter() {
+                let th = self.heap.alloc(Obj::Thunk {
+                    ir: proj_ir,
+                    env_start,
+                    env_len,
+                });
+                self.heap.args.push(th);
+            }
+            (rule_ir, fs, fl, false)
+        } else {
             return Err(Stuck);
         };
 
@@ -6812,6 +7000,11 @@ impl Machine<'_> {
     /// (irrelevance). Both are values of one type, so the constructors'
     /// parameters and universe levels, which that type determines, are not
     /// compared. `false` when equality cannot be established.
+    ///
+    /// Values leave things out: every type is `STUCK`, and the instances of
+    /// a definition at different universe levels share its body and its
+    /// value. Two equal handles therefore do not make two equal terms unless
+    /// nothing is left out of them (`identifies_term`).
     fn prove_equal(&mut self, a: H, b: H) -> R<bool> {
         let has_nat = self.kernel.has_nat();
         let has_bool = self.kernel.is_canonical_bool();
@@ -6824,16 +7017,17 @@ impl Machine<'_> {
     }
 
     fn prove_equal_pending(&mut self, base: usize, has_nat: bool, has_bool: bool) -> R<bool> {
+        let mut visits = 1 << 16;
         while self.arg_stack.len() > base {
             let n = self.arg_stack.len();
             let x = self.heap.deref(self.arg_stack[n - 2]);
             let y = self.heap.deref(self.arg_stack[n - 1]);
-            if x == y {
-                self.arg_stack.truncate(n - 2);
-                continue;
-            }
             if x == H::ERASED || x == H::STUCK || y == H::ERASED || y == H::STUCK {
                 return Ok(false);
+            }
+            if x == y && self.identifies_term(x, &mut visits) {
+                self.arg_stack.truncate(n - 2);
+                continue;
             }
             // Both stay rooted on `arg_stack` while the other is evaluated.
             let vx = self.run_nested(x)?;
@@ -6843,8 +7037,11 @@ impl Machine<'_> {
             let vx = self.heap.deref(self.arg_stack[n - 2]);
             let vy = self.heap.deref(vy);
             self.arg_stack.truncate(n - 2);
-            if vx == vy {
+            if vx == vy && self.identifies_term(vx, &mut visits) {
                 continue;
+            }
+            if visits == 0 {
+                return Ok(false);
             }
             if has_nat
                 && let (Some(nx), Some(ny)) = (self.extract_nat_head(vx), self.extract_nat_head(vy))
@@ -6972,6 +7169,68 @@ impl Machine<'_> {
         Ok(true)
     }
 
+    /// Whether every term with the value `h` is the same one, up to proofs
+    /// and what its type determines. `false` when that takes more than
+    /// `visits` nodes, which it counts down.
+    fn identifies_term(&self, h: H, visits: &mut usize) -> bool {
+        let mut todo = vec![h];
+        let mut seen = crate::hash::HashSet::default();
+        while let Some(h) = todo.pop() {
+            let h = self.heap.deref(h);
+            if h.is_imm() {
+                if h.as_small_nat().is_some() || h.as_bool().is_some() || h.as_local().is_some() {
+                    continue;
+                }
+                // A type, a proof, or a tag that many neutral terms share.
+                return false;
+            }
+            if !seen.insert(h) {
+                continue;
+            }
+            if *visits == 0 {
+                return false;
+            }
+            *visits -= 1;
+            match self.heap.nodes[h.0 as usize] {
+                Obj::Nat(_) => {}
+                Obj::Clo { body: ir, env_start, env_len, .. }
+                | Obj::Thunk { ir, env_start, env_len } => {
+                    if self.compiler.is_lossy(ir) {
+                        return false;
+                    }
+                    let s = env_start as usize;
+                    todo.extend_from_slice(&self.heap.args[s..s + env_len as usize]);
+                }
+                Obj::App { def_id, args_start, args_len } => {
+                    let s = args_start as usize;
+                    let args = &self.heap.args[s..s + args_len as usize];
+                    match self.compiler.defs[def_id as usize] {
+                        DefKind::Ctor { num_params, num_fields, proof_mask }
+                            if args_len == num_params + num_fields =>
+                        {
+                            let fields = &args[usize::from(num_params)..];
+                            todo.extend(fields.iter().enumerate().filter_map(|(i, &field)| {
+                                (i >= 64 || proof_mask & (1u64 << i) == 0).then_some(field)
+                            }));
+                        }
+                        DefKind::QuotMk if args_len == 3 => todo.push(args[2]),
+                        _ => {
+                            // The value does not keep the constant's levels.
+                            let name = self.compiler.def_names[def_id as usize];
+                            if !self.kernel.raw_constant(&name).is_some_and(|c| c.params.is_empty())
+                            {
+                                return false;
+                            }
+                            todo.extend_from_slice(args);
+                        }
+                    }
+                }
+                Obj::Ind(_) | Obj::Fwd(_) => return false,
+            }
+        }
+        true
+    }
+
     /// Apply the single rule of a K-like recursor to its parameters, motives
     /// and minor premises (the constructor has no fields), dropping the
     /// indices and the major premise.
@@ -7051,6 +7310,18 @@ pub(super) fn closed_pair_key(a: ExprId, b: ExprId) -> (ExprId, ExprId) {
 impl Kernel {
     fn with_fast_eval<T>(&mut self, f: impl FnOnce(&mut Machine<'_>) -> T) -> T {
         debug_assert!(!self.in_fast_eval);
+        // A string literal compiles to `String.ofByteArray bytes proof` only
+        // when the constructor's proof fields are known, and the compiler
+        // sees the kernel read-only: a `String` loaded with deferred checks
+        // has none until asked. Without them every literal was stuck.
+        if self.format_v32
+            && let Some(ctor) = self
+                .structures
+                .get(&Name::new(super::literal::STRING))
+                .map(|info| info.ctor)
+        {
+            self.ensure_proof_fields(ctor);
+        }
         self.in_fast_eval = true;
         let mut boxed = self
             .fast_eval
@@ -7233,6 +7504,10 @@ impl Kernel {
         let mut machine = Machine::from_state(self, *boxed);
         machine.allow_locals = true;
         machine.step_limit = 3_000_000;
+        // Refutations that pay off compile a few thousand IR nodes; the
+        // ones that compile whole libraries never conclude (init: 66 calls
+        // to the 200K limit, none refuted). Cap the compilation.
+        machine.compiler.ir_limit = (machine.compiler.ir.len() + OPEN_IR_BUDGET).min(MAX_IR_NODES);
         let raw_a = machine
             .compiler
             .compile_expr(machine.kernel, &mut machine.nats, a);
@@ -7255,7 +7530,10 @@ impl Kernel {
             env_start: 0,
             env_len: 0,
         });
-        let refuted = machine.disprove_open_equal(ha, hb);
+        let exhausted = machine.compiler.ir.len() >= machine.compiler.ir_limit;
+        let refuted = !exhausted && machine.disprove_open_equal(ha, hb);
+        machine.compiler.ir_exhausted |= machine.compiler.ir.len() >= machine.compiler.ir_limit;
+        machine.compiler.ir_limit = MAX_IR_NODES;
         let (kernel, st) = machine.into_state();
         kernel.fast_eval_open = Some(Box::new(st));
         kernel.in_fast_eval = false;
@@ -7271,13 +7549,28 @@ mod tests {
     #[test]
     fn used_params_preserves_free_variables_under_binders() {
         let mut c = Compiler::new();
-        for arity in [2, u16::MAX] {
+        for arity in [2, u16::MAX - 1] {
             let local = c.push_ir(Ir::Bvar(arity - 1));
             let free = c.push_ir(Ir::Bvar(arity));
             let body = c.push_app(local, &[free]);
             let lam = c.push_ir(Ir::Lam { arity, body, capture: 0 });
             assert_eq!(c.used_params(lam, 3), 0b100);
         }
+    }
+
+    #[test]
+    fn captures_are_exact_at_the_deepest_index() {
+        let mut c = Compiler::new();
+        assert!(matches!(c.push_ir(Ir::Bvar(u16::MAX)).0, id if id == c.stuck_ir.0));
+        // `Bvar(65534)` under one more binder than `body` has: its free
+        // variable is the binder's, not a variable of the closure.
+        let body = c.push_ir(Ir::Bvar(u16::MAX - 1));
+        assert_eq!(c.ir_capture[body.0 as usize], u16::MAX);
+        assert_eq!(c.free_bvars(body, u16::MAX), 0);
+        assert_eq!(c.free_bvars(body, u16::MAX - 1), 1);
+        assert_eq!(c.free_bvars(body, u16::MAX), 0);
+        // Shifting it past the last index gives up.
+        assert_eq!(c.shift_ir(body, 0, 1), c.stuck_ir);
     }
 
     #[test]

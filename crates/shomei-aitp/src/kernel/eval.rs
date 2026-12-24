@@ -247,7 +247,7 @@ impl Kernel {
         }
         match self.arena.get(head) {
             Node::Const(name, _) => self.is_constructor(&name),
-            Node::Nat(_) | Node::String(_) => true,
+            Node::Nat(_) | Node::String(_) | Node::ByteArray(_) => true,
             Node::Bvar(idx) if depth > 0 => match lookup(&env, idx) {
                 Ok(inner) => self.thunk_head_known(&inner, depth - 1),
                 Err(_) => false,
@@ -403,7 +403,7 @@ impl Kernel {
         info
     }
 
-    fn classify_constructor(&self, ctor: &Name) -> Option<(usize, usize, bool)> {
+    pub(super) fn classify_constructor(&self, ctor: &Name) -> Option<(usize, usize, bool)> {
         let mut ty = self.raw_constant(ctor)?.ty;
         while let Node::Pi(_, body) = &self.arena.get(ty) {
             ty = *body;
@@ -601,11 +601,12 @@ impl Kernel {
                     return Ok(Value::Nat(Rc::new(value.to_biguint())));
                 }
                 Node::String(value) => {
-                    if !stack.is_empty() {
+                    if self.format_v32 || !stack.is_empty() {
                         return stuck();
                     }
                     return Ok(Value::String(value.as_str().into()));
                 }
+                Node::ByteArray(_) => return stuck(),
                 Node::Sort(_) | Node::Pi(..) => {
                     if !stack.is_empty() {
                         return stuck();

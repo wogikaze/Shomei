@@ -3,8 +3,17 @@
 use super::*;
 use crate::kernel::natural::NatOp;
 
-/// Steps a speculative congruence comparison may take before it is abandoned.
-const SPECULATION: u64 = 3072;
+/// Initial / minimum budget for adaptive congruence speculation.
+pub(super) const SPECULATION_MIN: u64 = 2048;
+/// Maximum budget for adaptive congruence speculation (handles deep trees like
+/// `perf/args-before-unfold-tree` in Θ(n) while dovetailing bounds wasted work
+/// on chains like `perf/discarded-argument-chain` to O(unfold_work)).
+const SPECULATION_MAX: u64 = 1 << 24;
+/// Steps a congruence comparison may take while the tokens for a full
+/// speculation are still being earned. Unfolding instead can be endless:
+/// `(x + a) % 2^64 = (y + b) % 2^64` counts to `2^64` once `Nat.mod` opens,
+/// although the arguments agree within a few steps.
+const PROBE_SPECULATION: u64 = 128;
 /// Steps a speculative projection-struct or projection-wrapper comparison may
 /// take before falling back to projecting the field (`perf/proj-lazy-struct`).
 const PROJ_SPECULATION: u64 = 128;
@@ -17,6 +26,8 @@ const CHEAP_OFFSET_EVAL: u64 = 64;
 /// Steps a bounded WHNF check in `h_observe_bool` may take before handing off
 /// to `fast_eval`, so medium reflection goals keep `hc` memo sharing.
 const OBSERVE_WHNF_BUDGET: u64 = 12_288;
+/// Unfolded past heads kept for the meeting check (as in hyperlean).
+const PAST_CAP: usize = 4;
 
 impl Kernel {
     /// Alpha equivalence, without unfolding or proof irrelevance.
@@ -55,6 +66,7 @@ impl Kernel {
             }
             (Proj(n, i, x), Proj(m, j, y)) => n == m && i == j && self.h_same_syntax(x, y)?,
             (Str(m), Str(n)) => m.as_str() == n.as_str(),
+            (ByteArray(m), ByteArray(n)) => m == n || m.as_bytes() == n.as_bytes(),
             (Nat(m), Nat(n)) => nat_eq(m, n),
             _ => false,
         };
@@ -100,12 +112,37 @@ impl Kernel {
 
     #[inline(never)]
     fn h_eq_after_miss(&mut self, a: V, b: V, lo: V, hi: V) -> R<bool> {
+        let ra = self.hc.heap.uf_find(a);
+        let rb = self.hc.heap.uf_find(b);
+        if ra == rb {
+            return Ok(true);
+        }
+        let v1_mark = self.hc.heap.vals1;
+        let a1_mark = self.hc.heap.args1_len;
+        let r1_mark = self.hc.heap.rows1;
+        debug_assert!(lo < v1_mark && hi < v1_mark);
         self.h_start()?;
         let compared = self.h_compare(a, b);
         observe!(self.decision(a, Some(b), "", "compare", match &compared {
             Ok(true) => "eq", Ok(false) => "neq", Err(_) => "stop",
         }););
+        let cur_v1 = self.hc.heap.vals1 - heap::TIER1_VAL;
+        let cur_a1 = self.hc.heap.args1_len - heap::TIER1_ARGS;
+        let dv1 = self.hc.heap.vals1 - v1_mark;
+        let da1 = self.hc.heap.args1_len - a1_mark;
+        let keep_v1 = v1_mark - heap::TIER1_VAL;
+        let keep_a1 = a1_mark - heap::TIER1_ARGS;
+        // Reclaim giant transient Tier 1 spikes produced inside a single
+        // `h_eq` call (amortized: delta >= keep / 4 so rehash cost is O(total)).
+        if (cur_v1 >= 3_000_000 && dv1 >= 786_432 && dv1.saturating_mul(4) >= keep_v1)
+            || (cur_a1 >= 12_000_000 && da1 >= 3_145_728 && da1.saturating_mul(4) >= keep_a1)
+        {
+            self.hc.rollback_tier1(v1_mark, a1_mark, r1_mark);
+        }
         let yes = compared?;
+        if yes {
+            self.hc.heap.uf_union(a, b);
+        }
         self.h_finish();
         self.hc.equal_insert(lo, hi, yes);
         Ok(yes)
@@ -114,6 +151,9 @@ impl Kernel {
     fn h_eq_binders(&mut self, d: V, s: Scope, e: V, t: Scope) -> R<bool> {
         if !self.h_eq(d, e)? {
             return Ok(false);
+        }
+        if s == t {
+            return Ok(true);
         }
         let x = self.h_eigen(d, merge(self.h_scope_top(s), self.h_scope_top(t)));
         let l = self.h_inst(s, x)?;
@@ -136,9 +176,41 @@ impl Kernel {
                 return Ok(None);
             }
         }
+        let is_proj_wrapper = if congr
+            && let App(f, sa, len) = self.h_node(a)
+            && let App(_, sb, len_b) = self.h_node(b)
+            && len == len_b
+            && let Const(n, u) = self.h_node(f)
+            && let Some(fc) = self.fast_const(n)
+            && fc.proj_arg != 0
+            && len == u32::from(fc.proj_arg)
+            && fc.flags & (FLAG_UNSAFE | FLAG_PARTIAL) == 0
+            && u.len() == fc.params.len()
+        {
+            let idx = (fc.proj_arg - 1) as usize;
+            // SAFETY: `len == len_b == fc.proj_arg > idx`.
+            let pa = unsafe { *self.hc.args.add(sa as usize + idx) };
+            let pb = unsafe { *self.hc.args.add(sb as usize + idx) };
+            if pa == pb {
+                self.hc.heap.uf_union(a, b);
+                return Ok(Some(true));
+            }
+            if matches!(self.h_node(self.h_head(pa)), Const(c, _) if self.h_ctor(c).is_some())
+                || matches!(self.h_node(self.h_head(pb)), Const(c, _) if self.h_ctor(c).is_some())
+            {
+                return Ok(None);
+            }
+            true
+        } else {
+            false
+        };
         if self.hc.speculating {
             return if congr {
-                self.h_eq_args(a, b).map(Some)
+                let r = self.h_eq_args(a, b)?;
+                if r {
+                    self.hc.heap.uf_union(a, b);
+                }
+                Ok(Some(r))
             } else {
                 Ok(None)
             };
@@ -146,25 +218,38 @@ impl Kernel {
         #[cfg(any(feature = "profile", feature = "attribution"))]
         let depth = self.hc.depth;
         // Only pure structure field projections (`S.fst s`, where `len ==
-        // proj_arg`) use the tight `PROJ_SPECULATION` budget; applied typeclass
-        // methods (`HAdd.hAdd ... x y`, `HSMul.hSMul ... c x`, where
-        // `len > proj_arg`) must keep the full `SPECULATION` budget so comparing
-        // their operands does not prematurely unfold `Real`/`zsmulRec`/etc.
-        let is_proj_wrapper = congr
-            && matches!(
-                self.h_node(a),
-                App(f, _, len)
-                    if matches!(
-                        self.h_node(f),
-                        Const(n, _) if self.fast_const(n).is_some_and(|fc| fc.proj_arg != 0 && len == u32::from(fc.proj_arg))
-                    )
-            );
-        let step_cap = if congr && !is_proj_wrapper {
-            SPECULATION
+        // proj_arg`) use the tight `PROJ_SPECULATION` budget; general
+        // congruence comparisons use competitive dovetailing (exponentially
+        // backing off the threshold on expiry and recharging 2 tokens per
+        // non-speculative step so wasted work is bounded by O(unfold work)
+        // on chains while trees reach Θ(n) and succeed once).
+        let use_dovetail = congr && !is_proj_wrapper;
+        let mut probe = false;
+        let step_cap = if use_dovetail {
+            let earned = self
+                .hc
+                .steps
+                .saturating_sub(self.hc.spec_last_step)
+                .saturating_mul(2);
+            self.hc.spec_last_step = self.hc.steps;
+            self.hc.spec_tokens = self
+                .hc
+                .spec_tokens
+                .saturating_add(earned)
+                .min(SPECULATION_MAX);
+            probe = self.hc.spec_tokens < self.hc.spec_threshold;
+            if !probe {
+                self.hc.spec_threshold
+            } else if self.hc.spec_tokens >= PROBE_SPECULATION {
+                PROBE_SPECULATION
+            } else {
+                return Ok(None);
+            }
         } else {
             PROJ_SPECULATION
         };
-        self.hc.budget = (self.hc.steps + step_cap).min(STEP_LIMIT);
+        let start = self.hc.steps;
+        self.hc.budget = (start + step_cap).min(STEP_LIMIT);
         self.hc.speculating = true;
         let r = if congr {
             self.h_eq_args(a, b)
@@ -179,12 +264,29 @@ impl Kernel {
         {
             self.hc.depth = depth;
         }
+        if use_dovetail {
+            self.hc.spec_last_step = self.hc.steps;
+            if probe {
+                // Paid from the tokens; the threshold only follows full ones.
+                self.hc.spec_tokens = self.hc.spec_tokens.saturating_sub(self.hc.steps - start);
+            } else if expired {
+                self.hc.spec_tokens = 0;
+                self.hc.spec_threshold =
+                    self.hc.spec_threshold.saturating_mul(2).min(SPECULATION_MAX);
+            } else {
+                self.hc.spec_threshold = (self.hc.spec_threshold / 2).max(SPECULATION_MIN);
+                self.hc.spec_tokens = self.hc.spec_tokens.max(self.hc.spec_threshold);
+            }
+        }
         if expired {
             if self.hc.steps >= STEP_LIMIT {
                 stop!();
             }
             Ok(None)
         } else {
+            if matches!(&r, Ok(true)) {
+                self.hc.heap.uf_union(a, b);
+            }
             r.map(Some)
         }
     }
@@ -231,7 +333,7 @@ impl Kernel {
     /// unconditionally a proof, `Some(false)` if `x` is unconditionally NOT a
     /// proof, or `None` if type inference (`h_known_type` + `h_prop`) is needed.
     #[inline(always)]
-    fn h_proof_class(&self, x: V) -> Option<bool> {
+    pub(super) fn h_proof_class(&self, x: V) -> Option<bool> {
         let (head, len) = match self.h_node(x) {
             App(f, _, n) => (f, n),
             Local(_, ty) => return self.h_prop_fast(ty),
@@ -253,7 +355,7 @@ impl Kernel {
                     }
                 }
             }
-            Sort(_) | Nat(_) | Str(_) | Pi(..) => return Some(false),
+            Sort(_) | Nat(_) | Str(_) | ByteArray(_) | Pi(..) => return Some(false),
             _ => {}
         }
         let ty = self.h_memo_ty(x) & !ABS;
@@ -281,6 +383,7 @@ impl Kernel {
         match (nx, ny) {
             (Nat(i), Nat(j)) => !nat_eq(i, j),
             (Str(i), Str(j)) => i.as_str() != j.as_str(),
+            (ByteArray(i), ByteArray(j)) => i != j && i.as_bytes() != j.as_bytes(),
             (Const(c1, _), Const(c2, _)) if c1 != c2 => self.h_same_induct_ctors(c1, c2),
             (Const(c1, _), App(g, ..)) => {
                 matches!(self.h_node(g), Const(c2, _) if c1 != c2 && self.h_same_induct_ctors(c1, c2))
@@ -325,11 +428,16 @@ impl Kernel {
         let names = self.hc_names();
         if ls.is_empty() {
             if len == 1 {
-                return if k == names.succ { 2 } else { 0 };
+                return if k == names.succ || k == names.byte_array_size {
+                    2
+                } else {
+                    0
+                };
             }
             if len == 2 {
-                if ((names.nat_op_bloom >> (k.raw() & 63)) & 1) != 0
-                    && self.fast_const(k).is_some_and(|fc| fc.native_op.is_some())
+                if k == names.byte_array_get_as_nat
+                    || (((names.nat_op_bloom >> (k.raw() & 63)) & 1) != 0
+                        && self.fast_const(k).is_some_and(|fc| fc.native_op.is_some()))
                 {
                     return 2;
                 }
@@ -358,20 +466,38 @@ impl Kernel {
         if n != m {
             return Ok(false);
         }
-        if f != g {
+        if f != g && self.hc.heap.uf_find(f) != self.hc.heap.uf_find(g) {
             match (self.h_node(f), self.h_node(g)) {
                 (Const(k, u), Const(l, v)) if k == l && self.h_same_levels(u, v)? => {}
                 (Proj(k, i, x), Proj(l, j, y)) if k == l && i == j && self.h_eq(x, y)? => {}
                 _ => return Ok(false),
             }
         }
+        // A safe projection wrapper `λ p_0..p_{k-1} => Proj(S, _, #0)` discards
+        // arguments `0..k-1` on unfold (`h_delta`), so when `n >= k` they do
+        // not affect definitional equality; skipping them avoids comparing huge
+        // implicit type telescopes (e.g. nested `PSigma`).
+        let start = if let Const(k, u) = self.h_node(f)
+            && let Some(fc) = self.fast_const(k)
+            && fc.proj_arg != 0
+            && n >= fc.proj_arg as usize
+            && fc.flags & (FLAG_UNSAFE | FLAG_PARTIAL) == 0
+            && u.len() == fc.params.len()
+        {
+            (fc.proj_arg - 1) as usize
+        } else {
+            0
+        };
         let args = self.hc.args;
         let mut lookahead_done = false;
-        for i in 0..n {
+        for i in start..n {
             // SAFETY: arguments of valid applications `a` and `b`.
             let x = unsafe { *args.add(sa + i) };
             let y = unsafe { *args.add(sb + i) };
             if x == y {
+                continue;
+            }
+            if self.hc.heap.uf_find(x) == self.hc.heap.uf_find(y) {
                 continue;
             }
             let pc = self.h_proof_class(x).or_else(|| self.h_proof_class(y));
@@ -433,9 +559,23 @@ impl Kernel {
         let mut orig_a = a;
         let mut orig_b = b;
         let mut path_len = 0usize;
+        let mut last_a = a;
+        let mut last_b = b;
         loop {
             if a == b {
                 return Ok(true);
+            }
+            if a != last_a || b != last_b {
+                if self.hc.heap.uf_find(a) == self.hc.heap.uf_find(b) {
+                    return Ok(true);
+                }
+                let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+                if let Some(v) = self.hc.equal_get(lo, hi) {
+                    hc_count!(Counter::EqualHit);
+                    return Ok(v);
+                }
+                last_a = a;
+                last_b = b;
             }
             let mut congr_failed = false;
             // Fast-return leaf & binder heads before scanning for numeric
@@ -447,6 +587,7 @@ impl Kernel {
                 }
                 (Nat(i), Nat(j)) => return Ok(nat_eq(i, j)),
                 (Str(i), Str(j)) => return Ok(i.as_str() == j.as_str()),
+                (ByteArray(i), ByteArray(j)) => return Ok(i == j || i.as_bytes() == j.as_bytes()),
                 (App(..), App(..)) => {
                     // `x + k` against `y + l`: compare offsets before comparing
                     // arguments or evaluating, so that equal bases need neither.
@@ -523,7 +664,7 @@ impl Kernel {
                         return Ok(true);
                     }
                 }
-                if path_len < 32 {
+                if path_len < PAST_CAP {
                     self.hc.compare_path.push((a, b));
                     path_len += 1;
                 }
@@ -640,16 +781,6 @@ impl Kernel {
                     }
                 }
             }
-            #[cfg(feature = "profile")]
-            if debug() && self.hc.depth < 70 {
-                eprintln!(
-                    "{} d{} {} =? {}",
-                    self.hc.steps,
-                    self.hc.depth,
-                    self.h_show(a, 3),
-                    self.h_show(b, 3)
-                );
-            }
             if !proof_tested {
                 proof_tested = true;
                 let pa = self.h_proof_class(a);
@@ -677,8 +808,21 @@ impl Kernel {
             {
                 return Ok(true);
             }
-            let left = self.h_core(a)?;
-            let right = self.h_core(b)?;
+            let (left, right) = if !disproved_checked
+                && !self.hc.speculating
+                && proof_tested
+                && self.h_head(a) != self.h_head(b)
+            {
+                let Some(l) = self.h_bounded_core(a)? else {
+                    continue;
+                };
+                let Some(r) = self.h_bounded_core(b)? else {
+                    continue;
+                };
+                (l, r)
+            } else {
+                (self.h_core(a)?, self.h_core(b)?)
+            };
             if left != a || right != b {
                 a = left;
                 b = right;
@@ -699,21 +843,19 @@ impl Kernel {
             }
             let na = self.h_numeric_kind(a) == 2;
             let nb = self.h_numeric_kind(b) == 2;
-            if na && !nb && hb.is_some() {
+            // As in Lean's lazy delta loop, only prefer unfolding the other
+            // side or evaluating native literals when both sides are closed.
+            let closed = (na || nb) && self.h_top(a) == 0 && self.h_top(b) == 0;
+            if na && !nb && hb.is_some() && closed {
                 observe!(self.decision(a, Some(b), "right", "nat", "continue"););
                 b = self.h_delta(b, "right")?;
                 continue;
             }
-            if nb && !na && ha.is_some() {
+            if nb && !na && ha.is_some() && closed {
                 observe!(self.decision(a, Some(b), "left", "nat", "continue"););
                 a = self.h_delta(a, "left")?;
                 continue;
             }
-            // `x + k` against `y + l`: take the common offset off both sides
-            // first, so that equal bases need not be evaluated.
-            // As in Lean's lazy delta loop, evaluate literals only when both
-            // sides are closed.
-            let closed = (na || nb) && self.h_top(a) == 0 && self.h_top(b) == 0;
             if na
                 && closed
                 && let Some(v) = self.h_reduce_nat(a)?
@@ -774,30 +916,42 @@ impl Kernel {
                 continue;
             }
             match (self.h_node(a), self.h_node(b)) {
-                (Nat(_) | Str(_), _) => {
+                (Nat(_), _) => {
                     let x = self.h_expand_literal(a)?;
                     return if x == a { Ok(false) } else { self.h_eq_args(x, b) };
                 }
-                (_, Nat(_) | Str(_)) => {
+                (_, Nat(_)) => {
+                    let y = self.h_expand_literal(b)?;
+                    return if y == b { Ok(false) } else { self.h_eq_args(a, y) };
+                }
+                (Str(_), _) if !self.format_v32 => {
+                    let x = self.h_expand_literal(a)?;
+                    return if x == a { Ok(false) } else { self.h_eq_args(x, b) };
+                }
+                (_, Str(_)) if !self.format_v32 => {
                     let y = self.h_expand_literal(b)?;
                     return if y == b { Ok(false) } else { self.h_eq_args(a, y) };
                 }
                 _ => {}
+            }
+            if self.h_try_eta_rec(a, b)? || self.h_try_eta_rec(b, a)? {
+                hc_count!(Counter::Eta);
+                observe!(self.decision(a, Some(b), "", "eta_rec", "eq"););
+                return Ok(true);
             }
             if self.h_struct_eta(a, b)? || self.h_struct_eta(b, a)? {
                 hc_count!(Counter::StructEta);
                 observe!(self.decision(a, Some(b), "", "struct_eta", "eq"););
                 return Ok(true);
             }
-            // The values of a structure without fields are all equal.
+            // Any two values of a unit-like type (structure with `hasEta` whose
+            // fields are all unit-like or proofs, or a Pi into a unit-like type)
+            // are definitionally equal (Lean PR #15372 / #16896).
             if !matches!(self.h_node(a), Sort(_) | Pi(..)) {
                 let ty = self.h_known_type(a)?;
-                let w = self.h_whnf(ty)?;
-                if let Const(n, _) = self.h_node(self.h_head(w))
-                    && let Some((_, 0)) = self.h_structure(n)
-                {
+                if self.h_is_unit_like(ty)? {
                     let t = self.h_known_type(b)?;
-                    return self.h_eq(w, t);
+                    return self.h_eq(ty, t);
                 }
             }
             return Ok(false);
@@ -856,6 +1010,125 @@ impl Kernel {
         self.h_same_syntax(t, s)
     }
 
+    /// Partial application of a recursor with rule K or an eta-expandable
+    /// structure major: eta-expand up to the major premise and iota-reduce
+    /// (Lean PR #15374).
+    fn h_try_eta_rec(&mut self, rec_term: V, other: V) -> R<bool> {
+        let Const(n, us) = self.h_node(self.h_head(rec_term)) else {
+            return Ok(false);
+        };
+        if !self
+            .fast_const(n)
+            .is_some_and(|fc| fc.flags & FLAG_RECURSOR != 0)
+        {
+            return Ok(false);
+        }
+        let Some(rec) = self.recursors.get(&n) else {
+            return Ok(false);
+        };
+        if rec.rules.is_empty() || (rec.k_indices.is_none() && rec.structure.is_none()) {
+            return Ok(false);
+        }
+        let major_idx = rec.num_params + rec.num_motives + rec.num_minors + rec.num_indices;
+        let cur_args = self.h_slice(rec_term).len();
+        if cur_args > major_idx {
+            return Ok(false);
+        }
+        let n_exps = major_idx + 1 - cur_args;
+        let mut s_ty = self.h_known_type(rec_term)?;
+        let mut o_ty = self.h_known_type(other)?;
+        let mut top = merge(self.h_top(rec_term), self.h_top(other));
+        let mut fvars = Args::new();
+        for _ in 0..n_exps {
+            let Ok((d1, sc1)) = self.h_pi(s_ty) else {
+                return Ok(false);
+            };
+            let Ok((d2, sc2)) = self.h_pi(o_ty) else {
+                return Ok(false);
+            };
+            if !self.h_eq(d1, d2)? {
+                return Ok(false);
+            }
+            let fv = self.h_eigen(d1, merge(top, merge(self.h_top(s_ty), self.h_top(o_ty))));
+            top = merge(top, self.h_top(fv));
+            fvars.push(fv);
+            s_ty = self.h_inst(sc1, fv)?;
+            o_ty = self.h_inst(sc2, fv)?;
+        }
+        let applied = self.h_apps(rec_term, fvars.as_slice());
+        let reduced = self.h_iota(applied, n, us)?;
+        if reduced == applied {
+            return Ok(false);
+        }
+        let other_applied = self.h_apps(other, fvars.as_slice());
+        self.h_eq(reduced, other_applied)
+    }
+
+    /// Whether `t` is unit-like: a Pi type whose codomain is unit-like, or a
+    /// structure with `hasEta` whose fields are all propositions or unit-like
+    /// types (Lean PR #15372 / #16896).
+    fn h_is_unit_like(&mut self, mut t: V) -> R<bool> {
+        let orig = t;
+        if let Some(&cached) = self.hc.unit_like.get(&orig) {
+            return Ok(cached);
+        }
+        self.h_start()?;
+        let res = (|| -> R<bool> {
+            t = self.h_whnf(t)?;
+            if !self.format_v32 {
+                let Const(i_name, _) = self.h_node(self.h_head(t)) else {
+                    return Ok(false);
+                };
+                return Ok(matches!(self.h_structure(i_name), Some((_, 0))));
+            }
+            if t != orig
+                && let Some(&cached) = self.hc.unit_like.get(&t)
+            {
+                return Ok(cached);
+            }
+            while let Pi(d, s) = self.h_node(t) {
+                let x = self.h_eigen(d, self.h_top(t));
+                let b = self.h_inst(s, x)?;
+                t = self.h_whnf(b)?;
+            }
+            let Const(i_name, levels) = self.h_node(self.h_head(t)) else {
+                return Ok(false);
+            };
+            let Some((ctor, fields)) = self.h_structure(i_name) else {
+                return Ok(false);
+            };
+            if fields == 0 {
+                return Ok(true);
+            }
+            let args = self.h_args_of(t);
+            let mut ctor_ty = self.h_const_type(ctor, levels)?;
+            for &arg in args.as_slice() {
+                let (_, s) = self.h_pi(ctor_ty)?;
+                ctor_ty = self.h_inst(s, arg)?;
+            }
+            for _ in 0..fields {
+                let w = self.h_whnf(ctor_ty)?;
+                let Pi(hd, s) = self.h_node(w) else {
+                    return Ok(false);
+                };
+                if !self.h_prop(hd)? && !self.h_is_unit_like(hd)? {
+                    return Ok(false);
+                }
+                let x = self.h_eigen(hd, self.h_top(w));
+                ctor_ty = self.h_inst(s, x)?;
+            }
+            Ok(true)
+        })();
+        self.h_finish();
+        if let Ok(yes) = res {
+            // Reduction stops early in derivations (`h_delta`).
+            if yes || !self.hc.derive.deriving {
+                self.hc.unit_like.insert(orig, yes);
+            }
+        }
+        res
+    }
+
     fn h_struct_eta(&mut self, v: V, x: V) -> R<bool> {
         hc_count!(Counter::StructEtaAttempt);
         let Const(n, _) = self.h_node(self.h_head(v)) else {
@@ -868,25 +1141,45 @@ impl Kernel {
         if self.h_structure(owner).is_none() {
             return Ok(false);
         }
-        let args = self.h_args_of(v);
-        if args.as_slice().len() != (c.params + c.fields) as usize {
+        let total = (c.params + c.fields) as usize;
+        let cur_len = self.h_slice(v).len();
+        if cur_len > total {
             return Ok(false);
         }
         // When both sides are already applications of the same structure
-        // constructor, `h_eq_args` has already checked (and refuted) their
-        // fields; repeating via `Proj(owner, i, x)` is strictly redundant.
-        if self.h_head(v) == self.h_head(x)
-            && self.h_slice(x).len() == (c.params + c.fields) as usize
-        {
+        // constructor with the same arity, `h_eq_args` has already checked
+        // (and refuted) their fields; repeating via `Proj` is redundant.
+        if self.h_head(v) == self.h_head(x) && self.h_slice(x).len() == cur_len {
             return Ok(false);
         }
-        let t = self.h_known_type(v)?;
+        let mut t = self.h_known_type(v)?;
         let s = self.h_known_type(x)?;
         if !self.h_eq(t, s)? {
             return Ok(false);
         }
+        let (full_v, full_x) = if cur_len < total {
+            // Partial constructor application eta (Lean PR #15373).
+            let mut fvars = Args::new();
+            let mut top = merge(self.h_top(v), self.h_top(x));
+            for _ in cur_len..total {
+                let Ok((hd, scope)) = self.h_pi(t) else {
+                    return Ok(false);
+                };
+                let fv = self.h_eigen(hd, merge(top, self.h_top(t)));
+                top = merge(top, self.h_top(fv));
+                fvars.push(fv);
+                t = self.h_inst(scope, fv)?;
+            }
+            (
+                self.h_apps(v, fvars.as_slice()),
+                self.h_apps(x, fvars.as_slice()),
+            )
+        } else {
+            (v, x)
+        };
+        let args = self.h_args_of(full_v);
         for i in 0..c.fields {
-            let p = self.h_v(Proj(owner, i, x));
+            let p = self.h_v(Proj(owner, i, full_x));
             if !self.h_eq(args.as_slice()[(c.params + i) as usize], p)? {
                 return Ok(false);
             }
@@ -995,6 +1288,33 @@ impl Kernel {
             return Ok(None);
         }
         r
+    }
+
+    /// One `h_core` reduction bounded to 32,768 steps so a single expensive
+    /// recursor major premise cannot burn millions of HC steps before
+    /// `fast_eval_disprove_{closed,open}` gets a chance to run.
+    fn h_bounded_core(&mut self, x: V) -> R<Option<V>> {
+        let (budget, speculating) = (self.hc.budget, self.hc.speculating);
+        #[cfg(any(feature = "profile", feature = "attribution"))]
+        let depth = self.hc.depth;
+        let limit = (self.hc.steps + 32_768).min(budget);
+        self.hc.budget = limit;
+        self.hc.speculating = true;
+        let r = self.h_core(x);
+        let expired = self.hc.steps >= limit;
+        self.hc.budget = budget;
+        self.hc.speculating = speculating;
+        #[cfg(any(feature = "profile", feature = "attribution"))]
+        {
+            self.hc.depth = depth;
+        }
+        if expired {
+            if self.hc.steps >= budget {
+                stop!();
+            }
+            return Ok(None);
+        }
+        r.map(Some)
     }
 
     /// The weak head normal form of `x` within a speculation budget: `None`

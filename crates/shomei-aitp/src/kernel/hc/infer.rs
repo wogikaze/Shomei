@@ -5,7 +5,7 @@ use super::*;
 impl Kernel {
     pub(super) fn hc_declaration(
         &mut self,
-        params: &[Name],
+        params: Params,
         ty: ExprId,
         value: Option<ExprId>,
         theorem: bool,
@@ -13,7 +13,7 @@ impl Kernel {
         // Disjoint declarations share canonical universe parameters, so
         // that they share values.
         let canon = self.h_canonical(params.len());
-        let ctx = self.h_root(Params::from_names(params), canon);
+        let ctx = self.h_root(params, canon);
         let tyv = self.h_eval(ty, ctx)?;
         let level = self.h_sort(tyv)?;
         if theorem && !self.h_zero(level)? {
@@ -80,6 +80,7 @@ impl Kernel {
             Proj(n, i, x) => self.h_project_type(n, i, x, true)?,
             Nat(_) => self.h_nat_type()?,
             Str(_) => self.h_string_type()?,
+            ByteArray(_) => self.h_byte_array_type()?,
         };
         self.h_finish();
         self.h_set_ty_for_conversion(v, t);
@@ -143,6 +144,33 @@ impl Kernel {
 
     #[inline(never)]
     fn h_check_miss(&mut self, v: V, t: V, known: V) -> R<()> {
+        const CHECK_ROLLBACK_CAP: u32 = 3_000_000;
+        const CHECK_ROLLBACK_MIN_DELTA: u32 = 786_432;
+        const CHECK_ROLLBACK_ARGS_CAP: u32 = 12_000_000;
+        const CHECK_ROLLBACK_ARGS_DELTA: u32 = 3_145_728;
+        let v1_mark = self.hc.heap.vals1;
+        let a1_mark = self.hc.heap.args1_len;
+        let r1_mark = self.hc.heap.rows1;
+        let res = self.h_check_miss_body(v, t, known);
+        let cur_v1 = self.hc.heap.vals1 - heap::TIER1_VAL;
+        let cur_a1 = self.hc.heap.args1_len - heap::TIER1_ARGS;
+        if cur_v1 >= CHECK_ROLLBACK_CAP || cur_a1 >= CHECK_ROLLBACK_ARGS_CAP {
+            let dv1 = self.hc.heap.vals1 - v1_mark;
+            let da1 = self.hc.heap.args1_len - a1_mark;
+            if (cur_v1 >= CHECK_ROLLBACK_CAP && dv1 >= CHECK_ROLLBACK_MIN_DELTA)
+                || (cur_a1 >= CHECK_ROLLBACK_ARGS_CAP && da1 >= CHECK_ROLLBACK_ARGS_DELTA)
+            {
+                self.hc.rollback_tier1(v1_mark, a1_mark, r1_mark);
+                if res.is_ok() && matches!(self.h_node(v), Lam(_, _) | Let(_, _, _)) {
+                    self.hc.checked_binders.insert(v, t);
+                }
+            }
+        }
+        res
+    }
+
+    #[inline(always)]
+    fn h_check_miss_body(&mut self, v: V, t: V, known: V) -> R<()> {
         hc_count!(if matches!(known, 1..ABS) { Counter::TyHit } else { Counter::TyMiss });
         let ty = if matches!(known, 1..ABS) {
             known
@@ -154,50 +182,15 @@ impl Kernel {
                     }
                     ty
                 }
-                Lam(d, s) => {
-                    if let Some(&prev) = lookup!(
-                        "checked_binders",
-                        CheckedBindersHit,
-                        CheckedBindersMiss,
-                        self.hc.checked_binders,
-                        &v
-                    ) && self.h_eq(prev, t)?
-                    {
-                        return Ok(());
-                    }
-                    let (e, r) = self.h_pi(t)?;
-                    if d != e {
-                        self.h_sort(d)?;
-                        if !self.h_eq(d, e)? {
-                            stop!();
-                        }
-                    }
-                    let x = if s.0 & ABS == 0
-                        && r.0 & ABS == 0
-                        && (self.arena.meta_of(expr(s.0)) & 1) == 0
-                        && (self.arena.meta_of(expr(r.0)) & 1) == 0
-                    {
-                        PLACEHOLDER
-                    } else {
-                        self.h_eigen(d, merge(self.h_top(v), self.h_top(t)))
-                    };
-                    let rhs = self.h_inst(s, x)?;
-                    let out = self.h_inst(r, x)?;
-                    self.h_start()?;
-                    self.h_check(rhs, out)?;
-                    self.h_finish();
-                    self.hc.checked_binders.insert(v, t);
-                    return Ok(());
-                }
+                Lam(d, s) => return self.h_check_lambda(v, t, d, s),
                 Let(d, x, b) => {
-                    if let Some(&prev) = lookup!(
-                        "checked_binders",
-                        CheckedBindersHit,
-                        CheckedBindersMiss,
-                        self.hc.checked_binders,
-                        &v
-                    ) && self.h_eq(prev, t)?
-                    {
+                    let prev = self.hc.checked_binders.get(v);
+                    hc_count!(if prev != 0 {
+                        Counter::CheckedBindersHit
+                    } else {
+                        Counter::CheckedBindersMiss
+                    });
+                    if prev != 0 && self.h_eq(prev, t)? {
                         return Ok(());
                     }
                     self.h_sort(d)?;
@@ -212,15 +205,89 @@ impl Kernel {
             }
         };
         if !self.h_eq(ty, t)? {
-            if super::debug() {
-                eprintln!(
-                    "HC MISMATCH {} : {} vs {}",
-                    self.h_show(v, 4),
-                    self.h_show(ty, 5),
-                    self.h_show(t, 5)
-                );
-            }
             stop!();
+        }
+        Ok(())
+    }
+
+    /// Check the lambda `v`, `fun (_ : d) => s`, and those directly below it
+    /// against `t`. Lambdas and function types that follow each other in the
+    /// source are opened there, without making values of them.
+    #[inline(always)]
+    fn h_check_lambda(&mut self, v: V, t: V, mut d: V, mut s: Scope) -> R<()> {
+        let prev = self.hc.checked_binders.get(v);
+        hc_count!(if prev != 0 {
+            Counter::CheckedBindersHit
+        } else {
+            Counter::CheckedBindersMiss
+        });
+        if prev != 0 && self.h_eq(prev, t)? {
+            return Ok(());
+        }
+        let (e, mut r) = self.h_pi(t)?;
+        self.h_check_domain(d, e)?;
+        loop {
+            // Binders that neither body reads need no local.
+            let x = if s.0 & ABS == 0
+                && r.0 & ABS == 0
+                && (self.arena.meta_of(expr(s.0)) & 1) == 0
+                && (self.arena.meta_of(expr(r.0)) & 1) == 0
+            {
+                PLACEHOLDER
+            } else {
+                self.h_eigen(d, merge(self.h_scope_top(s), self.h_scope_top(r)))
+            };
+            if s.0 & ABS == 0 {
+                let b = expr(s.0);
+                if let Some((d2, b2)) = self.arena.lam(b) {
+                    self.h_start()?;
+                    let env = self.h_extend(s.1, x, b);
+                    d = self.h_eval(d2, env)?;
+                    s = Scope(b2.raw(), env);
+                    if b2.raw() >= ABS {
+                        stop!();
+                    }
+                    if r.0 & ABS == 0
+                        && let c = expr(r.0)
+                        && let Some((e2, c2)) = self.arena.pi(c)
+                    {
+                        let env = self.h_extend(r.1, x, c);
+                        let e = self.h_eval(e2, env)?;
+                        self.h_check_domain(d, e)?;
+                        r = Scope(c2.raw(), env);
+                        if c2.raw() >= ABS {
+                            stop!();
+                        }
+                    } else {
+                        let t = self.h_inst(r, x)?;
+                        let (e, r2) = self.h_pi(t)?;
+                        self.h_check_domain(d, e)?;
+                        r = r2;
+                    }
+                    self.h_finish();
+                    continue;
+                }
+            }
+            let body = self.h_inst(s, x)?;
+            let ty = self.h_inst(r, x)?;
+            self.h_start()?;
+            self.h_check(body, ty)?;
+            self.h_finish();
+            break;
+        }
+        self.hc.checked_binders.insert(v, t);
+        Ok(())
+    }
+
+    /// Check that a lambda's domain `d` is a type, equal to the expected
+    /// domain `e` (which is one).
+    #[inline(always)]
+    fn h_check_domain(&mut self, d: V, e: V) -> R<()> {
+        if d != e {
+            self.h_sort(d)?;
+            if !self.h_eq(d, e)? {
+                stop!();
+            }
         }
         Ok(())
     }
@@ -257,10 +324,18 @@ impl Kernel {
 
     fn h_string_type(&mut self) -> R<V> {
         let string = self.hc_names().string;
-        if self.fast_const(string).is_none() {
+        if !self.has_string() || self.fast_const(string).is_none() {
             stop!();
         }
         Ok(self.h_v_const(string, Levels::EMPTY))
+    }
+
+    fn h_byte_array_type(&mut self) -> R<V> {
+        let ba = self.hc_names().byte_array;
+        if self.fast_const(ba).is_none() {
+            stop!();
+        }
+        Ok(self.h_v_const(ba, Levels::EMPTY))
     }
 
     /// The type of an application, carrying the function's telescope as
@@ -333,17 +408,7 @@ impl Kernel {
             Sort(l) => self.h_v_sort(Univ::succ(l)),
             Const(n, us) => self.h_const_type(n, us)?,
             App(f, start, n) => self.h_infer_app::<true>(f, start, n)?,
-            Pi(domain, s) => {
-                let u = self.h_sort(domain)?;
-                let body = if s.0 & ABS == 0 && (self.arena.meta_of(expr(s.0)) & 1) == 0 {
-                    self.h_inst(s, PLACEHOLDER)?
-                } else {
-                    let x = self.h_eigen(domain, self.h_top(v));
-                    self.h_inst(s, x)?
-                };
-                let w = self.h_sort(body)?;
-                self.h_v_sort(Univ::imax(u, w))
-            }
+            Pi(domain, s) => self.h_infer_pi(domain, s)?,
             Lam(domain, s) => {
                 self.h_sort(domain)?;
                 let x = self.h_eigen(domain, self.h_top(v));
@@ -359,10 +424,51 @@ impl Kernel {
             Proj(n, i, x) => self.h_project_type(n, i, x, false)?,
             Nat(_) => self.h_nat_type()?,
             Str(_) => self.h_string_type()?,
+            ByteArray(_) => self.h_byte_array_type()?,
         };
         self.h_finish();
         self.h_set_ty(v, ty);
         Ok(ty)
+    }
+
+    /// The type of a function type, whose nested function types are opened in
+    /// the source, without making values of them.
+    fn h_infer_pi(&mut self, mut d: V, mut s: Scope) -> R<V> {
+        let (mut levels, mut n) = ([Univ::ZERO; 16], 0);
+        let mut last = self.h_sort(d)?;
+        let mut sort = loop {
+            let x = if s.0 & ABS == 0 && (self.arena.meta_of(expr(s.0)) & 1) == 0 {
+                PLACEHOLDER
+            } else {
+                self.h_eigen(d, self.h_scope_top(s))
+            };
+            if n < levels.len()
+                && s.0 & ABS == 0
+                && let b = expr(s.0)
+                && let Some((d2, b2)) = self.arena.pi(b)
+            {
+                let env = self.h_extend(s.1, x, b);
+                d = self.h_eval(d2, env)?;
+                if b2.raw() >= ABS {
+                    stop!();
+                }
+                s = Scope(b2.raw(), env);
+                levels[n] = last;
+                n += 1;
+                last = self.h_sort(d)?;
+                continue;
+            }
+            let body = self.h_inst(s, x)?;
+            break self.h_sort(body)?;
+        };
+        loop {
+            sort = Univ::imax(last, sort);
+            if n == 0 {
+                return Ok(self.h_v_sort(sort));
+            }
+            n -= 1;
+            last = levels[n];
+        }
     }
 
     fn h_project_type(&mut self, n: Name, idx: u32, x: V, known: bool) -> R<V> {
@@ -392,7 +498,7 @@ impl Kernel {
             let (_, s) = self.h_pi(r)?;
             r = self.h_inst(s, p)?;
         }
-        let proof = self.h_prop(ty)?;
+        let proof = !self.format_v32 && self.h_prop(ty)?;
         for j in 0..=idx {
             let (field, s) = self.h_pi(r)?;
             if j == idx {

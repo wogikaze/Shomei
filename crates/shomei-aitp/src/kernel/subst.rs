@@ -19,15 +19,15 @@ impl Kernel {
         change_levels: bool,
     ) -> Result<ExprId> {
         let _frame = crate::diag::enter(crate::diag::Phase::Subst, id.raw(), 0);
-        self.rewrite_cached(
-            id,
-            binders,
-            depth,
-            var,
-            level,
-            change_levels,
-            &mut crate::hash::HashMap::default(),
-        )
+        // `var` may rewrite another term meanwhile, with a table of its own.
+        let mut cache = std::mem::take(&mut self.rewrite_cache);
+        let result =
+            self.rewrite_cached(id, binders, depth, var, level, change_levels, &mut cache);
+        if cache.capacity() <= super::RESET_CAPACITY {
+            cache.clear();
+            self.rewrite_cache = cache;
+        }
+        result
     }
 
     fn rewrite_cached(
@@ -58,7 +58,7 @@ impl Kernel {
             self.rewrite_cached(id, binders, depth + 1, var, level, change_levels, cache)
         };
         let result = match original {
-            Node::Nat(_) | Node::String(_) | Node::Local(_) | Node::ErasedProof => id,
+            Node::Nat(_) | Node::String(_) | Node::ByteArray(_) | Node::Local(_) | Node::ErasedProof => id,
             Node::Bvar(i) => {
                 let next = var(self, i, binders, depth)?;
                 if matches!(next, Node::Bvar(j) if j == i) {
@@ -400,7 +400,7 @@ impl Kernel {
             }
             if target < crate::arena::interner::BVAR_MASK_BITS {
                 let m = self.arena.bvar_mask(id);
-                if (m & (1u32 << target)) == 0 {
+                if (m & (1u64 << target)) == 0 {
                     continue;
                 }
                 if (m & crate::arena::interner::BVAR_MASK_OVERFLOW) == 0 {
@@ -437,7 +437,7 @@ impl Kernel {
             return Ok(false);
         }
         if bound <= crate::arena::interner::BVAR_MASK_BITS {
-            let target_mask = (1u32 << bound) - 1;
+            let target_mask = (1u64 << bound) - 1;
             if (mask & target_mask) == 0 {
                 return Ok(false);
             }

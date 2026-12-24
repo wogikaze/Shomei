@@ -258,7 +258,7 @@ fn requests_over_json_rpc() {
     let server = Server::new(2, None);
     let ask = |request: Value| -> Value { server.handle(&request).expect("a request with an id is answered") };
     let hello = ask(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}));
-    assert_eq!(hello["result"]["kernel"], "shomei-aitp");
+    assert_eq!(hello["result"]["kernel"], format!("shomei-aitp {}", shomei_aitp::VERSION));
     assert!(hello["result"]["methods"].as_array().unwrap().iter().any(|m| m == "check/batch"));
     let opened = ask(json!({"jsonrpc": "2.0", "id": 2, "method": "env/open", "params": {"pack": pack, "imports": ["Init"]}}));
     let root = opened["result"]["snapshot"].as_u64().expect("a snapshot");

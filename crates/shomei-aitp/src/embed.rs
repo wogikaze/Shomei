@@ -24,9 +24,11 @@
 use crate::{
     error::{Error, Result},
     kernel::{Kernel, Seed},
-    reader::export::Export,
+    reader::{
+        export::Export,
+        json::{self, Value},
+    },
 };
-use serde_json::Value;
 use std::{io::BufRead, sync::Arc};
 
 /// The stack size the kernel expects of a thread that checks declarations.
@@ -45,7 +47,7 @@ pub fn with_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
 }
 
 fn meta() -> Value {
-    serde_json::json!({ "format": { "version": "3.1.0" } })
+    json::from_slice(br#"{"format":{"version":"3.1.0"}}"#).expect("the header is well formed")
 }
 
 /// Feed the records of `bytes` to `kernel` through `export`.
@@ -59,7 +61,7 @@ fn feed(kernel: &mut Kernel, export: &mut Export, bytes: &[u8]) -> (usize, Resul
         }
         let outcome = match export.scan_and_apply(kernel, line) {
             Some(outcome) => outcome,
-            None => match serde_json::from_slice::<Value>(line) {
+            None => match json::from_slice(line) {
                 Ok(value) if value.get("meta").is_some() => continue,
                 Ok(value) => export.record(kernel, value),
                 Err(e) => Err(Error::new(format!("invalid export record: {e}"))),
@@ -125,7 +127,7 @@ impl Base {
             }
             let Some(export) = export.as_mut() else {
                 let value: Value =
-                    serde_json::from_slice(text).map_err(|e| Error::new(format!("invalid export header: {e}")))?;
+                    json::from_slice(text).map_err(|e| Error::new(format!("invalid export header: {e}")))?;
                 let Some(m) = value.get("meta") else {
                     return Err(Error::new("the export does not start with a header".into()));
                 };

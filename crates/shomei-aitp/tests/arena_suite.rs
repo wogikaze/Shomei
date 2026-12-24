@@ -155,7 +155,10 @@ struct Report {
 }
 
 fn run(cases: Vec<Case>, jobs: usize) -> Report {
-    let scratch = std::env::temp_dir().join(format!("shomei-arena-{}", std::process::id()));
+    // The tests of this file run beside one another, each with files of its own.
+    static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let run = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let scratch = std::env::temp_dir().join(format!("shomei-arena-{}-{run}", std::process::id()));
     std::fs::create_dir_all(&scratch).unwrap();
     let total = cases.len();
     let queue = Mutex::new(cases.into_iter());
@@ -251,6 +254,34 @@ fn arena_cases_agree_across_command_batch_and_sessions() {
     assert!(rejects >= 90, "only {rejects} cases to reject found");
     let jobs = std::thread::available_parallelism().map_or(4, |n| n.get()).min(8);
     assert_clean(&run(cases, jobs), "generated cases and small libraries");
+}
+
+/// The cases AITP keeps with its own source (wrong verdicts of the past, edge cases of the specification checked
+/// against the official kernel) in the same three ways: AITP's own tests run the batch checker alone.
+#[test]
+fn the_cases_of_aitp_agree_across_command_batch_and_sessions() {
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests");
+    let mut cases = Vec::new();
+    for group in ["soundness", "spec-diff/fixtures"] {
+        for (verdict, accept) in [("accept", true), ("reject", false)] {
+            for entry in std::fs::read_dir(tests.join(group).join(verdict)).unwrap() {
+                let ndjson = entry.unwrap().path();
+                // The store reads the format of Lean 4.36 (3.1); a few cases are in the one of Lean 4.38.
+                let lean_4_38 = || {
+                    let mut header = String::new();
+                    std::io::BufRead::read_line(&mut BufReader::new(File::open(&ndjson).unwrap()), &mut header).unwrap();
+                    header.contains("\"3.2.0\"")
+                };
+                if ndjson.extension().is_some_and(|e| e == "ndjson") && !lean_4_38() {
+                    let name = format!("{group}/{verdict}/{}", ndjson.file_name().unwrap().to_string_lossy());
+                    cases.push(Case { name, ndjson, accept });
+                }
+            }
+        }
+    }
+    cases.sort_by(|a, b| a.name.cmp(&b.name));
+    assert!(cases.len() >= 200, "only {} cases found", cases.len());
+    assert_clean(&run(cases, 6), "AITP's own cases");
 }
 
 /// The large library exports (Init, Std, Cedar, Mathlib).  Minutes of work

@@ -29,14 +29,14 @@ use crate::{
         expr::{ExprId, Node},
         interner::{ArenaNodeWriter, TempNodeSlab},
         level::{Levels, Univ},
-        lit::{NatLit, StrLit},
+        lit::{ByteArrayLit, NatLit, StrLit},
         name::Name,
     },
     error::{Error, Result},
     kernel::Kernel,
     reader::export::{Scanned, ScannedExpr, scan_into},
 };
-use serde_json::Value;
+use crate::reader::json::{self, Value};
 use std::{
     cell::RefCell,
     sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering},
@@ -295,7 +295,7 @@ pub(crate) fn compact(
 pub(crate) fn inductive_expr_refs(data: &Value, out: &mut Vec<u32>) {
     match data {
         Value::Object(map) => {
-            for (k, v) in map {
+            for (k, v) in map.iter() {
                 if (k == "type" || k == "rhs")
                     && let Some(n) = v.as_u64()
                 {
@@ -384,7 +384,7 @@ fn classify_slow(line: &[u8], pool: &mut Vec<u64>) -> LineKind {
     match scan_into(line, pool) {
         Some(Scanned::Expr(..)) => LineKind::Expr,
         Some(_) => LineKind::Skip,
-        None => match serde_json::from_slice::<Value>(line) {
+        None => match json::from_slice(line) {
             Ok(Value::Object(map)) if map.contains_key("ie") => LineKind::Expr,
             _ => LineKind::Skip,
         },
@@ -586,19 +586,34 @@ impl NdjsonProofContext {
                                 .map_err(|_| invalid("invalid UTF-8 in string literal"))?;
                             Node::String(StrLit::new(s))
                         }
+                        ScannedExpr::ByteArray(off, slen) => {
+                            let bytes = &line[off as usize..(off + slen) as usize];
+                            let s = std::str::from_utf8(bytes)
+                                .map_err(|_| invalid("invalid UTF-8 in byte array literal"))?;
+                            let lit = ByteArrayLit::from_hex(s)
+                                .ok_or_else(|| invalid("invalid byte array hex literal"))?;
+                            Node::ByteArray(lit)
+                        }
                     }
                 }
                 Some(_) => return Err(invalid("expected an expression record")),
                 None => {
-                    let val: Value = serde_json::from_slice(line)
+                    let val: Value = json::from_slice(line)
                         .map_err(|e| invalid(format!("invalid record: {e}")))?;
                     let obj = val.as_object().ok_or_else(|| invalid("invalid record"))?;
                     let eid = obj.get("ie").and_then(Value::as_u64);
-                    match (eid, obj.get("strVal").and_then(Value::as_str)) {
-                        (Some(eid), Some(s)) if obj.len() == 2 && eid == u64::from(id) => {
+                    if obj.len() == 2 && eid == Some(u64::from(id)) {
+                        if let Some(s) = obj.get("strVal").and_then(Value::as_str) {
                             Node::String(StrLit::new(s))
+                        } else if let Some(s) = obj.get("byteArrayVal").and_then(Value::as_str) {
+                            let lit = ByteArrayLit::from_hex(s)
+                                .ok_or_else(|| invalid("invalid byte array hex literal"))?;
+                            Node::ByteArray(lit)
+                        } else {
+                            return Err(invalid("invalid expression record"));
                         }
-                        _ => return Err(invalid("invalid expression record")),
+                    } else {
+                        return Err(invalid("invalid expression record"));
                     }
                 }
             };

@@ -9,6 +9,23 @@ use crate::{
     error::{ErrKind, Error, Result},
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct InductiveFlags {
+    pub is_impredicative: bool,
+    pub is_k: bool,
+    pub has_projections: bool,
+    pub has_eta: bool,
+    pub has_large_elim: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct InductiveInfo {
+    pub num_params: usize,
+    pub ctors: Vec<(Name, usize)>,
+    pub all: Vec<Name>,
+    pub flags: Option<InductiveFlags>,
+}
+
 pub(crate) struct SimpleInductive {
     pub name: Name,
     pub params: Vec<Name>,
@@ -17,6 +34,8 @@ pub(crate) struct SimpleInductive {
     pub num_indices: usize,
     pub constructors: Vec<(Name, ExprId, usize)>,
     pub recursors: Vec<SimpleRecursor>,
+    pub flags: Option<InductiveFlags>,
+    pub is_unsafe: bool,
 }
 
 pub(crate) struct SimpleRecursor {
@@ -24,6 +43,7 @@ pub(crate) struct SimpleRecursor {
     pub params: Vec<Name>,
     pub ty: ExprId,
     pub k: bool,
+    pub num_minors: Option<usize>,
     pub rules: Vec<(Name, ExprId, usize)>,
 }
 
@@ -85,15 +105,24 @@ impl Kernel {
         Ok((domains, ty))
     }
 
-    /// The telescope of an inductive type's type: like Lean, the result
-    /// may be reduced to expose more binders (e.g. a definition unfolding
-    /// to a function type supplies indices).
+    /// The telescope of an inductive type's type. As in Lean, the `params`
+    /// leading binders must be syntactic `Pi`s (`get_params`), while indices
+    /// may be exposed by unfolding (`check_inductive_types` whnfs the rest).
     pub(super) fn type_telescope(
         &mut self,
         mut ty: ExprId,
-        count: usize,
+        params: usize,
+        indices: usize,
     ) -> Result<(Vec<ExprId>, ExprId)> {
+        let count = params + indices;
         let mut domains = Vec::new();
+        while domains.len() < params {
+            let Node::Pi(domain, body) = self.arena.get(ty) else {
+                return Err(Error::new("invalid inductive telescope".into()));
+            };
+            domains.push(domain);
+            ty = body;
+        }
         loop {
             while domains.len() < count
                 && let Node::Pi(domain, body) = self.arena.get(ty)
@@ -149,8 +178,11 @@ impl Kernel {
         pending.push(root);
         let mut found = false;
         let mut err = None;
+        let mut steps = 0u32;
         while let Some(id) = pending.pop() {
-            if !seen.insert(id) {
+            steps += 1;
+            // Few nodes cost less to visit again than to remember.
+            if steps > 64 && !seen.insert(id) {
                 continue;
             }
             if let Err(e) = self.tick(0) {
@@ -294,9 +326,6 @@ impl Kernel {
         self.refuel();
         let p = decl.num_params;
         let n = decl.num_indices;
-        if p > 1024 || n > 1024 {
-            return Ok(Some(decl));
-        }
         if decl.recursors.len() != 1
             || decl.recursors[0]
                 .name
@@ -315,13 +344,34 @@ impl Kernel {
         };
         let m = decl.constructors.len();
         let rec = &decl.recursors[0];
-        if rec.rules.len() != m {
+        let expected_rules = if decl.flags.is_some_and(|f| !f.has_large_elim) {
+            0
+        } else {
+            m
+        };
+        if rec.rules.len() != expected_rules {
             return Ok(Some(decl));
         }
-        for ((cname, _, cfields), (rname, _, rfields)) in
-            decl.constructors.iter().zip(rec.rules.iter())
-        {
-            if cname != rname || cfields != rfields {
+        if expected_rules == m {
+            for ((cname, _, cfields), (rname, _, rfields)) in
+                decl.constructors.iter().zip(rec.rules.iter())
+            {
+                if cname != rname || cfields != rfields {
+                    return Ok(Some(decl));
+                }
+            }
+        }
+        if let Some(flags) = decl.flags {
+            if flags.has_projections && (m != 1 || n != 0 || flags.is_impredicative) {
+                return Ok(Some(decl));
+            }
+            if flags.has_eta && !flags.has_projections {
+                return Ok(Some(decl));
+            }
+            if flags.is_k != rec.k {
+                return Ok(Some(decl));
+            }
+            if flags.has_large_elim && flags.is_impredicative {
                 return Ok(Some(decl));
             }
         }
@@ -356,7 +406,11 @@ impl Kernel {
         }
         // For a 1-ctor 0-index structure whose field mentions the inductive,
         // run synchronously so `eta` / `structure` metadata is exact.
-        if m == 1 && n == 0 && any_recursive {
+        if let Some(flags) = decl.flags {
+            if flags.has_eta && any_recursive {
+                return Ok(Some(decl));
+            }
+        } else if m == 1 && n == 0 && any_recursive {
             return Ok(Some(decl));
         }
 
@@ -379,28 +433,45 @@ impl Kernel {
         // subsequent declarations see the exact same environment.
         let mut structure = None;
         let mut structure_sort = None;
-        if let [(cname, _, cfields)] = decl.constructors.as_slice()
-            && n == 0
-        {
+        let (reg_proj, reg_eta) = match decl.flags {
+            Some(flags) => (flags.has_projections, flags.has_eta),
+            None => (m == 1 && n == 0, m == 1 && n == 0),
+        };
+        if reg_proj && let [(cname, _, cfields)] = decl.constructors.as_slice() {
             Arc::make_mut(&mut self.structures).insert(
                 decl.name,
                 super::projection::Structure {
                     ctor: *cname,
                     num_params: p,
                     fields: *cfields,
-                    eta: true,
+                    eta: reg_eta,
                 },
             );
-            Arc::make_mut(&mut self.ctor_structures)
-                .insert(*cname, (decl.name, p, *cfields));
-            structure = Some(decl.name);
-            // A structure that may be a proposition is eta-expanded as a major
-            // premise only where it is not one, unless it eliminates into every
-            // sort (like `And`): then its fields are proofs and have projections.
-            if !positive(level) && rec_params.len() <= decl.params.len() {
-                structure_sort = Some(level);
+            if reg_eta {
+                Arc::make_mut(&mut self.ctor_structures)
+                    .insert(*cname, (decl.name, p, *cfields));
+                structure = Some(decl.name);
+                // A structure that may be a proposition is eta-expanded as a major
+                // premise only where it is not one, unless it eliminates into every
+                // sort (like `And`): then its fields are proofs and have projections.
+                if decl.flags.is_none() && !positive(level) && rec_params.len() <= decl.params.len() {
+                    structure_sort = Some(level);
+                }
             }
         }
+        Arc::make_mut(&mut self.inductive_infos).insert(
+            decl.name,
+            InductiveInfo {
+                num_params: p,
+                ctors: decl
+                    .constructors
+                    .iter()
+                    .map(|&(cname, _, cfields)| (cname, cfields))
+                    .collect(),
+                all: vec![decl.name],
+                flags: decl.flags,
+            },
+        );
         let is_nat = rec_name.as_str() == super::literal::NAT_REC;
         if let Some(indices) = &k_indices
             && !indices.is_empty()
@@ -411,6 +482,14 @@ impl Kernel {
             rec_name,
             Recursor {
                 rules: reductions,
+                direct_rules: super::recursor::direct_rules(
+                    &self.arena,
+                    &rec.rules,
+                    rec_name,
+                    p,
+                    1,
+                    m,
+                ),
                 structure,
                 structure_sort,
                 major_sort_check: false,
@@ -468,34 +547,59 @@ impl Kernel {
 
         let mut structure = None;
         let mut structure_sort = None;
-        if let [(cname, _, cfields)] = decl.constructors.as_slice()
-            && n == 0
-        {
+        let (reg_proj, reg_eta) = match decl.flags {
+            Some(flags) => (flags.has_projections, flags.has_eta),
+            None => (m == 1 && n == 0, m == 1 && n == 0),
+        };
+        if reg_proj && let [(cname, _, cfields)] = decl.constructors.as_slice() {
             Arc::make_mut(&mut self.structures).insert(
                 decl.name,
                 super::projection::Structure {
                     ctor: *cname,
                     num_params: p,
                     fields: *cfields,
-                    eta: true,
+                    eta: reg_eta,
                 },
             );
-            Arc::make_mut(&mut self.ctor_structures)
-                .insert(*cname, (decl.name, p, *cfields));
-            structure = Some(decl.name);
-            // A structure that may be a proposition is eta-expanded as a major
-            // premise only where it is not one, unless it eliminates into every
-            // sort (like `And`): then its fields are proofs and have projections.
-            if !positive(level) && rec_params.len() <= decl.params.len() {
-                structure_sort = Some(level);
+            if reg_eta {
+                Arc::make_mut(&mut self.ctor_structures)
+                    .insert(*cname, (decl.name, p, *cfields));
+                structure = Some(decl.name);
+                // A structure that may be a proposition is eta-expanded as a major
+                // premise only where it is not one, unless it eliminates into every
+                // sort (like `And`): then its fields are proofs and have projections.
+                if decl.flags.is_none() && !positive(level) && rec_params.len() <= decl.params.len() {
+                    structure_sort = Some(level);
+                }
             }
         }
+        Arc::make_mut(&mut self.inductive_infos).insert(
+            decl.name,
+            InductiveInfo {
+                num_params: p,
+                ctors: decl
+                    .constructors
+                    .iter()
+                    .map(|&(cname, _, cfields)| (cname, cfields))
+                    .collect(),
+                all: vec![decl.name],
+                flags: decl.flags,
+            },
+        );
         let is_nat = rec_name.as_str() == super::literal::NAT_REC;
         let k_indices = k_empty.then(Vec::new);
         Arc::make_mut(&mut self.recursors).insert(
             rec_name,
             Recursor {
                 rules: reductions,
+                direct_rules: super::recursor::direct_rules(
+                    &self.arena,
+                    &rec.rules,
+                    rec_name,
+                    p,
+                    1,
+                    m,
+                ),
                 structure,
                 structure_sort,
                 major_sort_check: false,
@@ -525,19 +629,81 @@ impl Kernel {
         Ok(())
     }
 
+    fn validate_simple_inductive_flags(
+        flags: InductiveFlags,
+        level: Univ,
+        is_prop: bool,
+        num_indices: usize,
+        constructors: &[Constructor],
+        rec: &SimpleRecursor,
+    ) -> Result<()> {
+        let m = constructors.len();
+        let is_rec = constructors.iter().any(|c| !c.recursive.is_empty());
+        if flags.is_impredicative && !is_prop {
+            return Err(Error::new(
+                "inductive marked as impredicative must live in Prop".into(),
+            ));
+        }
+        if flags.has_projections {
+            if m != 1 {
+                return Err(Error::new(
+                    "inductive with projections must have exactly one constructor".into(),
+                ));
+            }
+            if num_indices != 0 {
+                return Err(Error::new(
+                    "inductive with projections cannot have indices".into(),
+                ));
+            }
+            if flags.is_impredicative {
+                return Err(Error::new(
+                    "impredicative inductive cannot have projections".into(),
+                ));
+            }
+            if flags.has_eta && is_rec {
+                return Err(Error::new("recursive inductive cannot have eta".into()));
+            }
+        } else if flags.has_eta {
+            return Err(Error::new(
+                "inductive cannot have eta without projections".into(),
+            ));
+        }
+        if flags.is_k && (!is_prop || m != 1 || !constructors[0].fields.is_empty()) {
+            return Err(Error::new("inductive cannot be marked as K-like".into()));
+        }
+        if rec.k != flags.is_k {
+            return Err(Error::new("invalid recursor K rule".into()));
+        }
+        if flags.has_large_elim {
+            if flags.is_impredicative {
+                return Err(Error::new(
+                    "impredicative inductive cannot have large elimination".into(),
+                ));
+            }
+            if !positive(level) {
+                let allowed = m == 0 || (m == 1 && (flags.has_eta || flags.is_k));
+                if !allowed {
+                    return Err(Error::new(
+                        "large elimination from an inductive that may be in Prop".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Verify a deferred `SimpleInductive` declaration completely on a worker
     /// thread (constants and metadata were already registered during loading).
     pub(super) fn verify_simple_inductive(&mut self, decl: &SimpleInductive) -> Result<()> {
         let _frame = crate::diag::enter(crate::diag::Phase::Inductive, decl.ty.raw(), 0);
-        self.params.clear();
-        self.params.extend(decl.params.iter().copied());
+        self.params.set(&decl.params);
         self.refuel();
         self.clear_working_state();
         self.eval_fuel = self.fuel;
 
         let p = decl.num_params;
         let n = decl.num_indices;
-        let (domains, sort) = self.type_telescope(decl.ty, p + n)?;
+        let (domains, sort) = self.type_telescope(decl.ty, p, n)?;
         let Node::Sort(level) = self.arena.get(sort) else {
             return Err(Error::new("invalid inductive result sort".into()));
         };
@@ -609,7 +775,7 @@ impl Kernel {
                         for &arg in &args {
                             if self.mentions(arg, &decl.name)? {
                                 return Err(Error::new(
-                                    "unsupported: nested recursive field argument".into(),
+                                    "invalid nested occurrence in a recursive field index".into(),
                                 ));
                             }
                         }
@@ -620,15 +786,22 @@ impl Kernel {
                         });
                     } else if self.mentions(reduced, &decl.name)? {
                         let (head, _) = self.spine(reduced, 0)?;
-                        if let Node::Const(name, _) = &self.arena.get(head)
-                            && self.recursors.contains_key(name)
-                        {
-                            return Err(Error::new(
-                                "recursive occurrence under a recursor in a constructor field"
-                                    .into(),
-                            ));
+                        if let Node::Const(name, _) = &self.arena.get(head) {
+                            if *name == decl.name {
+                                return Err(Error::new(
+                                    "non-uniform parameters in a recursive occurrence".into(),
+                                ));
+                            }
+                            if self.recursors.contains_key(name) {
+                                return Err(Error::new(
+                                    "recursive occurrence under a recursor in a constructor field"
+                                        .into(),
+                                ));
+                            }
                         }
-                        return Err(Error::new("unsupported: nested recursive field".into()));
+                        return Err(Error::new(
+                            "invalid nested occurrence in a constructor field".into(),
+                        ));
                     } else {
                         for &domain in &binders {
                             if self.mentions(domain, &decl.name)? {
@@ -648,7 +821,11 @@ impl Kernel {
                         sort
                     }
                 };
-                if !is_prop && !self.level_eq(Univ::max(level, field_sort), level)? {
+                let allow_higher_field = match decl.flags {
+                    Some(flags) => flags.is_impredicative,
+                    None => is_prop,
+                };
+                if !allow_higher_field && !self.level_eq(Univ::max(level, field_sort), level)? {
                     return Err(Error::new("invalid inductive constructor field universe".into()));
                 }
                 let field_var = Node::Bvar(fields - i - 1);
@@ -672,24 +849,42 @@ impl Kernel {
 
         let rec = &decl.recursors[0];
         let m = constructors.len();
-        let motive_level = if rec.params == decl.params {
-            Univ::ZERO
-        } else if rec.params.get(1..) == Some(decl.params.as_slice())
-            && !decl.params.contains(&rec.params[0])
-        {
-            if !positive(level) && !singleton_elimination {
-                return Err(Error::new(
-                    "large elimination from an inductive that may be in Prop".into(),
-                ));
-            }
-            Univ::param(rec.params[0])
+        let (motive_level, expected_rules) = if let Some(flags) = decl.flags {
+            Self::validate_simple_inductive_flags(flags, level, is_prop, n, &constructors, rec)?;
+            let motive_level = if !flags.has_large_elim {
+                if rec.params != decl.params {
+                    return Err(Error::new("invalid recursor universe parameters".into()));
+                }
+                Univ::ZERO
+            } else if rec.params.get(1..) == Some(decl.params.as_slice())
+                && !decl.params.contains(&rec.params[0])
+            {
+                Univ::param(rec.params[0])
+            } else {
+                return Err(Error::new("invalid recursor universe parameters".into()));
+            };
+            (motive_level, if flags.has_large_elim { m } else { 0 })
         } else {
-            return Err(Error::new("invalid recursor universe parameters".into()));
+            let motive_level = if rec.params == decl.params {
+                Univ::ZERO
+            } else if rec.params.get(1..) == Some(decl.params.as_slice())
+                && !decl.params.contains(&rec.params[0])
+            {
+                if !positive(level) && !singleton_elimination {
+                    return Err(Error::new(
+                        "large elimination from an inductive that may be in Prop".into(),
+                    ));
+                }
+                Univ::param(rec.params[0])
+            } else {
+                return Err(Error::new("invalid recursor universe parameters".into()));
+            };
+            let expected_k = is_prop && m == 1 && constructors[0].fields.is_empty();
+            if rec.k != expected_k {
+                return Err(Error::new("invalid recursor K rule".into()));
+            }
+            (motive_level, m)
         };
-        let expected_k = is_prop && m == 1 && constructors[0].fields.is_empty();
-        if rec.k != expected_k {
-            return Err(Error::new("invalid recursor K rule".into()));
-        }
         let sort = self.intern(Node::Sort(motive_level));
         let target_args = self.variables(p + n, 0, p + n);
         let major = self.apply(target, target_args);
@@ -743,7 +938,7 @@ impl Kernel {
         let result = self.apply(fun, args);
         let result = self.bind(&tail, result, false);
         let ty = self.bind(&prefix, result, false);
-        if !self.arena.expr_eq(ty, rec.ty) || rec.rules.len() != m {
+        if !self.arena.expr_eq(ty, rec.ty) || rec.rules.len() != expected_rules {
             return Err(Error::new(
                 "invalid inductive recursor type or rule count".into(),
             ));
@@ -785,7 +980,15 @@ impl Kernel {
 
     pub(crate) fn add_simple_inductive(&mut self, mut decl: SimpleInductive) -> Result<()> {
         let _frame = crate::diag::enter(crate::diag::Phase::Inductive, decl.ty.raw(), 0);
-        if self.defer {
+        let unsafe_names = decl.is_unsafe.then(|| {
+            let mut names = vec![decl.name];
+            names.extend(decl.constructors.iter().map(|(n, _, _)| *n));
+            names.extend(decl.recursors.iter().map(|r| r.name));
+            names
+        });
+        // Unsafe inductives are verified on the loading thread so that their
+        // names can be marked unsafe before other declarations are checked.
+        if self.defer && !decl.is_unsafe {
             match self.try_defer_simple_inductive(decl)? {
                 None => return Ok(()),
                 Some(fallback) => decl = fallback,
@@ -800,21 +1003,21 @@ impl Kernel {
             span.finish(if res.is_ok() { "ok" } else { "error" }, self.checkpoint(), || self.profile_tables());
         }
         self.arena.end_temp_index(temp_idx);
+        if res.is_ok() && let Some(names) = unsafe_names {
+            self.mark_unsafe_names(names);
+        }
         res
     }
 
     fn add_simple_inductive_inline(&mut self, decl: SimpleInductive) -> Result<()> {
         let p = decl.num_params;
         let n = decl.num_indices;
-        if p > 1024 || n > 1024 {
-            return Err(Error::new("unsupported: inductive telescope limit".into()));
-        }
         let rec_name = Name::from(format!("{}s3:rec", decl.name.as_str()));
         if decl.recursors.len() != 1 || decl.recursors[0].name != rec_name {
             return Err(Error::new("invalid inductive recursor name or count".into()));
         }
         self.add_lowered(decl.name, decl.params.clone(), decl.ty, None, false, false)?;
-        let (domains, sort) = self.type_telescope(decl.ty, p + n)?;
+        let (domains, sort) = self.type_telescope(decl.ty, p, n)?;
         let Node::Sort(level) = self.arena.get(sort) else {
             return Err(Error::new("invalid inductive result sort".into()));
         };
@@ -887,7 +1090,7 @@ impl Kernel {
                         for &arg in &args {
                             if self.mentions(arg, &decl.name)? {
                                 return Err(Error::new(
-                                    "unsupported: nested recursive field argument".into(),
+                                    "invalid nested occurrence in a recursive field index".into(),
                                 ));
                             }
                         }
@@ -898,15 +1101,22 @@ impl Kernel {
                         });
                     } else if self.mentions(reduced, &decl.name)? {
                         let (head, _) = self.spine(reduced, 0)?;
-                        if let Node::Const(name, _) = &self.arena.get(head)
-                            && self.recursors.contains_key(name)
-                        {
-                            return Err(Error::new(
-                                "recursive occurrence under a recursor in a constructor field"
-                                    .into(),
-                            ));
+                        if let Node::Const(name, _) = &self.arena.get(head) {
+                            if *name == decl.name {
+                                return Err(Error::new(
+                                    "non-uniform parameters in a recursive occurrence".into(),
+                                ));
+                            }
+                            if self.recursors.contains_key(name) {
+                                return Err(Error::new(
+                                    "recursive occurrence under a recursor in a constructor field"
+                                        .into(),
+                                ));
+                            }
                         }
-                        return Err(Error::new("unsupported: nested recursive field".into()));
+                        return Err(Error::new(
+                            "invalid nested occurrence in a constructor field".into(),
+                        ));
                     } else {
                         for &domain in &binders {
                             if self.mentions(domain, &decl.name)? {
@@ -926,7 +1136,11 @@ impl Kernel {
                         sort
                     }
                 };
-                if !is_prop && !self.level_eq(Univ::max(level, field_sort), level)? {
+                let allow_higher_field = match decl.flags {
+                    Some(flags) => flags.is_impredicative,
+                    None => is_prop,
+                };
+                if !allow_higher_field && !self.level_eq(Univ::max(level, field_sort), level)? {
                     return Err(Error::new("invalid inductive constructor field universe".into()));
                 }
                 proof_fields.push(self.level_eq(field_sort, Univ::ZERO)?);
@@ -956,24 +1170,42 @@ impl Kernel {
 
         let rec = decl.recursors.into_iter().next().unwrap();
         let m = constructors.len();
-        let motive_level = if rec.params == decl.params {
-            Univ::ZERO
-        } else if rec.params.get(1..) == Some(decl.params.as_slice())
-            && !decl.params.contains(&rec.params[0])
-        {
-            if !positive(level) && !singleton_elimination {
-                return Err(Error::new(
-                    "large elimination from an inductive that may be in Prop".into(),
-                ));
-            }
-            Univ::param(rec.params[0])
+        let (motive_level, expected_rules) = if let Some(flags) = decl.flags {
+            Self::validate_simple_inductive_flags(flags, level, is_prop, n, &constructors, &rec)?;
+            let motive_level = if !flags.has_large_elim {
+                if rec.params != decl.params {
+                    return Err(Error::new("invalid recursor universe parameters".into()));
+                }
+                Univ::ZERO
+            } else if rec.params.get(1..) == Some(decl.params.as_slice())
+                && !decl.params.contains(&rec.params[0])
+            {
+                Univ::param(rec.params[0])
+            } else {
+                return Err(Error::new("invalid recursor universe parameters".into()));
+            };
+            (motive_level, if flags.has_large_elim { m } else { 0 })
         } else {
-            return Err(Error::new("invalid recursor universe parameters".into()));
+            let motive_level = if rec.params == decl.params {
+                Univ::ZERO
+            } else if rec.params.get(1..) == Some(decl.params.as_slice())
+                && !decl.params.contains(&rec.params[0])
+            {
+                if !positive(level) && !singleton_elimination {
+                    return Err(Error::new(
+                        "large elimination from an inductive that may be in Prop".into(),
+                    ));
+                }
+                Univ::param(rec.params[0])
+            } else {
+                return Err(Error::new("invalid recursor universe parameters".into()));
+            };
+            let expected_k = is_prop && m == 1 && constructors[0].fields.is_empty();
+            if rec.k != expected_k {
+                return Err(Error::new("invalid recursor K rule".into()));
+            }
+            (motive_level, m)
         };
-        let expected_k = is_prop && m == 1 && constructors[0].fields.is_empty();
-        if rec.k != expected_k {
-            return Err(Error::new("invalid recursor K rule".into()));
-        }
         let sort = self.intern(Node::Sort(motive_level));
         let target_args = self.variables(p + n, 0, p + n);
         let major = self.apply(target, target_args);
@@ -1027,7 +1259,7 @@ impl Kernel {
         let result = self.apply(fun, args);
         let result = self.bind(&tail, result, false);
         let ty = self.bind(&prefix, result, false);
-        if !self.arena.expr_eq(ty, rec.ty) || rec.rules.len() != m {
+        if !self.arena.expr_eq(ty, rec.ty) || rec.rules.len() != expected_rules {
             return Err(Error::new(
                 "invalid inductive recursor type or rule count".into(),
             ));
@@ -1038,7 +1270,9 @@ impl Kernel {
             Levels::from_univs(&rec_levels),
         ));
         let mut reductions = Vec::new();
-        for (i, (ctor, (name, rhs, fields))) in constructors.iter().zip(rec.rules).enumerate() {
+        for (i, (ctor, &(name, rhs, fields))) in
+            constructors.iter().zip(rec.rules.iter()).enumerate()
+        {
             if name != ctor.name || fields != ctor.fields.len() {
                 return Err(Error::new("invalid recursor constructor or field count".into()));
             }
@@ -1069,36 +1303,67 @@ impl Kernel {
         self.add_lowered(rec.name, rec.params.clone(), rec.ty, None, false, false)?;
         let mut structure = None;
         let mut structure_sort = None;
-        if let [ctor] = constructors.as_slice()
-            && n == 0
-        {
-            let eta = ctor.recursive.is_empty();
-            Arc::make_mut(&mut self.structures).insert(
-                decl.name,
-                super::projection::Structure {
-                    ctor: ctor.name,
-                    num_params: p,
-                    fields: ctor.fields.len(),
-                    eta,
-                },
-            );
-            if eta {
-                Arc::make_mut(&mut self.ctor_structures)
-                    .insert(ctor.name, (decl.name, p, ctor.fields.len()));
+        if let Some(flags) = decl.flags {
+            if flags.has_projections && let [ctor] = constructors.as_slice() {
+                Arc::make_mut(&mut self.structures).insert(
+                    decl.name,
+                    super::projection::Structure {
+                        ctor: ctor.name,
+                        num_params: p,
+                        fields: ctor.fields.len(),
+                        eta: flags.has_eta,
+                    },
+                );
+                if flags.has_eta {
+                    Arc::make_mut(&mut self.ctor_structures)
+                        .insert(ctor.name, (decl.name, p, ctor.fields.len()));
+                    structure = Some(decl.name);
+                }
+            }
+        } else {
+            if let [ctor] = constructors.as_slice()
+                && n == 0
+            {
+                let eta = ctor.recursive.is_empty();
+                Arc::make_mut(&mut self.structures).insert(
+                    decl.name,
+                    super::projection::Structure {
+                        ctor: ctor.name,
+                        num_params: p,
+                        fields: ctor.fields.len(),
+                        eta,
+                    },
+                );
+                if eta {
+                    Arc::make_mut(&mut self.ctor_structures)
+                        .insert(ctor.name, (decl.name, p, ctor.fields.len()));
+                }
+            }
+            if let [ctor] = constructors.as_slice()
+                && n == 0
+                && ctor.recursive.is_empty()
+            {
+                structure = Some(decl.name);
+                // A structure that may be a proposition is eta-expanded as a major
+                // premise only where it is not one, unless it eliminates into every
+                // sort (like `And`): then its fields are proofs and have projections.
+                if !positive(level) && rec.params.len() <= decl.params.len() {
+                    structure_sort = Some(level);
+                }
             }
         }
-        if let [ctor] = constructors.as_slice()
-            && n == 0
-            && ctor.recursive.is_empty()
-        {
-            structure = Some(decl.name);
-            // A structure that may be a proposition is eta-expanded as a major
-            // premise only where it is not one, unless it eliminates into every
-            // sort (like `And`): then its fields are proofs and have projections.
-            if !positive(level) && rec.params.len() <= decl.params.len() {
-                structure_sort = Some(level);
-            }
-        }
+        Arc::make_mut(&mut self.inductive_infos).insert(
+            decl.name,
+            InductiveInfo {
+                num_params: p,
+                ctors: constructors
+                    .iter()
+                    .map(|c| (c.name, c.fields.len()))
+                    .collect(),
+                all: vec![decl.name],
+                flags: decl.flags,
+            },
+        );
         let is_nat = rec.name.as_str() == super::literal::NAT_REC;
         let rec_name = rec.name;
         let k_indices = rec.k.then(|| constructors[0].indices.clone());
@@ -1111,6 +1376,14 @@ impl Kernel {
             rec_name,
             Recursor {
                 rules: reductions,
+                direct_rules: super::recursor::direct_rules(
+                    &self.arena,
+                    &rec.rules,
+                    rec_name,
+                    p,
+                    1,
+                    m,
+                ),
                 structure,
                 structure_sort,
                 major_sort_check: false,

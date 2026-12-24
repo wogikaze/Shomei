@@ -54,6 +54,8 @@ pub(crate) struct StrInterner {
     /// Owned immutable byte chunks backing every `&'static str` in `values`.
     chunks: Vec<Vec<u8>>,
     cur: Vec<u8>,
+    /// The pages of `chunks` and `values` that [`Self::text_to_file`] moved.
+    text_pages: super::interner::FilePages,
     /// On a frozen table: the entries every thread adds over it.
     layer: Option<Arc<SharedLayer<&'static str>>>,
     /// On a layer over such a table: where entries go (`shards` caches
@@ -76,6 +78,7 @@ impl StrInterner {
             values: Vec::new(),
             chunks: Vec::new(),
             cur: Vec::new(),
+            text_pages: Default::default(),
             layer: None,
             shared: None,
         }
@@ -90,6 +93,7 @@ impl StrInterner {
             values: Vec::new(),
             chunks: Vec::new(),
             cur: Vec::new(),
+            text_pages: Default::default(),
             layer: None,
         }
     }
@@ -119,6 +123,30 @@ impl StrInterner {
                 self.shards[str_shard(s)].insert(s, id);
             }
         }
+    }
+
+    /// Move the text of the names of a table to freeze out of memory:
+    /// checking compares their ids and reads the text of a few.
+    fn text_to_file(&mut self) {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            let mut full: Vec<*const [u8]> =
+                self.chunks.iter().map(|chunk| &raw const chunk[..]).collect();
+            full.push(std::ptr::slice_from_raw_parts(
+                self.values.as_ptr().cast(),
+                std::mem::size_of_val(&self.values[..]),
+            ));
+            // SAFETY: only `cur` is ever written, never `chunks`, and a frozen
+            // table gets no more `values`.
+            self.text_pages = unsafe { super::interner::move_to_file(&full) };
+        }
+    }
+
+    /// Drop the text that was read since [`Self::text_to_file`].
+    pub(crate) fn evict_text(&self) {
+        // SAFETY: `chunks` and `values` live as long as `self`, which is
+        // frozen: nothing writes them.
+        unsafe { self.text_pages.evict() };
     }
 
     #[inline]
@@ -304,6 +332,7 @@ pub(crate) fn freeze_str(
         }
         let mut frozen = std::mem::replace(&mut *table, StrInterner::new());
         frozen.layer = Some(Arc::new(SharedLayer::new(frozen.len())));
+        frozen.text_to_file();
         let frozen = Arc::new(frozen);
         *table = StrInterner::overlay(frozen.clone());
         frozen
@@ -469,10 +498,19 @@ pub(crate) fn adopt<T: ?Sized + Eq + Hash + 'static>(
 // ---------------------------------------------------------------------------
 // Tables shared by every thread over a frozen base
 
-/// Entries per chunk of a [`SharedLayer`].
+/// The first chunk of a [`SharedLayer`] has 2^12 entries.
 const LAYER_CHUNK_BITS: u32 = 12;
-/// Chunks of a [`SharedLayer`]: room for 2^26 entries.
-const LAYER_CHUNKS: usize = 1 << 14;
+/// Chunks of a [`SharedLayer`], each twice the one before: room for more than
+/// 2^26 entries.
+const LAYER_CHUNKS: usize = 15;
+
+/// The chunk of entry `index` of a [`SharedLayer`] and its place there.
+#[inline(always)]
+fn layer_place(index: usize) -> (usize, usize) {
+    let at = index + (1 << LAYER_CHUNK_BITS);
+    let top = at.ilog2();
+    ((top - LAYER_CHUNK_BITS) as usize, at - (1 << top))
+}
 
 /// The entries every thread adds over a frozen table, so that a handle
 /// one thread makes means the same to all: a value of the hash-consed
@@ -480,7 +518,7 @@ const LAYER_CHUNKS: usize = 1 << 14;
 /// lock; adding an entry does.
 pub(crate) struct SharedLayer<S> {
     base_len: u32,
-    chunks: Box<[std::sync::atomic::AtomicPtr<S>]>,
+    chunks: [std::sync::atomic::AtomicPtr<S>; LAYER_CHUNKS],
     inner: std::sync::Mutex<LayerInner<S>>,
 }
 
@@ -498,11 +536,11 @@ impl<S: Copy + Eq + Hash> SharedLayer<S> {
     pub(crate) fn new(base_len: u32) -> Self {
         Self {
             base_len,
-            chunks: (0..LAYER_CHUNKS)
-                .map(|_| std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()))
-                .collect(),
+            chunks: [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; LAYER_CHUNKS],
             inner: std::sync::Mutex::new(LayerInner {
-                ids: HashMap::default(),
+                // Growing to this size step by step costs more than all
+                // the insertions; unused, it is not touched.
+                ids: HashMap::with_capacity_and_hasher(1 << 10, Default::default()),
                 len: 0,
             }),
         }
@@ -514,38 +552,72 @@ impl<S: Copy + Eq + Hash> SharedLayer<S> {
     where
         S: std::borrow::Borrow<Q>,
     {
+        self.intern_new(probe, make).0
+    }
+
+    /// [`Self::intern`], and whether this call added the entry.
+    pub(crate) fn intern_new<Q: ?Sized + Eq + Hash>(
+        &self,
+        probe: &Q,
+        make: impl FnOnce() -> S,
+    ) -> (u32, bool)
+    where
+        S: std::borrow::Borrow<Q>,
+    {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(&id) = inner.ids.get(probe) {
-            return id;
+            return (id, false);
         }
-        let index = inner.len as usize;
-        let chunk = index >> LAYER_CHUNK_BITS;
+        let (chunk, place) = layer_place(inner.len as usize);
         assert!(chunk < LAYER_CHUNKS, "shared table overflow");
         let mut ptr = self.chunks[chunk].load(std::sync::atomic::Ordering::Acquire);
         if ptr.is_null() {
             let fresh: Box<[std::mem::MaybeUninit<S>]> =
-                Box::new_uninit_slice(1 << LAYER_CHUNK_BITS);
+                Box::new_uninit_slice(1 << (LAYER_CHUNK_BITS as usize + chunk));
             ptr = Box::leak(fresh).as_mut_ptr().cast::<S>();
             self.chunks[chunk].store(ptr, std::sync::atomic::Ordering::Release);
         }
         let value = make();
         // SAFETY: the slot is inside the chunk and no handle to it exists yet.
-        unsafe { ptr.add(index & ((1 << LAYER_CHUNK_BITS) - 1)).write(value) };
+        unsafe { ptr.add(place).write(value) };
         let id = self.base_len + inner.len;
         inner.len += 1;
         inner.ids.insert(value, id);
         crate::diag::count(crate::diag::Counter::LevelsCreated);
-        id
+        (id, true)
     }
 
     /// The entry of a handle this layer gave out.
     #[inline]
     pub(crate) fn get(&self, id: u32) -> S {
-        let index = (id - self.base_len) as usize;
-        let ptr = self.chunks[index >> LAYER_CHUNK_BITS].load(std::sync::atomic::Ordering::Acquire);
+        let (chunk, place) = layer_place((id - self.base_len) as usize);
+        let ptr = self.chunks[chunk].load(std::sync::atomic::Ordering::Acquire);
         debug_assert!(!ptr.is_null());
         // SAFETY: `id` was given out after its entry was written, and the
         // handle reached this thread through a synchronizing publication.
-        unsafe { *ptr.add(index & ((1 << LAYER_CHUNK_BITS) - 1)) }
+        unsafe { *ptr.add(place) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shared_layer_keeps_every_entry() {
+        assert_eq!(layer_place(0), (0, 0));
+        assert_eq!(layer_place(4095), (0, 4095));
+        assert_eq!(layer_place(4096), (1, 0));
+        assert_eq!(layer_place(12_287), (1, 8191));
+        assert_eq!(layer_place(12_288), (2, 0));
+        assert!(layer_place(1 << 26).0 < LAYER_CHUNKS);
+        let layer = SharedLayer::<u64>::new(100);
+        for n in 0..40_000u64 {
+            assert_eq!(layer.intern_new(&(n * 7), || n * 7), (100 + n as u32, true));
+        }
+        for n in 0..40_000u64 {
+            assert_eq!(layer.intern_new(&(n * 7), || unreachable!()), (100 + n as u32, false));
+            assert_eq!(layer.get(100 + n as u32), n * 7);
+        }
     }
 }

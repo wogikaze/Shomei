@@ -2,7 +2,7 @@ use super::expr::{Expr, ExprId, Node};
 use super::packed::{WideStore, pack, unpack};
 use std::{
     cell::RefCell,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 #[cfg(target_os = "linux")]
@@ -22,8 +22,8 @@ unsafe extern "C" {
 
 /// Minimum expression count for splitting the arena into RAM-resident
 /// persistent expressions and disk-backed evictable proof-only expressions.
-/// Below this threshold the entire arena fits comfortably in anonymous THP RAM
-/// within the RSS budget, avoiding compaction and `O_TMPFILE` page-fault costs.
+/// Below this threshold the entire arena stays in anonymous memory, which saves
+/// the time of the split. One worker never splits it, see [`ONE_WORKER`].
 /// Set `AITP_COMPACT_FORCE=1` (used in one PGO training pass) to exercise the
 /// compacted path from 1M nodes.
 pub(crate) fn compact_min_nodes() -> usize {
@@ -31,10 +31,129 @@ pub(crate) fn compact_min_nodes() -> usize {
     *MIN.get_or_init(|| {
         if std::env::var("AITP_COMPACT_FORCE").is_ok_and(|v| v == "1") {
             1_000_000
+        } else if one_worker() {
+            usize::MAX
         } else {
-            16_000_000
+            4_000_000
         }
     })
+}
+
+/// The size from which one worker keeps the arena in a temporary file.
+const ONE_WORKER_FILE_NODES: usize = 1_000_000;
+
+/// Whether the export is loaded and checked with one worker. Splitting the
+/// arena costs 5 % of the instructions, so one worker leaves it whole and in
+/// a file ([`file_slab`]): what lies behind the declaration being checked
+/// is evicted, and what is read again comes back with a page fault.
+static ONE_WORKER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn one_worker() -> bool {
+    ONE_WORKER.load(Ordering::Relaxed)
+}
+
+/// Number of nodes from which the loader keeps the arena in a temporary file.
+/// An arena that will be split may still be loaded into memory if it is small:
+/// the split frees it before the heaps of the workers fill up.
+fn file_min_nodes() -> usize {
+    if one_worker() { ONE_WORKER_FILE_NODES } else { compact_min_nodes().max(8_000_000) }
+}
+
+/// Tell [`compact_min_nodes`] the number of workers, before its first use.
+pub(crate) fn set_workers(workers: usize) {
+    ONE_WORKER.store(workers == 1, Ordering::Relaxed);
+}
+
+#[cfg(target_os = "linux")]
+fn compact_mark_threads() -> usize {
+    std::thread::available_parallelism().map_or(1, |p| p.get()).min(8)
+}
+
+/// Close `bits` (one bit per node of the slab whose chunk base pointers start
+/// at `ptrs_addr`) under the child relation on `threads` threads. Every node
+/// set on entry is expanded by the thread that claims its block; every node
+/// set later is expanded by the thread whose `fetch_or` set it, so each node
+/// is expanded exactly once and the result is the same set as a serial pass.
+/// `evict` drops the pages of a node range once its block is done.
+#[cfg(target_os = "linux")]
+fn mark_closure_parallel(
+    bits: &mut [u64],
+    ptrs_addr: usize,
+    wide: &WideStore,
+    threads: usize,
+    evict: &(dyn Fn(usize, usize) + Sync),
+) {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+    const ID_MASK: u64 = (1 << 31) - 1;
+    const BLOCK_WORDS: usize = CHUNK >> 6;
+    let init: Vec<u64> = bits.to_vec();
+    // SAFETY: `AtomicU64` has the layout of `u64`, and `bits` is borrowed
+    // mutably for the whole call, so these are the only accesses.
+    let abits: &[AtomicU64] =
+        unsafe { std::slice::from_raw_parts(bits.as_ptr().cast::<AtomicU64>(), bits.len()) };
+    let num_words = init.len();
+    let blocks = num_words.div_ceil(BLOCK_WORDS);
+    let next = AtomicUsize::new(0);
+    let init = init.as_slice();
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                let ptrs = ptrs_addr as *const *const u64;
+                let mut stack: Vec<u32> = Vec::new();
+                let set = |idx: usize, stack: &mut Vec<u32>| {
+                    let w = &abits[idx >> 6];
+                    let m = 1u64 << (idx & 63);
+                    if (w.load(Relaxed) & m) == 0 && (w.fetch_or(m, Relaxed) & m) == 0 {
+                        stack.push(idx as u32);
+                    }
+                };
+                let expand = |i: usize, stack: &mut Vec<u32>| {
+                    // SAFETY: `i` is a node index below the slab length.
+                    let word = unsafe { *(*ptrs.add(i >> CHUNK_BITS)).add(i & (CHUNK - 1)) };
+                    if (word >> 62) < 3 {
+                        set(((word >> 31) & ID_MASK) as usize - 1, stack);
+                        set((word & ID_MASK) as usize - 1, stack);
+                    } else if super::packed::is_wide(word) {
+                        match unpack(word, wide) {
+                            Node::Let(a, b, c) => {
+                                set(a.index(), stack);
+                                set(b.index(), stack);
+                                set(c.index(), stack);
+                            }
+                            Node::Proj(_, _, a) => set(a.index(), stack),
+                            Node::App(a, b) | Node::Lam(a, b) | Node::Pi(a, b) => {
+                                set(a.index(), stack);
+                                set(b.index(), stack);
+                            }
+                            _ => {}
+                        }
+                    }
+                };
+                loop {
+                    let b = next.fetch_add(1, Relaxed);
+                    if b >= blocks {
+                        break;
+                    }
+                    let blk = blocks - 1 - b;
+                    let hi = ((blk + 1) * BLOCK_WORDS).min(num_words);
+                    for w_idx in (blk * BLOCK_WORDS..hi).rev() {
+                        let mut w = init[w_idx];
+                        while w != 0 {
+                            let bit = 63 - w.leading_zeros() as usize;
+                            w ^= 1u64 << bit;
+                            expand((w_idx << 6) | bit, &mut stack);
+                            while let Some(j) = stack.pop() {
+                                expand(j as usize, &mut stack);
+                            }
+                        }
+                    }
+                    // Most edges point down, so a finished block is rarely
+                    // read again: drop its pages as the serial sweep does.
+                    evict(blk * CHUNK, (blk + 1) * CHUNK);
+                }
+            });
+        }
+    });
 }
 
 /// A single large `mmap` slab: either anonymous (optionally 2 MiB THP-advised)
@@ -287,43 +406,183 @@ fn is_real_disk_fs(dir: &std::path::Path) -> bool {
     ft != TMPFS_MAGIC && ft != RAMFS_MAGIC
 }
 
-/// A slab in a shared mapping of an unnamed temporary file on a real disk
+/// An unnamed temporary file in `dir`, if that is a real disk filesystem.
+#[cfg(target_os = "linux")]
+fn unnamed_file(dir: &std::path::Path) -> Option<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    const O_TMPFILE: i32 = 0o20000000 | 0o200000;
+    if !is_real_disk_fs(dir) {
+        return None;
+    }
+    std::fs::OpenOptions::new().read(true).write(true).custom_flags(O_TMPFILE).open(dir).ok()
+}
+
+/// A directory for [`unnamed_file`].
+#[cfg(target_os = "linux")]
+fn unnamed_file_dir() -> Option<std::path::PathBuf> {
+    let tmp = std::env::temp_dir();
+    [tmp.as_path(), std::path::Path::new("/var/tmp"), std::path::Path::new(".")]
+        .into_iter()
+        .find(|dir| unnamed_file(dir).is_some())
+        .map(std::path::Path::to_path_buf)
+}
+
+/// Bytes of files resident in this process: the arena's slabs, mostly.
+pub(crate) fn resident_file_bytes() -> Option<usize> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::FileExt;
+        static STATM: std::sync::OnceLock<Option<std::fs::File>> = std::sync::OnceLock::new();
+        let file = STATM.get_or_init(|| std::fs::File::open("/proc/self/statm").ok()).as_ref()?;
+        let mut text = [0u8; 128];
+        let len = file.read_at(&mut text, 0).ok()?;
+        // size, resident, shared: the last counts file pages.
+        let pages = std::str::from_utf8(&text[..len]).ok()?.split(' ').nth(2)?;
+        Some(pages.parse::<usize>().ok()? * 4096)
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
+/// Pages that hold the same bytes in memory and in a temporary file.
+#[derive(Default)]
+pub(crate) struct FilePages(Vec<(usize, usize)>);
+
+impl FilePages {
+    /// Drop these pages from memory; they come back when read.
+    ///
+    /// # Safety
+    /// The buffers they were made from must be alive and never written since.
+    pub(crate) unsafe fn evict(&self) {
+        #[cfg(target_os = "linux")]
+        for &(at, len) in &self.0 {
+            const MADV_DONTNEED: i32 = 4;
+            // SAFETY: the pages are unchanged, so the file has their bytes.
+            unsafe {
+                let _ = madvise(at as *mut std::ffi::c_void, len, MADV_DONTNEED);
+            }
+        }
+    }
+}
+
+/// Back large buffers that are rarely read again by a temporary file, at the
+/// same addresses: their pages leave memory and come back when read. Buffers
+/// stay as they are if they are small or there is no such file.
+///
+/// # Safety
+/// Nothing may write to the buffers while they are alive. (Once freed, their
+/// pages can be written like any others: the mapping is private.)
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+pub(crate) unsafe fn move_to_file(buffers: &[*const [u8]]) -> FilePages {
+    use std::os::fd::AsRawFd;
+    const PROT_READ: i32 = 1;
+    const PROT_WRITE: i32 = 2;
+    const MAP_PRIVATE: i32 = 2;
+    const MAP_FIXED: i32 = 0x10;
+    let mut moved = FilePages::default();
+    if buffers.iter().map(|buffer| buffer.len()).sum::<usize>() < 1 << 20 {
+        return moved;
+    }
+    let Some(file) = unnamed_file_dir().and_then(|dir| unnamed_file(&dir)) else {
+        return moved;
+    };
+    let mut offset = 0;
+    for buffer in buffers {
+        // Whole pages only: the allocator's header shares the first one.
+        let first = buffer.cast::<u8>();
+        let start = first.align_offset(4096);
+        let len = buffer.len().saturating_sub(start) & !4095;
+        if len == 0 {
+            continue;
+        }
+        // SAFETY: `start + len` is inside the buffer.
+        let at = unsafe { first.add(start) }.cast_mut().cast::<std::ffi::c_void>();
+        let mut written = 0;
+        while written < len {
+            // SAFETY: as above; the kernel reads the pages, padding and all.
+            let n = unsafe {
+                libc::pwrite(file.as_raw_fd(), at.byte_add(written), len - written, offset + written as i64)
+            };
+            if n <= 0 {
+                return moved;
+            }
+            written += n as usize;
+        }
+        // SAFETY: the file holds exactly the bytes of these pages, and nobody
+        // writes them, so readers see the same bytes before and after. The
+        // mapping keeps the file alive once `file` is closed.
+        let got = unsafe {
+            mmap(at, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_FIXED, file.as_raw_fd(), offset)
+        };
+        // A failed `MAP_FIXED` may have removed the old pages.
+        assert!(got == at, "cannot map a temporary file");
+        moved.0.push((at as usize, len));
+        offset += len as i64;
+    }
+    moved
+}
+
+/// A slab in shared mappings of unnamed temporary files on a real disk
 /// filesystem. Completed expression ranges are dropped explicitly from RSS via
 /// `MADV_DONTNEED` after scanning, patching, and sliding-window checking; only
 /// the prelude and active window stay resident.
+///
+/// The slab is one address range made of `FILE_STRIPE`-byte stripes, each
+/// backed by its own file: loader threads write different stripes at once,
+/// and a page made dirty takes its file's lock, which one file would make
+/// every writer wait on.
 #[cfg(target_os = "linux")]
 fn file_slab(bytes: usize) -> Option<BulkSlab> {
-    use std::os::fd::IntoRawFd;
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::fd::AsRawFd;
+    const PROT_NONE: i32 = 0;
     const PROT_READ: i32 = 1;
     const PROT_WRITE: i32 = 2;
     const MAP_SHARED: i32 = 1;
-    const O_TMPFILE: i32 = 0o20000000 | 0o200000;
-    let open = |dir: &std::path::Path| {
-        if !is_real_disk_fs(dir) {
-            return None;
-        }
-        std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(O_TMPFILE)
-            .open(dir)
-            .ok()
+    const MAP_PRIVATE: i32 = 2;
+    const MAP_FIXED: i32 = 0x10;
+    const MAP_ANONYMOUS: i32 = 0x20;
+    const MAP_NORESERVE: i32 = 0x4000;
+    const FILE_STRIPE: usize = 4 << 20;
+    let dir = unnamed_file_dir()?;
+    let ptr = unsafe {
+        mmap(
+            std::ptr::null_mut(),
+            bytes,
+            PROT_NONE,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
+            -1,
+            0,
+        )
     };
-    let tmp = std::env::temp_dir();
-    let file = open(&tmp)
-        .or_else(|| open(std::path::Path::new("/var/tmp")))
-        .or_else(|| open(std::path::Path::new(".")))?;
-    file.set_len(bytes as u64).ok()?;
-    let fd = file.into_raw_fd();
-    unsafe {
-        let _ = libc::fallocate(fd, 0, 0, bytes as libc::off_t);
-    }
-    let ptr = unsafe { mmap(std::ptr::null_mut(), bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) };
-    // The mapping keeps the file alive.
-    unsafe { close(fd) };
     if ptr.is_null() || ptr as isize == -1 {
         return None;
+    }
+    let mut off = 0;
+    while off < bytes {
+        let len = FILE_STRIPE.min(bytes - off);
+        let mapped = unnamed_file(&dir).and_then(|file| {
+            file.set_len(len as u64).ok()?;
+            let fd = file.as_raw_fd();
+            unsafe {
+                let _ = libc::fallocate(fd, 0, 0, len as libc::off_t);
+            }
+            let target = unsafe { (ptr as *mut u8).add(off) as *mut std::ffi::c_void };
+            // The mapping keeps the file alive once `file` is closed.
+            let got = unsafe {
+                mmap(target, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0)
+            };
+            (got == target).then_some(())
+        });
+        if mapped.is_none() {
+            unsafe {
+                let _ = munmap(ptr, bytes);
+            }
+            return None;
+        }
+        off += len;
+    }
+    if one_worker() {
+        limit_fault_around(ptr.cast(), bytes);
     }
     Some(BulkSlab {
         ptr: ptr as *mut u8,
@@ -334,12 +593,38 @@ fn file_slab(bytes: usize) -> Option<BulkSlab> {
     })
 }
 
-/// Whether large node slabs (`>= 24 MiB`) use file-backed sliding-window
-/// eviction (`AITP_FILE_SLAB=0` disables it).
+/// Make the mappings of a file slab small. A read fault on a file page also
+/// maps the cached pages around it, up to 64 KiB but only inside the mapping:
+/// one node read behind the checking window would bring back 16 pages, which
+/// was over half of the resident arena. Adjacent blocks with different read
+/// advice stay separate mappings; the advice itself has no effect here, since
+/// the pages are in the page cache.
 #[cfg(target_os = "linux")]
-fn file_slabs_enabled() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("AITP_FILE_SLAB").map_or(true, |v| v != "0"))
+fn limit_fault_around(ptr: *mut u8, bytes: usize) {
+    const MADV_RANDOM: i32 = 1;
+    /// Mappings per slab: two slabs stay well below the kernel's default
+    /// limit of 65,530 for a process.
+    const MAX_MAPPINGS: usize = 14_000;
+    const FAULT_AROUND: usize = 64 << 10;
+    let block = bytes.div_ceil(MAX_MAPPINGS).next_multiple_of(4096).max(8192);
+    if block >= FAULT_AROUND {
+        return;
+    }
+    let mut off = 0;
+    while off < bytes {
+        // SAFETY: the range lies inside the slab, and the advice does not
+        // change what the pages hold.
+        unsafe {
+            let _ = madvise(ptr.add(off).cast(), block.min(bytes - off), MADV_RANDOM);
+        }
+        off += 2 * block;
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[inline(always)]
+const fn file_slabs_enabled() -> bool {
+    true
 }
 
 impl Drop for BulkSlab {
@@ -674,15 +959,10 @@ impl ArenaNodeWriter {
     }
 }
 
-/// Configured long-range edge promotion distance for persistent/proof compaction.
-pub(crate) fn long_edge_distance() -> usize {
-    static DIST: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *DIST.get_or_init(|| {
-        std::env::var("AITP_LONG_EDGE")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(524_288)
-    })
+/// Long-range edge promotion distance for persistent/proof compaction.
+#[inline(always)]
+pub(crate) const fn long_edge_distance() -> usize {
+    524_288
 }
 
 /// Fast sequential cursor over a disjoint `[start..end)` range of `Arena::nodes`.
@@ -796,23 +1076,23 @@ impl ArenaSeqCursor {
     }
 }
 
-/// Zero-initialized chunked `AtomicU32` table for per-node metadata.
+/// Zero-initialized chunked `AtomicU64` table for per-node metadata.
 ///
-/// Chunks are allocated via `vec![0u32; CHUNK]` (which uses `alloc_zeroed` /
+/// Chunks are allocated via `vec![0u64; CHUNK]` (which uses `alloc_zeroed` /
 /// OS demand-zeroed pages on large slabs), so unindexed export loading never
 /// even faults in metadata pages; worker threads compute and memoize entries
 /// lazily on first read via lock-free relaxed atomics.
 struct ChunkedMeta {
-    chunks: Vec<Vec<u32>>,
+    chunks: Vec<Vec<u64>>,
     bulk_slabs: Vec<BulkSlab>,
     bulk_chunks: usize,
-    /// Flat L1-friendly base pointers to each chunk's `AtomicU32` array.
-    ptrs: Vec<*const AtomicU32>,
+    /// Flat L1-friendly base pointers to each chunk's `AtomicU64` array.
+    ptrs: Vec<*const AtomicU64>,
     len: usize,
 }
 
 // SAFETY: `ptrs` holds pointers into `chunks`/`bulk_slabs` whose buffers never
-// reallocate, and `AtomicU32` has the exact same size and alignment as `u32`.
+// reallocate, and `AtomicU64` has the exact same size and alignment as `u64`.
 unsafe impl Send for ChunkedMeta {}
 unsafe impl Sync for ChunkedMeta {}
 
@@ -831,14 +1111,14 @@ impl Default for ChunkedMeta {
 impl ChunkedMeta {
     #[cold]
     fn alloc_chunk(&mut self) {
-        let chunk = vec![0u32; CHUNK];
-        let ptr = chunk.as_ptr() as *const AtomicU32;
+        let chunk = vec![0u64; CHUNK];
+        let ptr = chunk.as_ptr() as *const AtomicU64;
         self.chunks.push(chunk);
         self.ptrs.push(ptr);
     }
 
     #[inline(always)]
-    fn slot(&self, index: usize) -> &AtomicU32 {
+    fn slot(&self, index: usize) -> &AtomicU64 {
         debug_assert!(index < self.len);
         unsafe {
             let chunk = *self.ptrs.get_unchecked(index >> CHUNK_BITS);
@@ -857,7 +1137,7 @@ impl ChunkedMeta {
     }
 
     #[inline(always)]
-    fn push_ready(&mut self, value: u32) {
+    fn push_ready(&mut self, value: u64) {
         let off = self.len & (CHUNK - 1);
         let chunk_idx = self.len >> CHUNK_BITS;
         if off == 0 && chunk_idx == self.ptrs.len() {
@@ -926,9 +1206,9 @@ impl ChunkedMeta {
                 // File-backed `O_TMPFILE` `MAP_SHARED` for large `metas` slabs:
                 // `MADV_DONTNEED` drops pages from RSS *without* zeroing computed
                 // metadata, so cross-module child reads never re-walk the DAG.
-                let total_bytes = add_chunks * CHUNK * std::mem::size_of::<u32>();
+                let total_bytes = add_chunks * CHUNK * std::mem::size_of::<u64>();
                 if let Some(slab) = BulkSlab::alloc(total_bytes, true, true) {
-                    let base = slab.ptr as *const AtomicU32;
+                    let base = slab.ptr as *const AtomicU64;
                     self.ptrs.reserve(add_chunks);
                     for c in 0..add_chunks {
                         self.ptrs.push(unsafe { base.add(c * CHUNK) });
@@ -960,8 +1240,121 @@ fn contiguous_prefix<T>(ptrs: &[*const T], len: usize) -> usize {
     (chunks * CHUNK).min(len)
 }
 
-/// Hash-consed expression nodes with per-node metadata (SoA: 16B `Node` array +
-/// 4B `AtomicU32` metadata array, computed lazily on unindexed base arenas).
+/// Rank-indexed bijective remapping produced by [`Arena::compact_persistent`].
+///
+/// Stores `bits` (1 bit/node) + `cum` (1 `u32` per 64 nodes) = 0.1875 B/node
+/// (~41 MiB on Mathlib) instead of a 4 B/node `Vec<u32>` (~880 MiB).
+pub(crate) struct CompactRemap {
+    bits: Vec<u64>,
+    cum: Vec<u32>,
+    p_aligned: u32,
+    n: usize,
+    p: usize,
+}
+
+impl CompactRemap {
+    /// Count of persistent (`1`) bits strictly before `idx` (`0..=n`).
+    #[inline(always)]
+    pub(crate) fn rank1(&self, idx: usize) -> usize {
+        if idx >= self.n {
+            return self.p;
+        }
+        let w = idx >> 6;
+        let bit = idx & 63;
+        // SAFETY: `idx < self.n`, so `w < self.bits.len() == self.cum.len()`.
+        let word = unsafe { *self.bits.get_unchecked(w) };
+        let base = unsafe { *self.cum.get_unchecked(w) } as usize;
+        base + (word & ((1u64 << bit) - 1)).count_ones() as usize
+    }
+
+    /// Count of proof-only (`0`) bits strictly before `idx` (`0..=n`).
+    #[inline(always)]
+    pub(crate) fn rank0(&self, idx: usize) -> usize {
+        idx.min(self.n) - self.rank1(idx)
+    }
+
+    /// Copy the old nodes `start..start + len` at `src` to their new places
+    /// in `dst`, renumbering their children.
+    ///
+    /// # Safety
+    /// `start` is a multiple of 64, `src` holds `len` nodes whose children
+    /// are below `self.n`, and `dst` has room for every new index.
+    unsafe fn copy_nodes(
+        &self,
+        start: usize,
+        len: usize,
+        src: *const u64,
+        dst: *mut u64,
+        old_wide: &WideStore,
+        new_wide: &WideStore,
+    ) {
+        const ID_MASK: u64 = (1 << 31) - 1;
+        debug_assert_eq!(start & 63, 0);
+        let mut next_p = self.cum[start >> 6] as usize;
+        let mut next_q = self.p_aligned as usize + (start - next_p);
+        let map_id = |id: ExprId| -> ExprId { self.map_id(id) };
+        let mut off = 0;
+        while off < len {
+            // Which of the next 64 nodes are persistent.
+            let mut kept = self.bits[(start + off) >> 6];
+            let stop = (off + 64).min(len);
+            while off < stop {
+                let bit = (kept & 1) as usize;
+                kept >>= 1;
+                let at = if bit != 0 { next_p } else { next_q };
+                next_p += bit;
+                next_q += 1 - bit;
+                // SAFETY: by the contract above.
+                let word = unsafe { *src.add(off) };
+                off += 1;
+                let new_word = if (word >> 62) < 3 {
+                    let a = self.map_raw(((word >> 31) & ID_MASK) as usize - 1);
+                    let b = self.map_raw((word & ID_MASK) as usize - 1);
+                    (word & (3 << 62)) | (u64::from(a) << 31) | u64::from(b)
+                } else if super::packed::is_wide(word) {
+                    let mapped = match unpack(word, old_wide) {
+                        Node::Let(a, b, c) => Node::Let(map_id(a), map_id(b), map_id(c)),
+                        Node::Proj(nm, k, x) => Node::Proj(nm, k, map_id(x)),
+                        Node::App(a, b) => Node::App(map_id(a), map_id(b)),
+                        Node::Lam(a, b) => Node::Lam(map_id(a), map_id(b)),
+                        Node::Pi(a, b) => Node::Pi(map_id(a), map_id(b)),
+                        other => other,
+                    };
+                    pack(mapped).unwrap_or_else(|| new_wide.push(mapped, at))
+                } else {
+                    word
+                };
+                // SAFETY: by the contract above.
+                unsafe { dst.add(at).write(new_word) };
+            }
+        }
+    }
+
+    /// Map a 0-based old expression index to its 1-based new raw `ExprId`.
+    #[inline(always)]
+    pub(crate) fn map_raw(&self, idx: usize) -> u32 {
+        debug_assert!(idx < self.n);
+        let w = idx >> 6;
+        let bit = idx & 63;
+        // SAFETY: callers always pass valid old indices `< self.n`.
+        let word = unsafe { *self.bits.get_unchecked(w) };
+        let base = unsafe { *self.cum.get_unchecked(w) };
+        let rank1 = base + (word & ((1u64 << bit) - 1)).count_ones();
+        // Both are cheap and the choice is unpredictable: let it be a move.
+        let kept = rank1 + 1;
+        let moved = self.p_aligned + (idx as u32 - rank1) + 1;
+        if ((word >> bit) & 1) != 0 { kept } else { moved }
+    }
+
+    /// Map an old `ExprId` to its remapped `ExprId`.
+    #[inline(always)]
+    pub(crate) fn map_id(&self, id: ExprId) -> ExprId {
+        unsafe { ExprId::from_raw_unchecked(self.map_raw(id.index())) }
+    }
+}
+
+/// Hash-consed expression nodes with per-node metadata (SoA: 8B packed nodes +
+/// 8B `AtomicU64` metadata array, computed lazily on unindexed base arenas).
 pub struct Arena {
     /// A frozen arena shared with other threads, holding the IDs below
     /// `base_len`; this one only holds newer nodes. Interning looks in the
@@ -972,24 +1365,24 @@ pub struct Arena {
     /// The base's nodes too large for a word.
     base_wide: *const WideStore,
     /// Cached pointer to `base.metas.ptrs.as_ptr()` for 1-load base meta lookups.
-    base_meta_ptrs: *const *const AtomicU32,
+    base_meta_ptrs: *const *const AtomicU64,
     base_len: usize,
     /// The base's first `base_flat_len` nodes and metadata words, when they
     /// lie contiguously (one bulk or contiguous split slab): read with one add,
     /// no chunk table.
     base_flat: *const u64,
-    base_meta_flat: *const AtomicU32,
+    base_meta_flat: *const AtomicU64,
     base_flat_len: usize,
     /// Expression nodes (8 bytes packed) for base arenas (`base.is_none()`).
     nodes: Chunked<u64>,
     /// Nodes of `nodes` too large for a word ([`super::packed`]).
     wide: Box<WideStore>,
-    /// Packed per-node metadata (4 bytes each, bit 30 = `META_READY_BIT`).
+    /// Packed per-node metadata (8 bytes each, bit 62 = `META_READY_BIT`).
     metas: ChunkedMeta,
     /// Compact grow-on-demand local node/meta storage for worker overlays
     /// (`base.is_some()`), avoiding 6 MiB chunk allocation on first push.
     overlay_nodes: Vec<Node>,
-    overlay_metas: Vec<u32>,
+    overlay_metas: Vec<u64>,
     /// Open-addressing table (linear probing) of node IDs by hash, each with
     /// 32 bits of its hash so that most mismatches need not load the node
     /// (`slot`; 0 is empty). Nodes are only removed newest first, which
@@ -1041,27 +1434,23 @@ impl Default for Arena {
     }
 }
 
-/// Packed per-node metadata in 4 bytes (`AtomicU32`):
-/// - bits `0..20`: exact loose-bvar bitmask for indices `0..20`
-/// - bit `20`: overflow flag (any loose bvar `>= 20`)
-/// - bit `21`: `IS_BVAR_BIT` (1 iff this node itself is `Node::Bvar(_)`)
-/// - bits `22..29`: `min(highest_bvar + 1, BVAR_SAT)` (0 if closed; exact up to 125)
-/// - bit `29`: `HAS_LOCAL_BIT` (1 if any `Node::Local` occurs)
-/// - bit `30`: `META_READY_BIT` (1 once computed; 0 = uncomputed on lazy base)
-/// - bit `31`: `UNIV_PARAM_BIT` (1 if any `Level::Param` occurs)
-pub(crate) const BVAR_MASK_BITS: usize = 20;
-const BVAR_MASK_ALL: u32 = (1u32 << (BVAR_MASK_BITS + 1)) - 1;
-pub(crate) const BVAR_MASK_OVERFLOW: u32 = 1u32 << BVAR_MASK_BITS;
-pub(crate) const IS_BVAR_BIT: u32 = 1u32 << 21;
-pub(crate) const BVAR_SHIFT: u32 = 22;
-pub(crate) const BVAR_FIELD_MASK: u32 = 0x7F;
-pub(crate) const BVAR_SAT: u32 = BVAR_FIELD_MASK;
-const BV_MASK: u32 = BVAR_FIELD_MASK << BVAR_SHIFT;
-const HAS_LOCAL_BIT: u32 = 1u32 << 29;
-const META_READY_BIT: u32 = 1u32 << 30;
-pub(crate) const UNIV_PARAM_BIT: u32 = 1u32 << 31;
-pub(crate) const BVAR_MASK_ALL_BITS: u32 = BVAR_MASK_ALL;
-const COMBINE_OR_MASK: u32 = BVAR_MASK_ALL | HAS_LOCAL_BIT | UNIV_PARAM_BIT;
+/// Packed per-node metadata in 8 bytes (`AtomicU64`):
+/// - bits `0..59`: exact loose-bvar bitmask for indices `0..59`
+/// - bit `59`: overflow flag (any loose bvar `>= 59`)
+/// - bit `60`: `IS_BVAR_BIT` (1 iff this node itself is `Node::Bvar(_)`)
+/// - bit `61`: `HAS_LOCAL_BIT` (1 if any `Node::Local` occurs)
+/// - bit `62`: `META_READY_BIT` (1 once computed; 0 = uncomputed on lazy base)
+/// - bit `63`: `UNIV_PARAM_BIT` (1 if any `Level::Param` occurs)
+pub(crate) const BVAR_MASK_BITS: usize = 59;
+const BVAR_MASK_ALL: u64 = (1u64 << BVAR_MASK_BITS) - 1;
+pub(crate) const BVAR_MASK_OVERFLOW: u64 = 1u64 << BVAR_MASK_BITS;
+pub(crate) const IS_BVAR_BIT: u64 = 1u64 << 60;
+const HAS_LOCAL_BIT: u64 = 1u64 << 61;
+const META_READY_BIT: u64 = 1u64 << 62;
+pub(crate) const UNIV_PARAM_BIT: u64 = 1u64 << 63;
+pub(crate) const BVAR_MASK_ALL_BITS: u64 = BVAR_MASK_ALL | BVAR_MASK_OVERFLOW;
+const COMBINE_OR_MASK: u64 =
+    BVAR_MASK_ALL | BVAR_MASK_OVERFLOW | HAS_LOCAL_BIT | UNIV_PARAM_BIT;
 
 thread_local! {
     /// Reusable DFS stack for iterative lazy metadata computation (no recursion).
@@ -1109,6 +1498,7 @@ impl Arena {
             Node::Local(i) => (9u64 ^ (*i as u64).wrapping_mul(K)).wrapping_mul(K),
             Node::Nat(n) => (10u64 ^ n.raw().wrapping_mul(K)).wrapping_mul(K),
             Node::String(s) => (11u64 ^ u64::from(s.raw()).wrapping_mul(K)).wrapping_mul(K),
+            Node::ByteArray(b) => (13u64 ^ u64::from(b.raw()).wrapping_mul(K)).wrapping_mul(K),
             Node::ErasedProof => (12u64).wrapping_mul(K),
         };
         (h ^ (h >> 32)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32
@@ -1152,6 +1542,22 @@ impl Arena {
         }
     }
 
+    /// Read this unlayered arena's own nodes the way an overlay reads its
+    /// base's, without a call per node. For the passes over all nodes once
+    /// loading is done: nothing may be appended or truncated afterwards.
+    pub(crate) fn read_flat(&mut self) {
+        debug_assert!(self.base.is_none());
+        let len = self.nodes.len.min(self.metas.len);
+        let flat_len = contiguous_prefix(&self.nodes.ptrs, len)
+            .min(contiguous_prefix(&self.metas.ptrs, len));
+        if flat_len > 0 {
+            self.base_flat = self.nodes.ptrs[0];
+            self.base_meta_flat = self.metas.ptrs[0];
+            self.base_wide = &*self.wide;
+            self.base_flat_len = flat_len;
+        }
+    }
+
     /// Number of nodes in the immutable shared base arena (0 if unlayered).
     #[inline]
     pub fn base_len(&self) -> usize {
@@ -1186,7 +1592,7 @@ impl Arena {
         assert!(self.unindexed && self.base.is_none());
         let start = self.nodes.len;
         self.nodes
-            .prepare_extend(add, start + add >= compact_min_nodes());
+            .prepare_extend(add, start + add >= file_min_nodes());
         let (evict_base, evict_bytes) = self.file_evict_window();
         let writer = ArenaNodeWriter {
             ptrs: self.nodes.ptrs.as_ptr(),
@@ -1235,6 +1641,13 @@ impl Arena {
         self.evict_start_ie
     }
 
+    /// Whether the base arena's expression nodes are backed by an evictable
+    /// `O_TMPFILE` slab.
+    #[inline]
+    pub(crate) fn is_file_backed(&self) -> bool {
+        self.nodes.bulk_slabs.last().is_some_and(|s| s.file_backed)
+    }
+
     #[inline]
     pub(crate) fn is_unindexed_base(&self) -> bool {
         self.base.is_none() && self.unindexed
@@ -1257,7 +1670,7 @@ impl Arena {
         &mut self,
         roots: &[ExprId],
         pre_long_edges: Option<Vec<u64>>,
-    ) -> Option<(Vec<u32>, usize, usize, Box<dyn std::any::Any + Send>)> {
+    ) -> Option<(CompactRemap, usize, usize, Box<dyn std::any::Any + Send>)> {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (roots, pre_long_edges);
@@ -1272,8 +1685,6 @@ impl Arena {
             {
                 return None;
             }
-            let timing = std::env::var("AITP_LOAD_TIMING").is_ok_and(|v| v == "1");
-            let t_cp0 = std::time::Instant::now();
             let n = self.nodes.len;
             let mut bits = vec![0u64; n.div_ceil(64)];
             let mark = |bits: &mut [u64], idx: usize| -> bool {
@@ -1393,6 +1804,15 @@ impl Arena {
                         evict_hi = c_start + 524_288;
                     }
                 }
+            } else if n >= (1 << 22) && compact_mark_threads() > 1 {
+                // Pages are evicted after the closure instead of during it.
+                mark_closure_parallel(
+                    &mut bits,
+                    self.nodes.ptrs.as_ptr() as usize,
+                    &self.wide,
+                    compact_mark_threads(),
+                    &|lo, hi| self.evict_nodes_range(lo, hi),
+                );
             } else {
                 let num_words = bits.len();
                 let node_ptrs = self.nodes.ptrs.as_slice();
@@ -1519,8 +1939,6 @@ impl Arena {
                 }
             }
             self.evict_nodes_range(0, evict_hi);
-            let dt_l1 = t_cp0.elapsed().as_secs_f64();
-            let t_cp1 = std::time::Instant::now();
             let n_threads = std::thread::available_parallelism()
                 .map_or(1, |p| p.get())
                 .min(8);
@@ -1569,102 +1987,58 @@ impl Arena {
             let q_chunks = q.div_ceil(CHUNK);
             let p_node_bytes = p_chunks * CHUNK * 8;
             let q_node_bytes = q_chunks * CHUNK * 8;
-            let p_meta_bytes = p_chunks * CHUNK * 4;
-            let q_meta_bytes = q_chunks * CHUNK * 4;
+            let p_meta_bytes = p_chunks * CHUNK * 8;
+            let q_meta_bytes = q_chunks * CHUNK * 8;
             let nodes_slab = BulkSlab::alloc_split(p_node_bytes, q_node_bytes)?;
             let metas_slab = BulkSlab::alloc_split_anon(p_meta_bytes, q_meta_bytes)?;
 
-            // Store 1-based raw `ExprId` (`dst + 1`) directly in `remap` so
-            // Loop 3 and callers skip `+ 1` on every child reference.
-            let mut remap: Vec<u32> = Vec::with_capacity(n);
-            let remap_addr = remap.as_mut_ptr() as usize;
-            let fill_remap_range = |bits_slice: &[u64],
-                                    range: std::ops::Range<usize>,
-                                    mut next_p: u32,
-                                    mut next_q: u32,
-                                    remap_ptr: *mut u32| {
-                for w_idx in range {
-                    let word = bits_slice[w_idx];
-                    let base = w_idx << 6;
-                    let lim = (n - base).min(64);
-                    if word == 0 {
-                        let mut q_id = next_q;
-                        for b in 0..lim {
-                            unsafe {
-                                remap_ptr.add(base + b).write(q_id);
-                            }
-                            q_id += 1;
+            // Build per-word cumulative popcounts (~14 MiB on Mathlib) instead of
+            // a 4 B/node `Vec<u32>` (~880 MiB), cutting compaction RSS peak by >800 MiB.
+            let mut cum: Vec<u32> = Vec::with_capacity(num_words);
+            let cum_addr = cum.as_mut_ptr() as usize;
+            let fill_cum_range =
+                |bits_slice: &[u64], range: std::ops::Range<usize>, mut acc: u32, cum_ptr: *mut u32| {
+                    for w_idx in range {
+                        unsafe {
+                            cum_ptr.add(w_idx).write(acc);
                         }
-                        next_q = q_id;
-                    } else if word == u64::MAX {
-                        let mut p_id = next_p;
-                        for b in 0..lim {
-                            unsafe {
-                                remap_ptr.add(base + b).write(p_id);
-                            }
-                            p_id += 1;
-                        }
-                        next_p = p_id;
-                    } else {
-                        let mut w = word;
-                        for b in 0..lim {
-                            let is_p = (w & 1) as u32;
-                            w >>= 1;
-                            let dst_raw = if is_p != 0 { next_p } else { next_q };
-                            unsafe {
-                                remap_ptr.add(base + b).write(dst_raw);
-                            }
-                            next_p += is_p;
-                            next_q += 1 - is_p;
-                        }
+                        acc += bits_slice[w_idx].count_ones();
                     }
-                }
-            };
+                };
             if remap_workers <= 1 {
-                fill_remap_range(
-                    &bits,
-                    0..num_words,
-                    1u32,
-                    (p_aligned + 1) as u32,
-                    remap.as_mut_ptr(),
-                );
+                fill_cum_range(&bits, 0..num_words, 0u32, cum.as_mut_ptr());
             } else {
                 let mut starts = Vec::with_capacity(remap_workers);
-                let mut acc_p = 1u32;
-                let mut acc_q = (p_aligned + 1) as u32;
+                let mut acc_p = 0u32;
                 for (t, range) in ranges.iter().enumerate() {
-                    starts.push((range.clone(), acc_p, acc_q));
-                    let node_lo = range.start << 6;
-                    let node_hi = (range.end << 6).min(n);
-                    let nodes_in_range = node_hi.saturating_sub(node_lo);
-                    let pc = p_counts[t];
-                    let qc = nodes_in_range - pc;
-                    acc_p += pc as u32;
-                    acc_q += qc as u32;
+                    starts.push((range.clone(), acc_p));
+                    acc_p += p_counts[t] as u32;
                 }
                 let bits_ref = bits.as_slice();
                 std::thread::scope(|scope| {
-                    for (range, sp, sq) in starts {
+                    for (range, sp) in starts {
                         scope.spawn(move || {
-                            fill_remap_range(bits_ref, range, sp, sq, remap_addr as *mut u32);
+                            fill_cum_range(bits_ref, range, sp, cum_addr as *mut u32);
                         });
                     }
                 });
             }
-            // SAFETY: every index `0..n` was written exactly once above.
+            // SAFETY: every index `0..num_words` was written exactly once above.
             unsafe {
-                remap.set_len(n);
+                cum.set_len(num_words);
             }
-            drop(bits);
-            let dt_l2 = t_cp1.elapsed().as_secs_f64();
-            let t_cp2 = std::time::Instant::now();
+            let remap = CompactRemap {
+                bits,
+                cum,
+                p_aligned: p_aligned as u32,
+                n,
+                p,
+            };
 
             let dst_nodes_base = nodes_slab.ptr as *mut u64;
             let q_nodes_ptr = unsafe { nodes_slab.ptr.add(p_node_bytes) };
             let new_wide = Box::new(WideStore::default());
             const MADV_DONTNEED: i32 = 4;
-            let remap_slice = remap.as_slice();
-            let r_ptr = remap_slice.as_ptr();
             const WAVE_CHUNKS: usize = 8;
             const SUB_BITS: u32 = 16;
             const SUB_LEN: usize = 1 << SUB_BITS;
@@ -1674,13 +2048,12 @@ impl Arena {
             let num_waves = total_subs.div_ceil(wave_subs);
             let dst_addr = dst_nodes_base as usize;
             let q_nodes_addr = q_nodes_ptr as usize;
-            let r_addr = r_ptr as usize;
             let src_ptrs = self.nodes.ptrs.as_slice();
             let src_ptrs_addr = src_ptrs.as_ptr() as usize;
             let old_wide = &*self.wide;
             let new_wide_ref = &*new_wide;
-            let evict_wave = |wave_start_ie: usize,
-                              wave_end_ie: usize,
+            let remap_ref = &remap;
+            let evict_wave = |wave_end_ie: usize,
                               old_evict: &mut usize,
                               q_evict: &mut usize| {
                 let old_end = wave_end_ie.saturating_sub(262_144);
@@ -1688,18 +2061,9 @@ impl Arena {
                     self.evict_nodes_range(*old_evict, old_end);
                     *old_evict = old_end;
                 }
-                // `remap` is monotonically increasing on `q` nodes, so the last
-                // `q` node in `[0..wave_end_ie)` bounds all completed `q` writes.
-                let mut q_written = *q_evict;
-                let mut probe = wave_end_ie;
-                while probe > wave_start_ie {
-                    probe -= 1;
-                    let dst = (unsafe { *(r_addr as *const u32).add(probe) } as usize) - 1;
-                    if dst >= p_aligned {
-                        q_written = dst - p_aligned + 1;
-                        break;
-                    }
-                }
+                // `remap` is monotonically increasing on `q` nodes, so `rank0(wave_end_ie)`
+                // is the exact count of completed `q` writes across `[0..wave_end_ie)`.
+                let q_written = remap_ref.rank0(wave_end_ie);
                 let q_end = q_written.saturating_sub(262_144);
                 if q_end > *q_evict {
                     let lo = (*q_evict * 8).next_multiple_of(4096);
@@ -1720,9 +2084,6 @@ impl Arena {
             if workers <= 1 {
                 let mut old_evict = 0usize;
                 let mut q_evict = 0usize;
-                let map_id = |id: ExprId| -> ExprId {
-                    unsafe { ExprId::from_raw_unchecked(*r_ptr.add(id.index())) }
-                };
                 for w in 0..num_waves {
                     let s_lo = w * wave_subs;
                     let s_hi = (s_lo + wave_subs).min(total_subs);
@@ -1732,41 +2093,15 @@ impl Arena {
                         let c = s_start >> CHUNK_BITS;
                         let c_off = s_start & (CHUNK - 1);
                         let src = unsafe { src_ptrs[c].add(c_off) };
-                        for off in 0..s_len {
-                            let i = s_start + off;
-                            let dst = (unsafe { *r_ptr.add(i) } as usize) - 1;
-                            let word = unsafe { *src.add(off) };
-                            let tag = word >> 62;
-                            let new_word = if tag < 3 {
-                                let a_old = ((word >> 31) & ID_MASK) as usize - 1;
-                                let b_old = (word & ID_MASK) as usize - 1;
-                                let a_new = u64::from(unsafe { *r_ptr.add(a_old) });
-                                let b_new = u64::from(unsafe { *r_ptr.add(b_old) });
-                                (tag << 62) | (a_new << 31) | b_new
-                            } else if super::packed::is_wide(word) {
-                                let mapped = match unpack(word, old_wide) {
-                                    Node::Let(a, b, c) => Node::Let(map_id(a), map_id(b), map_id(c)),
-                                    Node::Proj(nm, k, x) => Node::Proj(nm, k, map_id(x)),
-                                    Node::App(a, b) => Node::App(map_id(a), map_id(b)),
-                                    Node::Lam(a, b) => Node::Lam(map_id(a), map_id(b)),
-                                    Node::Pi(a, b) => Node::Pi(map_id(a), map_id(b)),
-                                    other => other,
-                                };
-                                pack(mapped).unwrap_or_else(|| new_wide_ref.push(mapped, dst))
-                            } else {
-                                word
-                            };
-                            unsafe {
-                                dst_nodes_base.add(dst).write(new_word);
-                            }
-                        }
+                        // SAFETY: `src` holds `s_len` nodes, and every
+                        // destination is written once.
+                        unsafe {
+                            remap_ref.copy_nodes(
+                                s_start, s_len, src, dst_nodes_base, old_wide, new_wide_ref,
+                            )
+                        };
                     }
-                    evict_wave(
-                        s_lo << SUB_BITS,
-                        (s_hi << SUB_BITS).min(n),
-                        &mut old_evict,
-                        &mut q_evict,
-                    );
+                    evict_wave((s_hi << SUB_BITS).min(n), &mut old_evict, &mut q_evict);
                 }
             } else {
                 // Single persistent thread pool across all waves with 64K-node
@@ -1782,10 +2117,6 @@ impl Arena {
                         let evict_wave = &evict_wave;
                         scope.spawn(move || {
                             let dst_base = dst_addr as *mut u64;
-                            let rp = r_addr as *const u32;
-                            let map_id = |id: ExprId| -> ExprId {
-                                unsafe { ExprId::from_raw_unchecked(*rp.add(id.index())) }
-                            };
                             let mut old_evict = 0usize;
                             let mut q_evict = 0usize;
                             for w in 0..num_waves {
@@ -1804,48 +2135,17 @@ impl Arena {
                                     let src = unsafe {
                                         (*(src_ptrs_addr as *const *const u64).add(c)).add(c_off)
                                     };
-                                    for off in 0..s_len {
-                                        let i = s_start + off;
-                                        let dst = (unsafe { *rp.add(i) } as usize) - 1;
-                                        let word = unsafe { *src.add(off) };
-                                        let tag = word >> 62;
-                                        let new_word = if tag < 3 {
-                                            let a_old = ((word >> 31) & ID_MASK) as usize - 1;
-                                            let b_old = (word & ID_MASK) as usize - 1;
-                                            let a_new = u64::from(unsafe { *rp.add(a_old) });
-                                            let b_new = u64::from(unsafe { *rp.add(b_old) });
-                                            (tag << 62) | (a_new << 31) | b_new
-                                        } else if super::packed::is_wide(word) {
-                                            let mapped = match unpack(word, old_wide) {
-                                                Node::Let(a, b, c) => {
-                                                    Node::Let(map_id(a), map_id(b), map_id(c))
-                                                }
-                                                Node::Proj(nm, k, x) => {
-                                                    Node::Proj(nm, k, map_id(x))
-                                                }
-                                                Node::App(a, b) => Node::App(map_id(a), map_id(b)),
-                                                Node::Lam(a, b) => Node::Lam(map_id(a), map_id(b)),
-                                                Node::Pi(a, b) => Node::Pi(map_id(a), map_id(b)),
-                                                other => other,
-                                            };
-                                            pack(mapped)
-                                                .unwrap_or_else(|| new_wide_ref.push(mapped, dst))
-                                        } else {
-                                            word
-                                        };
-                                        unsafe {
-                                            dst_base.add(dst).write(new_word);
-                                        }
-                                    }
+                                    // SAFETY: as in the serial loop; threads
+                                    // take disjoint tiles.
+                                    unsafe {
+                                        remap_ref.copy_nodes(
+                                            s_start, s_len, src, dst_base, old_wide, new_wide_ref,
+                                        )
+                                    };
                                 }
                                 barrier.wait();
                                 if tid == 0 {
-                                    evict_wave(
-                                        s_lo << SUB_BITS,
-                                        (s_hi << SUB_BITS).min(n),
-                                        &mut old_evict,
-                                        &mut q_evict,
-                                    );
+                                    evict_wave((s_hi << SUB_BITS).min(n), &mut old_evict, &mut q_evict);
                                 }
                             }
                         });
@@ -1854,7 +2154,7 @@ impl Arena {
             }
             // Pad [p..p_aligned) with inert leaves and ready metadata.
             let pad_word = pack(Node::ErasedProof).unwrap();
-            let p_metas_base = metas_slab.ptr as *const AtomicU32;
+            let p_metas_base = metas_slab.ptr as *const AtomicU64;
             for dst in p..p_aligned {
                 unsafe {
                     dst_nodes_base.add(dst).write(pad_word);
@@ -1884,10 +2184,9 @@ impl Arena {
             }
             let mut meta_ptrs = Vec::with_capacity(total_new_chunks);
             for c in 0..total_new_chunks {
-                meta_ptrs.push(unsafe { (metas_slab.ptr as *const AtomicU32).add(c * CHUNK) });
+                meta_ptrs.push(unsafe { (metas_slab.ptr as *const AtomicU64).add(c * CHUNK) });
             }
 
-            let dt_l3 = t_cp2.elapsed().as_secs_f64();
             let old_nodes = std::mem::replace(
                 &mut self.nodes,
                 Chunked {
@@ -1910,14 +2209,21 @@ impl Arena {
             );
             let old_wide = std::mem::replace(&mut self.wide, new_wide);
             self.evict_start_ie = p_aligned;
-            if timing {
-                eprintln!(
-                    "[aitp cp_sub] l1={:.3}s l2_alloc_remap={:.3}s l3_copy={:.3}s",
-                    dt_l1, dt_l2, dt_l3,
-                );
-            }
             let old_garbage: Box<dyn std::any::Any + Send> = Box::new((old_nodes, old_metas, old_wide));
             Some((remap, p, p_aligned, old_garbage))
+        }
+    }
+
+    /// Drop the nodes read so far if an unsplit arena in a file has grown past
+    /// `SEED_RESIDENT`, for passes over all constants.
+    #[inline]
+    pub(crate) fn trim_nodes(&self) {
+        const SEED_RESIDENT: usize = 300 << 20;
+        if self.evict_start_ie == 0
+            && self.is_file_backed()
+            && resident_file_bytes().is_some_and(|bytes| bytes > SEED_RESIDENT)
+        {
+            self.evict_nodes_range(0, self.checkpoint());
         }
     }
 
@@ -1974,8 +2280,8 @@ impl Arena {
                 let limit = (self.metas.bulk_chunks * CHUNK).min(self.metas.len);
                 let e_ie = end_ie.min(limit);
                 if e_ie > s_ie {
-                    let lo = ((s_ie - base_ie) * 4).next_multiple_of(4096);
-                    let hi = ((e_ie - base_ie) * 4) & !4095;
+                    let lo = ((s_ie - base_ie) * 8).next_multiple_of(4096);
+                    let hi = ((e_ie - base_ie) * 8) & !4095;
                     let q_bytes = s.bytes.saturating_sub(s.file_offset);
                     if hi > lo && hi <= q_bytes {
                         unsafe {
@@ -2198,7 +2504,10 @@ impl Arena {
         let local_len = self.local_len();
         let indexed = local_len.saturating_sub(self.temp_start);
         if (indexed + 1) * 4 > self.slots.len() * 3 {
-            self.rebuild((self.slots.len() * 2).max(1 << 12));
+            // Most inductives make some fifty nodes; a table that outgrows
+            // that is soon a large one.
+            let len = self.slots.len();
+            self.rebuild(if len < 1 << 12 { (len * 4).max(1 << 8) } else { len * 2 });
         }
         let (at, found) = self.find_hashed(&node, hash);
         if let Some(id) = found {
@@ -2220,40 +2529,34 @@ impl Arena {
     }
 
     #[inline(always)]
-    fn combine_meta(a: u32, b: u32) -> u32 {
-        let bv = (a & BV_MASK).max(b & BV_MASK);
-        ((a | b) & COMBINE_OR_MASK) | bv | META_READY_BIT
+    fn combine_meta(a: u64, b: u64) -> u64 {
+        ((a | b) & COMBINE_OR_MASK) | META_READY_BIT
+    }
+
+    /// The metadata of a binder's body, seen from outside the binder.
+    #[inline(always)]
+    fn under_binder_meta(m: u64) -> u64 {
+        // The overflow bit is next above the mask: it stays, and shifts into
+        // the mask's top bit as well. A deep bvar becomes shallower under
+        // each binder, so that conservative bit eventually marks bvar 0 when
+        // the deep variable reaches the binder.
+        const _: () = assert!(BVAR_MASK_OVERFLOW == BVAR_MASK_ALL + 1);
+        (m & BVAR_MASK_ALL_BITS) >> 1
+            | (m & (BVAR_MASK_OVERFLOW | HAS_LOCAL_BIT | UNIV_PARAM_BIT))
+            | META_READY_BIT
     }
 
     #[inline(always)]
-    fn under_binder_meta(m: u32) -> u32 {
-        let bv_in = (m >> BVAR_SHIFT) & BVAR_FIELD_MASK;
-        let bv = if bv_in == BVAR_SAT {
-            BVAR_SAT
-        } else {
-            bv_in.saturating_sub(1)
-        };
-        let mask = if bv == 0 {
-            0
-        } else {
-            let mask_in = m & BVAR_MASK_ALL;
-            (mask_in >> 1) | (mask_in & BVAR_MASK_OVERFLOW)
-        };
-        mask | (bv << BVAR_SHIFT) | (m & (HAS_LOCAL_BIT | UNIV_PARAM_BIT)) | META_READY_BIT
-    }
-
-    #[inline(always)]
-    fn leaf_meta(node: &Node) -> Option<u32> {
+    fn leaf_meta(node: &Node) -> Option<u64> {
         let m = match node {
             Node::Bvar(index) => {
                 let idx = *index;
                 let mask = if idx < BVAR_MASK_BITS {
-                    1u32 << idx
+                    1u64 << idx
                 } else {
                     BVAR_MASK_OVERFLOW
                 };
-                let bv = (idx.saturating_add(1)).min(BVAR_SAT as usize) as u32;
-                mask | IS_BVAR_BIT | (bv << BVAR_SHIFT)
+                mask | IS_BVAR_BIT
             }
             Node::Local(_) => HAS_LOCAL_BIT,
             Node::Sort(u) => {
@@ -2270,14 +2573,14 @@ impl Arena {
                     0
                 }
             }
-            Node::Nat(_) | Node::String(_) | Node::ErasedProof => 0,
+            Node::Nat(_) | Node::String(_) | Node::ByteArray(_) | Node::ErasedProof => 0,
             _ => return None,
         };
         Some(m | META_READY_BIT)
     }
 
     #[inline]
-    fn compute_meta(&self, node: &Node) -> u32 {
+    fn compute_meta(&self, node: &Node) -> u64 {
         if let Some(m) = Self::leaf_meta(node) {
             return m;
         }
@@ -2298,7 +2601,7 @@ impl Arena {
     /// A node's metadata from its children's, if they are all computed
     /// (always for leaves); `None` otherwise.
     #[inline(always)]
-    fn ready_meta(&self, node: &Node) -> Option<u32> {
+    fn ready_meta(&self, node: &Node) -> Option<u64> {
         if let Some(m) = Self::leaf_meta(node) {
             return Some(m);
         }
@@ -2329,7 +2632,7 @@ impl Arena {
 
     /// [`Self::ready_meta`] of the node with packed word `word` in `nodes`.
     #[inline(always)]
-    fn ready_meta_word(&self, word: u64) -> Option<u32> {
+    fn ready_meta_word(&self, word: u64) -> Option<u64> {
         let meta = |id: ExprId| self.metas.slot(id.index()).load(Ordering::Relaxed);
         if let Some((a, b)) = super::packed::as_app(word) {
             let (ma, mb) = (meta(a), meta(b));
@@ -2340,11 +2643,11 @@ impl Arena {
 
     /// Lazily compute and memoize metadata for `root` inside a base arena
     /// (`self.base.is_none()`). Thread-safe under concurrent readers: every
-    /// thread computes the exact same deterministic `u32` and stores it with
+    /// thread computes the exact same deterministic `u64` and stores it with
     /// `Relaxed` ordering.
     #[cold]
     #[inline(never)]
-    fn ensure_base_meta(&self, root: ExprId) -> u32 {
+    fn ensure_base_meta(&self, root: ExprId) -> u64 {
         debug_assert!(self.base.is_none());
         let root_idx = root.index();
         // Fast path when immediate children are already computed (no stack push).
@@ -2352,7 +2655,7 @@ impl Arena {
             self.metas.slot(root_idx).store(m, Ordering::Relaxed);
             return m;
         }
-        let mut root_meta = 0u32;
+        let mut root_meta = 0u64;
         META_STACK.with(|cell| {
             let mut stack = cell.borrow_mut();
             loop {
@@ -2466,6 +2769,7 @@ impl Arena {
             self.fill_base_metas_range(start, end);
             return;
         }
+        self.populate_metas_parallel(start, end);
         // Pre-fill the prelude sequentially so early tiles are ready before
         // workers fan out, then run a lock-free parallel pass that defers any
         // cross-tile unready child rather than recursing across threads.
@@ -2500,6 +2804,64 @@ impl Arena {
         });
     }
 
+    /// The whole pages of anonymous metadata covering `start..end`, if any.
+    #[cfg(target_os = "linux")]
+    fn anon_metas_pages(&self, start: usize, end: usize) -> Option<(usize, usize)> {
+        let slab = self.metas.bulk_slabs.last()?;
+        if self.base.is_some()
+            || slab.file_backed
+            || end > contiguous_prefix(&self.metas.ptrs, self.metas.len)
+        {
+            return None;
+        }
+        let base = self.metas.ptrs[0] as usize;
+        let lo = (base + start * 8).next_multiple_of(4096);
+        let hi = (base + end * 8) & !4095;
+        (hi > lo).then_some((lo, hi))
+    }
+
+    /// [`Self::fill_base_metas_range`] for a proof about to be checked: its
+    /// metadata pages are made writable first when there are several, for
+    /// the reason [`Self::populate_metas_parallel`] gives.
+    pub(crate) fn fill_proof_metas(&self, start: usize, end: usize) {
+        #[cfg(target_os = "linux")]
+        if end.saturating_sub(start) >= 2048
+            && let Some((lo, hi)) = self.anon_metas_pages(start, end)
+        {
+            const MADV_POPULATE_WRITE: i32 = 23;
+            unsafe {
+                let _ = madvise(lo as *mut std::ffi::c_void, hi - lo, MADV_POPULATE_WRITE);
+            }
+        }
+        self.fill_base_metas_range(start, end);
+    }
+
+    /// Make the anonymous metadata pages of `start..end` writable before the
+    /// fill. The fill reads a slot before writing it, so an untouched page
+    /// would first map the (huge) zero page and then take a copy-on-write
+    /// fault, which also loses the huge page.
+    fn populate_metas_parallel(&self, start: usize, end: usize) {
+        #[cfg(target_os = "linux")]
+        {
+            const MADV_POPULATE_WRITE: i32 = 23;
+            let Some((lo, hi)) = self.anon_metas_pages(start, end) else { return };
+            let workers = std::thread::available_parallelism().map_or(1, |p| p.get()).min(8);
+            let step = ((hi - lo).div_ceil(workers)).next_multiple_of(2 << 20);
+            std::thread::scope(|scope| {
+                let mut a = lo;
+                while a < hi {
+                    let b = (a + step).min(hi);
+                    scope.spawn(move || unsafe {
+                        let _ = madvise(a as *mut std::ffi::c_void, b - a, MADV_POPULATE_WRITE);
+                    });
+                    a = b;
+                }
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = (start, end);
+    }
+
     /// Compute metadata linearly over `start..end` of an unindexed base arena.
     pub(crate) fn fill_base_metas_range(&self, start: usize, end: usize) {
         if self.base.is_some() || !self.unindexed {
@@ -2516,10 +2878,8 @@ impl Arena {
             let n_base = self.nodes.ptrs[0];
             let m_base = self.metas.ptrs[0];
             for idx in start..end {
+                // Computed before or not: a node's metadata never changes.
                 let slot = unsafe { &*m_base.add(idx) };
-                if (slot.load(Ordering::Relaxed) & META_READY_BIT) != 0 {
-                    continue;
-                }
                 let word = unsafe { *n_base.add(idx) };
                 let tag = word >> 62;
                 if tag < 3 {
@@ -2550,7 +2910,7 @@ impl Arena {
         }
         let meta_ptrs = self.metas.ptrs.as_ptr();
         let node_ptrs = self.nodes.ptrs.as_ptr();
-        let load_meta = |idx: usize| -> u32 {
+        let load_meta = |idx: usize| -> u64 {
             unsafe {
                 let chunk = *meta_ptrs.add(idx >> CHUNK_BITS);
                 (*chunk.add(idx & (CHUNK - 1))).load(Ordering::Relaxed)
@@ -2601,7 +2961,7 @@ impl Arena {
     }
 
     #[inline(always)]
-    pub(crate) fn meta_of(&self, id: ExprId) -> u32 {
+    pub(crate) fn meta_of(&self, id: ExprId) -> u64 {
         let index = id.index();
         if index < self.base_flat_len {
             let m = unsafe { (*self.base_meta_flat.add(index)).load(Ordering::Relaxed) };
@@ -2613,7 +2973,7 @@ impl Arena {
     }
 
     #[inline(never)]
-    fn meta_of_cold(&self, id: ExprId) -> u32 {
+    fn meta_of_cold(&self, id: ExprId) -> u64 {
         let index = id.index();
         if index < self.base_len {
             let m = unsafe {
@@ -2646,7 +3006,8 @@ impl Arena {
         if a == b {
             return true;
         }
-        let mut stack = vec![(a, b)];
+        let mut stack = Vec::with_capacity(16);
+        stack.push((a, b));
         let mut seen: crate::hash::HashSet<(ExprId, ExprId)> = crate::hash::HashSet::default();
         let mut steps = 0usize;
         while let Some((x, y)) = stack.pop() {
@@ -2654,7 +3015,8 @@ impl Arena {
                 continue;
             }
             steps += 1;
-            if steps > 16 && !seen.insert((x, y)) {
+            // Small comparisons cost less than remembering their pairs.
+            if steps > 256 && !seen.insert((x, y)) {
                 continue;
             }
             match (&self.get(x), &self.get(y)) {
@@ -2708,6 +3070,11 @@ impl Arena {
                         return false;
                     }
                 }
+                (Node::ByteArray(b1), Node::ByteArray(b2)) => {
+                    if b1 != b2 && b1.as_bytes() != b2.as_bytes() {
+                        return false;
+                    }
+                }
                 (Node::ErasedProof, Node::ErasedProof) => {}
                 _ => return false,
             }
@@ -2718,7 +3085,8 @@ impl Arena {
     pub fn truncate(&mut self, size: usize) {
         let size = size.checked_sub(self.base_len).expect("cannot truncate a shared base");
         if self.base.is_some() {
-            if self.unindexed || self.slots.is_empty() {
+            let none_indexed = size <= self.temp_start && self.reserved == 0;
+            if self.unindexed || self.slots.is_empty() || none_indexed {
                 self.overlay_nodes.truncate(size);
                 self.overlay_metas.truncate(size);
                 self.temp_start = self.temp_start.min(size);
@@ -2750,6 +3118,7 @@ impl Arena {
             }
             return;
         }
+        self.base_flat_len = 0;
         if self.unindexed || self.slots.is_empty() {
             self.nodes.truncate(size);
             self.wide.truncate(size);
@@ -2885,7 +3254,7 @@ impl Arena {
     /// Exact loose-bvar bitmask for indices `0..BVAR_MASK_BITS`, with
     /// `BVAR_MASK_OVERFLOW` set if any loose bvar `>= BVAR_MASK_BITS` may occur.
     #[inline]
-    pub(crate) fn bvar_mask(&self, id: ExprId) -> u32 {
+    pub(crate) fn bvar_mask(&self, id: ExprId) -> u64 {
         self.meta_of(id) & BVAR_MASK_ALL
     }
 
@@ -2907,13 +3276,15 @@ impl Arena {
 
     #[inline]
     pub fn highest_bvar(&self, id: ExprId) -> Option<usize> {
-        let b = (self.meta_of(id) >> BVAR_SHIFT) & BVAR_FIELD_MASK;
-        if b == 0 {
+        let meta = self.meta_of(id);
+        if (meta & BVAR_MASK_OVERFLOW) != 0 {
+            return Some(usize::MAX);
+        }
+        let mask = meta & BVAR_MASK_ALL;
+        if mask == 0 {
             None
-        } else if b == BVAR_SAT {
-            Some(usize::MAX)
         } else {
-            Some((b - 1) as usize)
+            Some((63 - mask.leading_zeros()) as usize)
         }
     }
 
@@ -2945,6 +3316,24 @@ impl Arena {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn a_buffer_in_a_file_keeps_its_bytes() {
+        let bytes = |salt: usize| -> Vec<u8> {
+            (0..(3 << 20) + 123).map(|n| (n * 31 / 7 + n / 4096 + salt) as u8).collect()
+        };
+        let buffers = [bytes(0), bytes(1), vec![7; 100]];
+        // SAFETY: the buffers are only read until they are freed.
+        let moved = unsafe {
+            move_to_file(&[&raw const buffers[0][..], &raw const buffers[1][..], &raw const buffers[2][..]])
+        };
+        for _ in 0..2 {
+            // SAFETY: as above.
+            unsafe { moved.evict() };
+            assert!(buffers[0] == bytes(0) && buffers[1] == bytes(1) && buffers[2] == [7; 100]);
+        }
+    }
 
     /// An unindexed arena of a pseudo-random DAG; metadata stays uncomputed.
     fn lazy_arena() -> Arena {
@@ -2998,6 +3387,50 @@ mod tests {
             assert_eq!(meta, lazy.meta_of(id), "node {index}");
         }
     }
+
+    #[test]
+    fn compact_remap_matches_linear_scan() {
+        let n = 500usize;
+        let p_aligned = 256u32;
+        let mut bits = vec![0u64; n.div_ceil(64)];
+        // Mix all-0 word, all-1 word, alternating bits, and trailing partial word.
+        bits[1] = u64::MAX;
+        bits[2] = 0xAAAA_5555_0F0F_F0F0;
+        bits[4] = 0x1234_5678_9ABC_DEF0;
+        bits[7] = (1u64 << 0) | (1u64 << 19) | (1u64 << 51);
+        let mut cum = Vec::with_capacity(bits.len());
+        let mut acc = 0u32;
+        for &w in &bits {
+            cum.push(acc);
+            acc += w.count_ones();
+        }
+        let p = acc as usize;
+        let remap = CompactRemap {
+            bits: bits.clone(),
+            cum,
+            p_aligned,
+            n,
+            p,
+        };
+        let mut next_p = 1u32;
+        let mut next_q = p_aligned + 1;
+        for i in 0..n {
+            let is_p = ((bits[i >> 6] >> (i & 63)) & 1) != 0;
+            let expected = if is_p {
+                let d = next_p;
+                next_p += 1;
+                d
+            } else {
+                let d = next_q;
+                next_q += 1;
+                d
+            };
+            assert_eq!(remap.map_raw(i), expected, "idx {i}");
+            assert_eq!(remap.rank1(i) + remap.rank0(i), i);
+        }
+        assert_eq!(remap.rank1(n), p);
+        assert_eq!(remap.rank0(n), n - p);
+    }
 }
 
 #[cfg(feature = "attribution")]
@@ -3020,11 +3453,11 @@ impl Arena {
             "index":crate::attribution::vector(&self.slots),
             "base_wide_bytes":base.wide.payload_bytes(),
             "base_node_bytes":base.nodes.ptrs.len() * CHUNK * size_of::<u64>(),
-            "base_meta_bytes":base.metas.ptrs.len() * CHUNK * size_of::<AtomicU32>(),
+            "base_meta_bytes":base.metas.ptrs.len() * CHUNK * size_of::<AtomicU64>(),
             "base_index_bytes":base.slots.capacity() * size_of::<u64>(),
             "local_index_bytes":if self.base.is_some() { self.slots.capacity() * 8 } else { 0 },
             "overlay_bytes":self.overlay_nodes.capacity() * size_of::<Node>()
-                + self.overlay_metas.capacity() * size_of::<u32>(),
+                + self.overlay_metas.capacity() * size_of::<u64>(),
         })
     }
 }

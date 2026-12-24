@@ -1,3 +1,6 @@
+/// The version of AITP this crate is made from.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 #[cfg(feature = "attribution")]
 mod residency;
 #[cfg(feature = "attribution")]

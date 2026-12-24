@@ -350,6 +350,7 @@ pub fn manifest_field(info: &PackInfo, key: &str) -> Option<String> {
 /// Whether a pack was made by this version of Shomei and of the host tool.
 pub fn is_current(info: &PackInfo) -> bool {
     manifest_field(info, "shomei").as_deref() == Some(env!("CARGO_PKG_VERSION"))
+        && manifest_field(info, "aitp").as_deref() == Some(shomei_aitp::VERSION)
         && manifest_field(info, "hostTool").as_deref() == Some(tool::version_id().as_str())
         && manifest_field(info, "packFormat").as_deref() == Some(pack::FORMAT_VERSION.to_string().as_str())
         && manifest_field(info, "syntaxVersion").as_deref() == Some(shomei_elab::front::SYNTAX_VERSION.to_string().as_str())
@@ -662,6 +663,8 @@ pub fn build_pack(
     };
     field("lean", LEAN_VERSION, &mut manifest);
     field("shomei", env!("CARGO_PKG_VERSION"), &mut manifest);
+    // The kernel that checked the declarations: a pack another version of it checked is made again.
+    field("aitp", shomei_aitp::VERSION, &mut manifest);
     field("packFormat", &pack::FORMAT_VERSION.to_string(), &mut manifest);
     field("syntaxVersion", &shomei_elab::front::SYNTAX_VERSION.to_string(), &mut manifest);
     field("hostTool", &tool::version_id(), &mut manifest);

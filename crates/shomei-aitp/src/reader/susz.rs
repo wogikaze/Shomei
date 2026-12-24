@@ -39,7 +39,7 @@ use crate::{
     hash::{HashMap, HashSet},
     kernel::{
         Kernel,
-        inductive::{SimpleInductive, SimpleRecursor},
+        inductive::{InductiveFlags, SimpleInductive, SimpleRecursor},
     },
     reader::loader::{
         CompactRawName, FastDeclKind, FileBytes, ParamsCache, RawNameSlab, RawSimpleInductive,
@@ -52,7 +52,7 @@ use std::{
     fmt::Write as _,
     sync::{
         Arc,
-        atomic::{AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
     time::Instant,
 };
@@ -62,6 +62,16 @@ use susz::read::{
 };
 
 const INLINE_NAT_LIMIT: u64 = 1u64 << 63;
+
+fn map_susz_flags(flags: Option<susz::read::IndFlags>) -> Option<InductiveFlags> {
+    flags.map(|f| InductiveFlags {
+        is_impredicative: f.is_impredicative,
+        is_k: f.is_k,
+        has_projections: f.has_projections,
+        has_eta: f.has_eta,
+        has_large_elim: f.has_large_elim,
+    })
+}
 
 fn invalid(msg: impl Into<String>) -> Error {
     Error::new(msg.into())
@@ -115,13 +125,10 @@ enum SuszBlockSource {
     /// are decoded directly into worker overlays without hash-consing.
     Fast {
         backing: SuszBacking,
-        own: Option<OwnTables>,
+        own: Option<LazyOwnTables>,
         state: Option<State>,
         main_exprs: u32,
         single_levels: Vec<Levels>,
-        needed_in: Vec<u8>,
-        raw_names: RawNameSlab,
-        overflow_name_bytes: Vec<u8>,
     },
 }
 
@@ -129,68 +136,66 @@ enum SuszBlockSource {
 /// on worker threads.
 pub(crate) struct SuszProofContext {
     source: SuszBlockSource,
+    /// Only populated for fallback `Serial` / non-`own` paths; empty when `LazyOwnTables` is used.
     names: Vec<Name>,
     levels: Vec<Univ>,
     /// Sorted by `Name` for compact memory (~35 MB smaller than `HashMap` on Mathlib).
     blocks: Vec<(Name, BlockRef)>,
+    /// Total expressions stored out-of-line in lazy `PROOFS` blocks (used for
+    /// `heap_limit_for` and `compact_arena` sizing to match NDJSON).
+    total_proof_exprs: usize,
 }
 
 thread_local! {
-    static BLOCK_SCRATCH: RefCell<(Vec<ExprId>, Vec<Univ>, Vec<u32>, Vec<u8>, Vec<u8>)> =
-        const { RefCell::new((Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())) };
-}
-
-#[cfg(unix)]
-fn format_raw_name_from_file(
-    in_id: u32,
-    raw_names: &[CompactRawName],
-    file: &std::fs::File,
-    overflow: &[u8],
-    stack: &mut Vec<u32>,
-    out_buf: &mut Vec<u8>,
-) -> Result<()> {
-    use std::os::unix::fs::FileExt;
-    stack.clear();
-    let mut cur = in_id;
-    while cur != 0 {
-        stack.push(cur);
-        cur = raw_names[cur as usize].parent;
-    }
-    out_buf.clear();
-    for &id in stack.iter().rev() {
-        let r = raw_names[id as usize];
-        if r.len == u32::MAX {
-            out_buf.push(b'n');
-            if r.slab == 0 {
-                let s = r.off_or_num.to_string();
-                out_buf.extend_from_slice(s.as_bytes());
-            } else {
-                let full = u64::from(r.off_or_num) | (u64::from(r.slab) << 32);
-                let s = full.to_string();
-                out_buf.extend_from_slice(s.as_bytes());
-            }
-            out_buf.push(b':');
-        } else {
-            out_buf.push(b's');
-            let len_s = r.len.to_string();
-            out_buf.extend_from_slice(len_s.as_bytes());
-            out_buf.push(b':');
-            let start = r.off_or_num as usize;
-            let len = r.len as usize;
-            if r.slab == 0 {
-                let pos = out_buf.len();
-                out_buf.resize(pos + len, 0);
-                file.read_exact_at(&mut out_buf[pos..pos + len], start as u64)
-                    .map_err(|e| invalid(format!("susz pread name failed: {e}")))?;
-            } else {
-                out_buf.extend_from_slice(&overflow[start..start + len]);
-            }
-        }
-    }
-    Ok(())
+    static BLOCK_SCRATCH: RefCell<(Vec<ExprId>, Vec<Univ>, Vec<u8>)> =
+        const { RefCell::new((Vec::new(), Vec::new(), Vec::new())) };
 }
 
 impl SuszProofContext {
+    /// Whether lazy decoding may call `Name::new(...)` during checking.
+    #[inline]
+    pub(crate) fn needs_name_interner(&self) -> bool {
+        matches!(self.source, SuszBlockSource::Serial { .. })
+    }
+
+    /// Total expressions in out-of-line lazy `PROOFS` blocks.
+    #[inline]
+    pub(crate) fn total_proof_exprs(&self) -> usize {
+        self.total_proof_exprs
+    }
+
+    /// Whether `MAIN` expression IDs in this context can be remapped in place
+    /// by `compact_arena`.
+    #[inline]
+    pub(crate) fn can_remap(&self) -> bool {
+        matches!(
+            self.source,
+            SuszBlockSource::Fast { own: Some(_), .. }
+        )
+    }
+
+    /// Rewrite every `MAIN` expression reference in `LazyOwnTables::fexprs`
+    /// through `remap` (1-based raw `ExprId` per old 0-based index) after
+    /// `compact_arena`.
+    pub(crate) fn remap_main_exprs(
+        &mut self,
+        remap: &crate::arena::interner::CompactRemap,
+        new_main_exprs: u32,
+    ) {
+        if let SuszBlockSource::Fast {
+            own: Some(own),
+            main_exprs,
+            ..
+        } = &mut self.source
+        {
+            for id in &mut own.fexprs {
+                let mapped = remap.map_raw(*id as usize);
+                debug_assert!(mapped != 0);
+                *id = mapped - 1;
+            }
+            *main_exprs = new_main_exprs;
+        }
+    }
     fn sorted_blocks(map: HashMap<Name, BlockRef>) -> Vec<(Name, BlockRef)> {
         let mut v: Vec<(Name, BlockRef)> = map.into_iter().collect();
         v.sort_unstable_by_key(|&(name, _)| name.raw());
@@ -210,17 +215,14 @@ impl SuszProofContext {
     /// Decode a single Susz proof block directly into `kernel`'s overlay arena
     /// and return its root expression (the theorem's proof term).
     pub(crate) fn decode_block(&self, block: BlockRef, kernel: &mut Kernel) -> Result<ExprId> {
-        let (mut block_exprs, mut level_buf, mut name_stack, mut name_buf, mut raw_buf) =
-            BLOCK_SCRATCH.with(|cell| {
-                let mut guard = cell.borrow_mut();
-                (
-                    std::mem::take(&mut guard.0),
-                    std::mem::take(&mut guard.1),
-                    std::mem::take(&mut guard.2),
-                    std::mem::take(&mut guard.3),
-                    std::mem::take(&mut guard.4),
-                )
-            });
+        let (mut block_exprs, mut level_buf, mut raw_buf) = BLOCK_SCRATCH.with(|cell| {
+            let mut guard = cell.borrow_mut();
+            (
+                std::mem::take(&mut guard.0),
+                std::mem::take(&mut guard.1),
+                std::mem::take(&mut guard.2),
+            )
+        });
         block_exprs.clear();
         let cap = usize::try_from(block.exprs).unwrap_or(0).min(1 << 20);
         if block_exprs.capacity() < cap {
@@ -262,49 +264,8 @@ impl SuszProofContext {
                 state,
                 main_exprs,
                 single_levels,
-                needed_in,
-                raw_names,
-                overflow_name_bytes,
             } => {
                 let main_limit = *main_exprs;
-                let resolve_name = |n: u32,
-                                    name_stack: &mut Vec<u32>,
-                                    name_buf: &mut Vec<u8>|
-                 -> Result<Name> {
-                    let idx = n as usize;
-                    if needed_in.get(idx).copied().unwrap_or(0) != 0 {
-                        return Ok(self.names[idx]);
-                    }
-                    if idx >= raw_names.as_slice().len() {
-                        return Err(invalid(format!("unknown Susz name {n}")));
-                    }
-                    match backing {
-                        #[cfg(unix)]
-                        SuszBacking::File(f) => {
-                            format_raw_name_from_file(
-                                n,
-                                raw_names.as_slice(),
-                                f,
-                                overflow_name_bytes.as_slice(),
-                                name_stack,
-                                name_buf,
-                            )?;
-                        }
-                        SuszBacking::Bytes(b) => {
-                            let slab_slices: [&[u8]; 2] =
-                                [&b[..], overflow_name_bytes.as_slice()];
-                            format_raw_name(
-                                n,
-                                raw_names.as_slice(),
-                                &slab_slices,
-                                name_stack,
-                                name_buf,
-                            );
-                        }
-                    }
-                    let s = unsafe { std::str::from_utf8_unchecked(name_buf.as_slice()) };
-                    Ok(Name::new(s))
-                };
                 if let Some(own) = own {
                     let block_slice: Result<&[u8]> = match backing {
                         #[cfg(unix)]
@@ -335,7 +296,7 @@ impl SuszProofContext {
                         Err(e) => Err(e),
                         Ok(slice) => {
                             let mut vis_err: Option<Error> = None;
-                            let res = decode_block_own_slice(slice, &block, own, |k, expr| {
+                            let res = decode_block_lazy_slice(slice, &block, own, |k, expr| {
                                 debug_assert_eq!(k as usize, block_exprs.len());
                                 let resolve = |r: Ref| -> Result<ExprId> {
                                     match r {
@@ -355,10 +316,10 @@ impl SuszProofContext {
                                 };
                                 let node_res: Result<ExprId> = (|| {
                                     let node = match expr {
-                                        OwnExpr::App(f, a) => {
+                                        LazyOwnExpr::App(f, a) => {
                                             Node::App(resolve(*f)?, resolve(*a)?)
                                         }
-                                        OwnExpr::Lam(bi, _, t, b) => {
+                                        LazyOwnExpr::Lam(bi, t, b) => {
                                             if *bi > 3 {
                                                 return Err(invalid(
                                                     "invalid binder info in Susz record",
@@ -366,7 +327,7 @@ impl SuszProofContext {
                                             }
                                             Node::Lam(resolve(*t)?, resolve(*b)?)
                                         }
-                                        OwnExpr::Pi(bi, _, t, b) => {
+                                        LazyOwnExpr::Pi(bi, t, b) => {
                                             if *bi > 3 {
                                                 return Err(invalid(
                                                     "invalid binder info in Susz record",
@@ -374,14 +335,12 @@ impl SuszProofContext {
                                             }
                                             Node::Pi(resolve(*t)?, resolve(*b)?)
                                         }
-                                        OwnExpr::Let(_, t, v, b) => {
+                                        LazyOwnExpr::Let(t, v, b) => {
                                             Node::Let(resolve(*t)?, resolve(*v)?, resolve(*b)?)
                                         }
-                                        OwnExpr::BVar(n) => Node::Bvar(to_usize(*n)?),
-                                        OwnExpr::Sort(l) => Node::Sort(self.levels[*l as usize]),
-                                        OwnExpr::Const(n, us) => {
-                                            let name =
-                                                resolve_name(*n, &mut name_stack, &mut name_buf)?;
+                                        LazyOwnExpr::BVar(n) => Node::Bvar(to_usize(*n)?),
+                                        LazyOwnExpr::Sort(l) => Node::Sort(self.levels[*l as usize]),
+                                        LazyOwnExpr::Const(name, us) => {
                                             let ls = match us.len() {
                                                 0 => Levels::EMPTY,
                                                 1 => single_levels[us[0] as usize],
@@ -393,9 +352,9 @@ impl SuszProofContext {
                                                     Levels::from_univs(level_buf.as_slice())
                                                 }
                                             };
-                                            Node::Const(name, ls)
+                                            Node::Const(*name, ls)
                                         }
-                                        OwnExpr::Nat(bytes) => {
+                                        LazyOwnExpr::Nat(bytes) => {
                                             let lit = if let Some(inline) = try_inline_nat_le(bytes)
                                             {
                                                 inline
@@ -404,19 +363,17 @@ impl SuszProofContext {
                                             };
                                             Node::Nat(lit)
                                         }
-                                        OwnExpr::Str(bytes) => {
+                                        LazyOwnExpr::Str(bytes) => {
                                             let s = std::str::from_utf8(bytes).map_err(|_| {
                                                 invalid("invalid UTF-8 in Susz string")
                                             })?;
                                             Node::String(StrLit::new(s))
                                         }
-                                        OwnExpr::Proj(n, idx, s) => {
-                                            let name =
-                                                resolve_name(*n, &mut name_stack, &mut name_buf)?;
+                                        LazyOwnExpr::Proj(name, idx, s) => {
                                             let idx = u32::try_from(*idx).map_err(|_| {
                                                 invalid("projection index out of range")
                                             })?;
-                                            Node::Proj(name, idx, resolve(*s)?)
+                                            Node::Proj(*name, idx, resolve(*s)?)
                                         }
                                     };
                                     Ok(kernel.push_unindexed_expr(node))
@@ -443,6 +400,14 @@ impl SuszProofContext {
                         }
                     }
                 } else if let (Some(st), SuszBacking::Bytes(bytes)) = (state, backing) {
+                    let resolve_name = |n: u32| -> Result<Name> {
+                        let name = self.names.get(n as usize).copied().unwrap_or(Name::from_raw(0));
+                        if name.raw() != 0 {
+                            Ok(name)
+                        } else {
+                            Err(invalid(format!("unknown Susz name {n}")))
+                        }
+                    };
                     let res = decode_block(bytes, st, block, |k, expr| {
                         debug_assert_eq!(k as usize, block_exprs.len());
                         let resolve = |r: Ref| -> Result<ExprId> {
@@ -474,7 +439,7 @@ impl SuszProofContext {
                             Expr::BVar(n) => Node::Bvar(to_usize(*n)?),
                             Expr::Sort(l) => Node::Sort(self.levels[*l as usize]),
                             Expr::Const(n, us) => {
-                                let name = resolve_name(*n, &mut name_stack, &mut name_buf)?;
+                                let name = resolve_name(*n)?;
                                 let ls = match us.len() {
                                     0 => Levels::EMPTY,
                                     1 => single_levels[us.iter().next().unwrap() as usize],
@@ -501,7 +466,7 @@ impl SuszProofContext {
                             }
                             Expr::Str(s) => Node::String(StrLit::new(s)),
                             Expr::Proj(n, idx, s) => {
-                                let name = resolve_name(*n, &mut name_stack, &mut name_buf)?;
+                                let name = resolve_name(*n)?;
                                 let idx = u32::try_from(*idx)
                                     .map_err(|_| invalid("projection index out of range"))?;
                                 Node::Proj(name, idx, resolve(*s)?)
@@ -510,6 +475,8 @@ impl SuszProofContext {
                         block_exprs.push(kernel.push_unindexed_expr(node));
                         Ok(())
                     });
+                    #[cfg(unix)]
+                    bytes.release_range(block.offset as usize, block.length as usize);
                     match res {
                         Ok(()) => block_exprs
                             .last()
@@ -534,16 +501,6 @@ impl SuszProofContext {
         } else {
             level_buf.clear();
         }
-        if name_stack.capacity() > 64 {
-            name_stack = Vec::new();
-        } else {
-            name_stack.clear();
-        }
-        if name_buf.capacity() > 1024 {
-            name_buf = Vec::new();
-        } else {
-            name_buf.clear();
-        }
         if raw_buf.capacity() > (1 << 18) {
             raw_buf = Vec::new();
         } else {
@@ -553,9 +510,7 @@ impl SuszProofContext {
             let mut guard = cell.borrow_mut();
             guard.0 = block_exprs;
             guard.1 = level_buf;
-            guard.2 = name_stack;
-            guard.3 = name_buf;
-            guard.4 = raw_buf;
+            guard.2 = raw_buf;
         });
 
         out
@@ -721,6 +676,7 @@ struct OwnedIndType {
     all: Vec<u32>,
     ctors: Vec<u32>,
     num_nested: u64,
+    flags: Option<InductiveFlags>,
     is_unsafe: bool,
 }
 
@@ -829,7 +785,7 @@ impl SuszFastVisit {
             return None;
         }
         let ty = &ind.types[0];
-        if ty.num_nested != 0 || ty.is_unsafe {
+        if ty.num_nested != 0 {
             return None;
         }
         let num_params = usize::try_from(ty.num_params).ok()?;
@@ -847,7 +803,7 @@ impl SuszFastVisit {
         let mut constructors = Vec::with_capacity(ind.ctors.len());
         let mut ty_ctors_iter = ty.ctors.iter();
         for (i, ctor) in ind.ctors.iter().enumerate() {
-            if ctor.is_unsafe
+            if ctor.is_unsafe != ty.is_unsafe
                 || usize::try_from(ctor.num_params).ok()? != num_params
                 || usize::try_from(ctor.cidx).ok()? != i
                 || ctor.induct != type_name
@@ -856,9 +812,6 @@ impl SuszFastVisit {
                 return None;
             }
             let fields = usize::try_from(ctor.num_fields).ok()?;
-            if fields > 512 {
-                return None;
-            }
             if ty_ctors_iter.next() != Some(ctor.head.name) {
                 return None;
             }
@@ -869,7 +822,7 @@ impl SuszFastVisit {
         }
 
         let rec = &ind.recs[0];
-        if rec.is_unsafe
+        if rec.is_unsafe != ty.is_unsafe
             || usize::try_from(rec.num_params).ok()? != num_params
             || usize::try_from(rec.num_indices).ok()? != num_indices
             || rec.num_motives != 1
@@ -915,6 +868,8 @@ impl SuszFastVisit {
             rec_ty: rec.head.ty,
             rec_k: rec.k,
             rec_rules,
+            flags: map_susz_flags(ty.flags),
+            is_unsafe: ty.is_unsafe,
             prechecked: None,
         }))
     }
@@ -937,6 +892,7 @@ impl SuszFastVisit {
                 all,
                 ctors,
                 num_nested: ty.num_nested,
+                flags: map_susz_flags(ty.flags),
                 is_unsafe: ty.is_unsafe,
             });
         }
@@ -1292,7 +1248,7 @@ fn register_owned_simple_inductive(
     let type_name = resolved_names[ty.head.name as usize];
     let type_params = resolve_name_vec(&ty.head.params, resolved_names);
     let type_expr = ExprId::from_raw(ty.head.ty + 1).unwrap();
-    if ty.is_unsafe || resolve_name_vec(&ty.all, resolved_names) != [type_name] {
+    if resolve_name_vec(&ty.all, resolved_names) != [type_name] {
         return Err(invalid("invalid enumeration metadata"));
     }
     let mut constructors = Vec::with_capacity(ind.ctors.len());
@@ -1300,7 +1256,7 @@ fn register_owned_simple_inductive(
         let ctor_name = resolved_names[ctor.head.name as usize];
         let ctor_params = resolve_name_vec(&ctor.head.params, resolved_names);
         let ctor_ty = ExprId::from_raw(ctor.head.ty + 1).unwrap();
-        if ctor.is_unsafe
+        if ctor.is_unsafe != ty.is_unsafe
             || to_usize(ctor.num_params)? != num_params
             || to_usize(ctor.cidx)? != i
             || resolved_names[ctor.induct as usize] != type_name
@@ -1309,9 +1265,6 @@ fn register_owned_simple_inductive(
             return Err(invalid("invalid enumeration constructor metadata"));
         }
         let fields = to_usize(ctor.num_fields)?;
-        if fields > 512 {
-            return Err(invalid("unsupported: more than 512 constructor fields"));
-        }
         constructors.push((ctor_name, ctor_ty, fields));
     }
     if resolve_name_vec(&ty.ctors, resolved_names)
@@ -1325,7 +1278,7 @@ fn register_owned_simple_inductive(
         let rec_name = resolved_names[rec.head.name as usize];
         let rec_params = resolve_name_vec(&rec.head.params, resolved_names);
         let rec_ty = ExprId::from_raw(rec.head.ty + 1).unwrap();
-        if rec.is_unsafe
+        if rec.is_unsafe != ty.is_unsafe
             || to_usize(rec.num_params)? != num_params
             || to_usize(rec.num_indices)? != num_indices
             || rec.num_motives != 1
@@ -1347,6 +1300,7 @@ fn register_owned_simple_inductive(
             params: rec_params,
             ty: rec_ty,
             k: rec.k,
+            num_minors: None,
             rules,
         });
     }
@@ -1358,6 +1312,8 @@ fn register_owned_simple_inductive(
         ty: type_expr,
         constructors,
         recursors,
+        flags: ty.flags,
+        is_unsafe: ty.is_unsafe,
     })
 }
 
@@ -1374,13 +1330,14 @@ fn register_owned_grouped_inductive(
         .iter()
         .map(|ty| resolved_names[ty.head.name as usize])
         .collect();
+    let block_unsafe = ind.types.first().is_some_and(|ty| ty.is_unsafe);
     let mut block = Vec::with_capacity(ind.types.len());
     let mut total = 0usize;
     for ty in &ind.types {
         let type_name = resolved_names[ty.head.name as usize];
         let type_params = resolve_name_vec(&ty.head.params, resolved_names);
         let type_expr = ExprId::from_raw(ty.head.ty + 1).unwrap();
-        if ty.is_unsafe || resolve_name_vec(&ty.all, resolved_names) != members {
+        if ty.is_unsafe != block_unsafe || resolve_name_vec(&ty.all, resolved_names) != members {
             return Err(invalid("invalid inductive block membership"));
         }
         let num_params = to_usize(ty.num_params)?;
@@ -1392,7 +1349,7 @@ fn register_owned_grouped_inductive(
             let ctor_name = resolved_names[ctor.head.name as usize];
             let ctor_params = resolve_name_vec(&ctor.head.params, resolved_names);
             let ctor_ty = ExprId::from_raw(ctor.head.ty + 1).unwrap();
-            if ctor.is_unsafe
+            if ctor.is_unsafe != block_unsafe
                 || to_usize(ctor.num_params)? != num_params
                 || to_usize(ctor.cidx)? != constructors.len()
                 || ctor_params != type_params
@@ -1418,6 +1375,8 @@ fn register_owned_grouped_inductive(
                 num_indices: to_usize(ty.num_indices)?,
                 constructors,
                 recursors: Vec::new(),
+                flags: ty.flags,
+                is_unsafe: block_unsafe,
             },
             to_usize(ty.num_nested)?,
         ));
@@ -1430,7 +1389,7 @@ fn register_owned_grouped_inductive(
         let rec_name = resolved_names[rec.head.name as usize];
         let rec_params = resolve_name_vec(&rec.head.params, resolved_names);
         let rec_ty = ExprId::from_raw(rec.head.ty + 1).unwrap();
-        if rec.is_unsafe
+        if rec.is_unsafe != block_unsafe
             || resolve_name_vec(&rec.all, resolved_names) != members
             || to_usize(rec.num_motives)? != ind.recs.len()
             || to_usize(rec.num_params)? != block[0].0.num_params
@@ -1450,6 +1409,7 @@ fn register_owned_grouped_inductive(
             params: rec_params,
             ty: rec_ty,
             k: rec.k,
+            num_minors: None,
             rules,
         });
     }
@@ -2536,11 +2496,15 @@ impl<'a> ChunkScanner<'a> {
             if reflexive {
                 self.boolean()?;
             }
-            if flagged {
-                for _ in 0..5 {
-                    self.boolean()?;
+            let flags = if flagged {
+                let mut f = [false; 5];
+                for slot in &mut f {
+                    *slot = self.boolean()?;
                 }
-            }
+                Some(susz::read::IndFlags::from_array(f))
+            } else {
+                None
+            };
             types.push(OwnedIndType {
                 head: OwnedHead { name, params, ty },
                 num_params,
@@ -2548,6 +2512,7 @@ impl<'a> ChunkScanner<'a> {
                 all,
                 ctors,
                 num_nested,
+                flags: map_susz_flags(flags),
                 is_unsafe,
             });
         }
@@ -2761,7 +2726,7 @@ fn try_simple_from_owned(ind: &OwnedInductive) -> Option<Box<RawSimpleInductive>
         return None;
     }
     let ty = &ind.types[0];
-    if ty.num_nested != 0 || ty.is_unsafe {
+    if ty.num_nested != 0 {
         return None;
     }
     let num_params = usize::try_from(ty.num_params).ok()?;
@@ -2773,7 +2738,7 @@ fn try_simple_from_owned(ind: &OwnedInductive) -> Option<Box<RawSimpleInductive>
     let params = ty.head.params.clone();
     let mut constructors = Vec::with_capacity(ind.ctors.len());
     for (i, ctor) in ind.ctors.iter().enumerate() {
-        if ctor.is_unsafe
+        if ctor.is_unsafe != ty.is_unsafe
             || usize::try_from(ctor.num_params).ok()? != num_params
             || usize::try_from(ctor.cidx).ok()? != i
             || ctor.induct != type_name
@@ -2794,7 +2759,7 @@ fn try_simple_from_owned(ind: &OwnedInductive) -> Option<Box<RawSimpleInductive>
         return None;
     }
     let rec = &ind.recs[0];
-    if rec.is_unsafe
+    if rec.is_unsafe != ty.is_unsafe
         || usize::try_from(rec.num_params).ok()? != num_params
         || usize::try_from(rec.num_indices).ok()? != num_indices
         || rec.num_motives != 1
@@ -2821,6 +2786,8 @@ fn try_simple_from_owned(ind: &OwnedInductive) -> Option<Box<RawSimpleInductive>
         rec_ty: rec.head.ty,
         rec_k: rec.k,
         rec_rules,
+        flags: ty.flags,
+        is_unsafe: ty.is_unsafe,
         prechecked: None,
     }))
 }
@@ -2828,6 +2795,134 @@ fn try_simple_from_owned(ind: &OwnedInductive) -> Option<Box<RawSimpleInductive>
 struct OwnTables {
     frontier: [Vec<u32>; 3],
     decl_of: Vec<u32>,
+}
+
+/// Pre-resolved frontier tables for lazy proof decoding (replaces both
+/// `decl_of: Vec<u32>` and `SuszProofContext::names: Vec<Name>`).
+struct LazyOwnTables {
+    fnames: Vec<(Name, u32)>,
+    flevels: Vec<u32>,
+    fexprs: Vec<u32>,
+}
+
+enum LazyOwnExpr<'a, 'b> {
+    App(Ref, Ref),
+    Lam(u8, Ref, Ref),
+    Pi(u8, Ref, Ref),
+    Let(Ref, Ref, Ref),
+    BVar(u64),
+    Sort(u32),
+    Const(Name, &'b [u32]),
+    Nat(&'a [u8]),
+    Str(&'a [u8]),
+    Proj(Name, u64, Ref),
+}
+
+fn decode_block_lazy_slice<'a, E>(
+    b: &'a [u8],
+    block: &BlockRef,
+    own: &LazyOwnTables,
+    mut f: impl FnMut(u32, &LazyOwnExpr<'a, '_>) -> std::result::Result<(), E>,
+) -> std::result::Result<(), ()> {
+    let fnames = &own.fnames[..(block.frontier[0] as usize).min(own.fnames.len())];
+    let flevels = &own.flevels[..(block.frontier[1] as usize).min(own.flevels.len())];
+    let fexprs = &own.fexprs[..(block.frontier[2] as usize).min(own.fexprs.len())];
+    let mut p = 0usize;
+    let mut us_buf: Vec<u32> = Vec::new();
+    let mut k: u64 = 0;
+    while k < block.exprs {
+        let tag = pbyte(b, &mut p).ok_or(())?;
+        let expr = match tag {
+            7 => LazyOwnExpr::BVar(pv(b, &mut p).ok_or(())?),
+            8 => LazyOwnExpr::Sort(own_at(flevels, pv(b, &mut p).ok_or(())?).ok_or(())?),
+            9 => {
+                let ni = usize::try_from(pv(b, &mut p).ok_or(())?).map_err(|_| ())?;
+                let &(name, decl_of) = fnames.get(ni).ok_or(())?;
+                if decl_of == u32::MAX || decl_of >= block.decl || name.raw() == 0 {
+                    return Err(());
+                }
+                let cnt = pv(b, &mut p).ok_or(())?;
+                us_buf.clear();
+                for _ in 0..cnt {
+                    us_buf.push(own_at(flevels, pv(b, &mut p).ok_or(())?).ok_or(())?);
+                }
+                LazyOwnExpr::Const(name, &us_buf)
+            }
+            10 => {
+                let f1 = own_eref(pv(b, &mut p).ok_or(())?, k, fexprs).ok_or(())?;
+                let f2 = own_eref(pv(b, &mut p).ok_or(())?, k, fexprs).ok_or(())?;
+                LazyOwnExpr::App(f1, f2)
+            }
+            11 | 12 => {
+                let bi = pbyte(b, &mut p).ok_or(())?;
+                if bi > 3 {
+                    return Err(());
+                }
+                let ni = usize::try_from(pv(b, &mut p).ok_or(())?).map_err(|_| ())?;
+                if ni >= fnames.len() {
+                    return Err(());
+                }
+                let t = own_eref(pv(b, &mut p).ok_or(())?, k, fexprs).ok_or(())?;
+                let bb = own_eref(pv(b, &mut p).ok_or(())?, k, fexprs).ok_or(())?;
+                if tag == 11 {
+                    LazyOwnExpr::Lam(bi, t, bb)
+                } else {
+                    LazyOwnExpr::Pi(bi, t, bb)
+                }
+            }
+            13 => {
+                let ni = usize::try_from(pv(b, &mut p).ok_or(())?).map_err(|_| ())?;
+                if ni >= fnames.len() {
+                    return Err(());
+                }
+                let t = own_eref(pv(b, &mut p).ok_or(())?, k, fexprs).ok_or(())?;
+                let v = own_eref(pv(b, &mut p).ok_or(())?, k, fexprs).ok_or(())?;
+                let bb = own_eref(pv(b, &mut p).ok_or(())?, k, fexprs).ok_or(())?;
+                LazyOwnExpr::Let(t, v, bb)
+            }
+            14 => {
+                let len = usize::try_from(pv(b, &mut p).ok_or(())?).map_err(|_| ())?;
+                if len > b.len() - p {
+                    return Err(());
+                }
+                let s = &b[p..p + len];
+                if len > 0 && s[len - 1] == 0 {
+                    return Err(());
+                }
+                p += len;
+                LazyOwnExpr::Nat(s)
+            }
+            15 => {
+                let len = usize::try_from(pv(b, &mut p).ok_or(())?).map_err(|_| ())?;
+                if len > b.len() - p {
+                    return Err(());
+                }
+                let s = &b[p..p + len];
+                if std::str::from_utf8(s).is_err() {
+                    return Err(());
+                }
+                p += len;
+                LazyOwnExpr::Str(s)
+            }
+            16 => {
+                let ni = usize::try_from(pv(b, &mut p).ok_or(())?).map_err(|_| ())?;
+                let &(name, decl_of) = fnames.get(ni).ok_or(())?;
+                if decl_of == u32::MAX || decl_of >= block.decl || name.raw() == 0 {
+                    return Err(());
+                }
+                let idx = pv(b, &mut p).ok_or(())?;
+                let s = own_eref(pv(b, &mut p).ok_or(())?, k, fexprs).ok_or(())?;
+                LazyOwnExpr::Proj(name, idx, s)
+            }
+            _ => return Err(()),
+        };
+        f(k as u32, &expr).map_err(|_| ())?;
+        k += 1;
+    }
+    if p != b.len() {
+        return Err(());
+    }
+    Ok(())
 }
 
 #[allow(dead_code)] // binder-name fields are consumed (validated) but unused by the loader
@@ -2990,12 +3085,19 @@ fn parallel_phase1(
     est_decls: usize,
     mapped_base: Option<usize>,
 ) -> Option<Phase1Out> {
-    let timing = std::env::var("AITP_LOAD_TIMING").is_ok_and(|v| v == "1");
+    let timing = false;
     let tp0 = Instant::now();
     if file.counts[0] as usize != total_in || file.counts[2] as usize != main_exprs {
         return None;
     }
     let main_sec = file.section(susz::format::SEC_MAIN)?;
+    if main_sec
+        .offset
+        .checked_add(main_sec.length)
+        .is_none_or(|end| end > u32::MAX as u64)
+    {
+        return None;
+    }
     let proofs_sec = file.section(susz::format::SEC_PROOFS);
     let flags_sec = file.section(susz::format::SEC_FLAGS).is_some();
     let norefl_sec = file.section(susz::format::SEC_NOREFL).is_some();
@@ -3129,6 +3231,10 @@ fn parallel_phase1(
                         plan.end - plan.start,
                     );
                 }
+                // Evict freshly written MAIN expression pages from this chunk
+                // (when backed by `O_TMPFILE`) so loading a 200M+ node file
+                // never peaks at full `Arena::nodes` RSS before checking starts.
+                writer.evict_range(plan.expr_start as usize, plan.expr_end as usize);
                 unsafe {
                     *(outs_ptr as *mut Option<ChunkDecodeOut>).add(i) = Some(out);
                 }
@@ -3407,6 +3513,19 @@ fn parallel_phase1(
                         );
                     }
                 }
+                // Release this chunk's temporary buffers immediately on the
+                // worker thread to avoid holding both per-chunk and merged
+                // vectors simultaneously at peak load RSS.
+                out.patches = Vec::new();
+                out.multi = Vec::new();
+                out.us_pool = Vec::new();
+                out.lp_pool = Vec::new();
+                out.decls = Vec::new();
+                out.proof_blocks = Vec::new();
+                out.levels = Vec::new();
+                out.frontier = [Vec::new(), Vec::new(), Vec::new()];
+                out.str_patches = Vec::new();
+                out.big_patches = Vec::new();
             }));
         }
     });
@@ -3477,10 +3596,12 @@ fn check_susz_fast_inner(
     skip_checks: bool,
     force_serial: bool,
 ) -> Result<usize> {
-    let timing = std::env::var("AITP_LOAD_TIMING").is_ok_and(|v| v == "1");
+    let timing = false;
     let t0 = Instant::now();
     let load_span = crate::profiler::enter_span("load_susz");
 
+    let format_v32 = file.section(susz::format::SEC_FLAGS).is_some();
+    kernel.set_format_v32(format_v32);
     kernel.disable_arena_index();
     kernel.defer_checks();
 
@@ -3494,7 +3615,6 @@ fn check_susz_fast_inner(
     let parallel_attempt = !force_serial
         && threads > 1
         && est_decls >= 4096
-        && bytes_slice.len() <= u32::MAX as usize
         && (file.counts[2] as usize) < u32::MAX as usize - 1;
     let mut loaded: Option<Phase1Out> = None;
     if parallel_attempt {
@@ -3517,6 +3637,7 @@ fn check_susz_fast_inner(
             // Parallel attempt may have written part of the arena; the kernel
             // was a fresh default at entry, so reset and redo serially.
             *kernel = Kernel::default();
+            kernel.set_format_v32(format_v32);
             kernel.disable_arena_index();
             kernel.defer_checks();
         }
@@ -3541,8 +3662,8 @@ fn check_susz_fast_inner(
 
     let Phase1Out {
         raw_names,
-        overflow_name_bytes,
-        needed_in,
+        mut overflow_name_bytes,
+        mut needed_in,
         raw_levels,
         main_patches,
         main_multi_patches,
@@ -3557,6 +3678,12 @@ fn check_susz_fast_inner(
         mut serial_state,
     } = loaded;
 
+    // Decide lazy vs eager proof mode up front so large files can drop
+    // `raw_names` / `needed_in` immediately after Phase 2a.
+    let total_proof_usize = usize::try_from(total_proof_exprs)
+        .map_err(|_| invalid("proof expression count overflow"))?;
+    let lazy_proofs = !skip_checks && total_proof_usize >= 500_000;
+
     // Phase 2a: Parallel 32-shard `Name` interning (only referenced names!).
     let needed_atomic: &[AtomicU8] = unsafe {
         std::slice::from_raw_parts(needed_in.as_ptr() as *const AtomicU8, needed_in.len())
@@ -3564,6 +3691,14 @@ fn check_susz_fast_inner(
     let slab_slices: [&[u8]; 2] = [&bytes[..], overflow_name_bytes.as_slice()];
     let (resolved_names, nat_names, mut max_name_bound) =
         resolve_names_parallel(raw_names.as_slice(), &slab_slices, needed_atomic, threads);
+    let mut raw_names = Some(raw_names);
+    if lazy_proofs {
+        // Lazy proof blocks only reference declared constants/structures (already
+        // resolved in `resolved_names`), so drop the 16 B/name raw table now!
+        raw_names = None;
+        needed_in = Vec::new();
+        overflow_name_bytes = Vec::new();
+    }
     let t2 = Instant::now();
     // Name bytes were the last readers of MAIN; drop its resident pages
     // (later phases work from in-memory tables, and lazy proof decoding
@@ -3600,14 +3735,6 @@ fn check_susz_fast_inner(
 
     // Phase 3: Parallel `MAIN` patching + (for small files or explicit eager
     // mode) parallel `PROOFS` block decoding directly into `Arena::nodes`.
-    // For large files (`total_proof_exprs >= 1M`), skip `BulkSlab #2` and
-    // decode proof blocks lazily into worker overlays on demand, saving >1.3 GB
-    // peak RSS on Mathlib!
-    let total_proof_usize = usize::try_from(total_proof_exprs)
-        .map_err(|_| invalid("proof expression count overflow"))?;
-    let lazy_proofs = !skip_checks
-        && total_proof_usize >= 500_000
-        && std::env::var("AITP_SUSZ_EAGER_BLOCKS").map_or(true, |v| v != "1");
     if !lazy_proofs
         && main_exprs
             .checked_add(total_proof_usize)
@@ -3669,6 +3796,23 @@ fn check_susz_fast_inner(
     let bytes_base = bytes_ref.as_ptr() as usize;
     let state_ref: Option<&State> = serial_state.as_ref();
     let proof_anomaly = AtomicU8::new(0);
+    // Track which constants/structures are referenced by `MAIN` expressions
+    // (types and unfoldable definition bodies) so `compact_arena` can pack hot
+    // persistent definitions into dense THP RAM and isolate unreferenced leaf
+    // theorem types into the evictable file-backed slab.
+    let ref_bits: Vec<AtomicU64> = (0..max_name_bound.div_ceil(64))
+        .map(|_| AtomicU64::new(0))
+        .collect();
+    #[inline(always)]
+    fn mark_ref(bits: &[AtomicU64], nm: Name) {
+        let raw = nm.raw() as usize;
+        if let Some(word) = bits.get(raw >> 6) {
+            let bit = 1u64 << (raw & 63);
+            if (word.load(Ordering::Relaxed) & bit) == 0 {
+                word.fetch_or(bit, Ordering::Relaxed);
+            }
+        }
+    }
 
     std::thread::scope(|scope| {
         let main_patches = &main_patches;
@@ -3682,6 +3826,7 @@ fn check_susz_fast_inner(
         let next_patch_chunk = &next_patch_chunk;
         let own_tables_ref = own_tables.as_ref();
         let proof_anomaly_ref = &proof_anomaly;
+        let ref_bits_ref = &ref_bits;
 
         for slot in worker_outs.iter_mut() {
             scope.spawn(crate::sampler::worker(move || {
@@ -3706,7 +3851,9 @@ fn check_susz_fast_inner(
                                     1 => single_levels[us_pool[us_off as usize] as usize],
                                     _ => continue,
                                 };
-                                (slot, Node::Const(resolved_names[name as usize], levels))
+                                let nm = resolved_names[name as usize];
+                                mark_ref(ref_bits_ref, nm);
+                                (slot, Node::Const(nm, levels))
                             }
                             MainPatch::Sort { slot, lvl } => {
                                 (slot, Node::Sort(resolved_levels[lvl as usize]))
@@ -3716,12 +3863,16 @@ fn check_susz_fast_inner(
                                 name,
                                 idx,
                                 st,
-                            } => (
-                                slot,
-                                Node::Proj(resolved_names[name as usize], idx, unsafe {
-                                    ExprId::from_raw_unchecked(st + 1)
-                                }),
-                            ),
+                            } => {
+                                let nm = resolved_names[name as usize];
+                                mark_ref(ref_bits_ref, nm);
+                                (
+                                    slot,
+                                    Node::Proj(nm, idx, unsafe {
+                                        ExprId::from_raw_unchecked(st + 1)
+                                    }),
+                                )
+                            }
                         };
                         unsafe {
                             writer.write_one(slot as usize, node);
@@ -4048,6 +4199,7 @@ fn check_susz_fast_inner(
         drop(load_span);
         *kernel = Kernel::default();
         let file = File::open(&bytes[..]).map_err(susz_failure)?;
+        kernel.set_format_v32(file.section(susz::format::SEC_FLAGS).is_some());
         let file: File<'static> = unsafe { std::mem::transmute(file) };
         return check_susz_fast_inner(bytes, backing_file, file, kernel, threads, skip_checks, true);
     }
@@ -4144,6 +4296,7 @@ fn check_susz_fast_inner(
                 let levels_ref = &multi_levels;
                 let names_ref = &resolved_names;
                 let writer_ref = &writer;
+                let ref_bits_ref = &ref_bits;
                 scope.spawn(crate::sampler::worker(move || loop {
                     let s = next.fetch_add(chunk, Ordering::Relaxed);
                     if s >= total {
@@ -4152,10 +4305,12 @@ fn check_susz_fast_inner(
                     let e = (s + chunk).min(total);
                     for i in s..e {
                         let (slot, name, _, _) = patches_ref[i];
+                        let nm = names_ref[name as usize];
+                        mark_ref(ref_bits_ref, nm);
                         unsafe {
                             writer_ref.write_one(
                                 slot as usize,
-                                Node::Const(names_ref[name as usize], levels_ref[i]),
+                                Node::Const(nm, levels_ref[i]),
                             );
                         }
                     }
@@ -4186,6 +4341,9 @@ fn check_susz_fast_inner(
     let dbg_main_big_len = main_big_patches.len();
     drop(main_big_patches);
     let t_mainpatch_end = Instant::now();
+    if lazy_proofs {
+        writer.evict_range(524_288, main_exprs);
+    }
 
     let slab_slices_main: [&[u8]; 2] = [&bytes[..], overflow_name_bytes.as_slice()];
     let mut resolve_maybe_unseen_name = |n: u32| -> Name {
@@ -4193,12 +4351,16 @@ fn check_susz_fast_inner(
         if needed_in.get(idx).copied().unwrap_or(0) != 0 {
             return resolved_names[idx];
         }
+        let Some(ref rn) = raw_names else {
+            return resolved_names.get(idx).copied().unwrap_or(Name::from_raw(0));
+        };
         format_raw_name(
             n,
-            raw_names.as_slice(),
+            rn.as_slice(),
             &slab_slices_main,
             &mut name_stack,
             &mut name_buf,
+            &mut (u32::MAX, 0),
         );
         let s = unsafe { std::str::from_utf8_unchecked(&name_buf) };
         let interned = Name::new(s);
@@ -4284,13 +4446,10 @@ fn check_susz_fast_inner(
         None,
         LazyFast {
             backing: SuszBacking,
-            own: Option<OwnTables>,
+            own: Option<LazyOwnTables>,
             state: Option<State>,
             levels: Vec<Univ>,
             single_levels: Vec<Levels>,
-            needed_in: Vec<u8>,
-            raw_names: RawNameSlab,
-            overflow_name_bytes: Vec<u8>,
         },
         DeferredErrs {
             bytes: Arc<FileBytes>,
@@ -4298,22 +4457,33 @@ fn check_susz_fast_inner(
             levels: Vec<Univ>,
         },
     }
+    drop(raw_names);
+    drop(needed_in);
+    drop(overflow_name_bytes);
     let post_load_ctx = if lazy_proofs {
-        let mut own = own_tables;
-        if let Some(ref mut o) = own {
-            for f in &mut o.frontier {
-                f.shrink_to_fit();
+        let own = own_tables.map(|o| {
+            let [fn_ids, mut flevels, mut fexprs] = o.frontier;
+            let mut fnames: Vec<(Name, u32)> = Vec::with_capacity(fn_ids.len());
+            for n in fn_ids {
+                let idx = n as usize;
+                fnames.push((
+                    resolved_names.get(idx).copied().unwrap_or(Name::from_raw(0)),
+                    o.decl_of.get(idx).copied().unwrap_or(u32::MAX),
+                ));
             }
-            o.decl_of.shrink_to_fit();
-        }
+            drop(o.decl_of);
+            flevels.shrink_to_fit();
+            fexprs.shrink_to_fit();
+            LazyOwnTables {
+                fnames,
+                flevels,
+                fexprs,
+            }
+        });
         let mut resolved_levels = resolved_levels;
         resolved_levels.shrink_to_fit();
         let mut single_levels = single_levels;
         single_levels.shrink_to_fit();
-        let mut needed_in = needed_in;
-        needed_in.shrink_to_fit();
-        let mut overflow_name_bytes = overflow_name_bytes;
-        overflow_name_bytes.shrink_to_fit();
         let backing = {
             #[cfg(unix)]
             if own.is_some()
@@ -4338,16 +4508,10 @@ fn check_susz_fast_inner(
             state: serial_state.take(),
             levels: resolved_levels,
             single_levels,
-            needed_in,
-            raw_names,
-            overflow_name_bytes,
         }
     } else {
         drop(backing_file);
         drop(single_levels);
-        drop(raw_names);
-        drop(overflow_name_bytes);
-        drop(needed_in);
         drop(own_tables);
         if deferred_block_errs.is_empty() {
             drop(bytes);
@@ -4571,12 +4735,15 @@ fn check_susz_fast_inner(
                         state,
                         levels: fb_levels,
                         single_levels,
-                        needed_in,
-                        raw_names,
-                        overflow_name_bytes,
                     } if !err_blocks_map.is_empty() => {
-                        let mut resolved_names = resolved_names;
-                        resolved_names.shrink_to_fit();
+                        let ctx_names = if own.is_some() {
+                            drop(resolved_names);
+                            Vec::new()
+                        } else {
+                            let mut n = resolved_names;
+                            n.shrink_to_fit();
+                            n
+                        };
                         let ctx = Arc::new(SuszProofContext {
                             source: SuszBlockSource::Fast {
                                 backing,
@@ -4584,13 +4751,11 @@ fn check_susz_fast_inner(
                                 state,
                                 main_exprs: main_exprs as u32,
                                 single_levels,
-                                needed_in,
-                                raw_names,
-                                overflow_name_bytes,
                             },
-                            names: resolved_names,
+                            names: ctx_names,
                             levels: fb_levels,
                             blocks: SuszProofContext::sorted_blocks(err_blocks_map),
+                            total_proof_exprs: total_proof_usize,
                         });
                         kernel.set_susz_context(ctx);
                     }
@@ -4611,11 +4776,13 @@ fn check_susz_fast_inner(
                             names: resolved_names,
                             levels: fb_levels,
                             blocks: SuszProofContext::sorted_blocks(err_blocks_map),
+                            total_proof_exprs: total_proof_usize,
                         });
                         kernel.set_susz_context(ctx);
                     }
                     _ => {}
                 }
+                kernel.set_referenced_names(ref_bits.into_iter().map(|a| a.into_inner()).collect());
                 let tasks = kernel.take_tasks();
                 if let Some(failure) = crate::scheduler::check_parallel(kernel, tasks, threads) {
                     return Err(failure);
@@ -4654,12 +4821,15 @@ fn check_susz_fast_inner(
                 state,
                 levels: fb_levels,
                 single_levels,
-                needed_in,
-                raw_names,
-                overflow_name_bytes,
             } if !err_blocks_map.is_empty() => {
-                let mut resolved_names = resolved_names;
-                resolved_names.shrink_to_fit();
+                let ctx_names = if own.is_some() {
+                    drop(resolved_names);
+                    Vec::new()
+                } else {
+                    let mut n = resolved_names;
+                    n.shrink_to_fit();
+                    n
+                };
                 let ctx = Arc::new(SuszProofContext {
                     source: SuszBlockSource::Fast {
                         backing,
@@ -4667,13 +4837,11 @@ fn check_susz_fast_inner(
                         state,
                         main_exprs: main_exprs as u32,
                         single_levels,
-                        needed_in,
-                        raw_names,
-                        overflow_name_bytes,
                     },
-                    names: resolved_names,
+                    names: ctx_names,
                     levels: fb_levels,
                     blocks: SuszProofContext::sorted_blocks(err_blocks_map),
+                    total_proof_exprs: total_proof_usize,
                 });
                 kernel.set_susz_context(ctx);
             }
@@ -4694,6 +4862,7 @@ fn check_susz_fast_inner(
                     names: resolved_names,
                     levels: fb_levels,
                     blocks: SuszProofContext::sorted_blocks(err_blocks_map),
+                    total_proof_exprs: total_proof_usize,
                 });
                 kernel.set_susz_context(ctx);
             }
@@ -4704,6 +4873,7 @@ fn check_susz_fast_inner(
         drop(decls);
         drop(lp_pool);
         drop(block_root_for_decl);
+        kernel.set_referenced_names(ref_bits.into_iter().map(|a| a.into_inner()).collect());
         let tasks = kernel.take_tasks();
         if let Some(failure) = crate::scheduler::check_parallel(kernel, tasks, threads) {
             return Err(failure);
@@ -4843,13 +5013,13 @@ impl SuszVisit<'_> {
         let num_params = to_usize(ty.num_params)?;
         let num_indices = to_usize(ty.num_indices)?;
         let (type_name, type_params, type_expr) = self.head(&ty.head);
-        if ty.is_unsafe || self.resolve_names(ty.all) != [type_name] {
+        if self.resolve_names(ty.all) != [type_name] {
             return Err(invalid("invalid enumeration metadata"));
         }
         let mut constructors = Vec::with_capacity(ind.ctors.len());
         for (i, ctor) in ind.ctors.iter().enumerate() {
             let (ctor_name, ctor_params, ctor_ty) = self.head(&ctor.head);
-            if ctor.is_unsafe
+            if ctor.is_unsafe != ty.is_unsafe
                 || to_usize(ctor.num_params)? != num_params
                 || to_usize(ctor.cidx)? != i
                 || self.names[ctor.induct as usize] != type_name
@@ -4858,9 +5028,6 @@ impl SuszVisit<'_> {
                 return Err(invalid("invalid enumeration constructor metadata"));
             }
             let fields = to_usize(ctor.num_fields)?;
-            if fields > 512 {
-                return Err(invalid("unsupported: more than 512 constructor fields"));
-            }
             constructors.push((ctor_name, ctor_ty, fields));
         }
         if self
@@ -4873,7 +5040,7 @@ impl SuszVisit<'_> {
         let mut recursors = Vec::with_capacity(ind.recs.len());
         for rec in &ind.recs {
             let (rec_name, rec_params, rec_ty) = self.head(&rec.head);
-            if rec.is_unsafe
+            if rec.is_unsafe != ty.is_unsafe
                 || to_usize(rec.num_params)? != num_params
                 || to_usize(rec.num_indices)? != num_indices
                 || rec.num_motives != 1
@@ -4895,6 +5062,7 @@ impl SuszVisit<'_> {
                 params: rec_params,
                 ty: rec_ty,
                 k: rec.k,
+                num_minors: None,
                 rules,
             });
         }
@@ -4906,6 +5074,8 @@ impl SuszVisit<'_> {
             ty: type_expr,
             constructors,
             recursors,
+            flags: map_susz_flags(ty.flags),
+            is_unsafe: ty.is_unsafe,
         })
     }
 
@@ -4918,11 +5088,12 @@ impl SuszVisit<'_> {
             .iter()
             .map(|ty| self.names[ty.head.name as usize])
             .collect();
+        let block_unsafe = ind.types.first().is_some_and(|ty| ty.is_unsafe);
         let mut block = Vec::with_capacity(ind.types.len());
         let mut total = 0usize;
         for ty in &ind.types {
             let (type_name, type_params, type_expr) = self.head(&ty.head);
-            if ty.is_unsafe || self.resolve_names(ty.all) != members {
+            if ty.is_unsafe != block_unsafe || self.resolve_names(ty.all) != members {
                 return Err(invalid("invalid inductive block membership"));
             }
             let num_params = to_usize(ty.num_params)?;
@@ -4932,7 +5103,7 @@ impl SuszVisit<'_> {
                     continue;
                 }
                 let (ctor_name, ctor_params, ctor_ty) = self.head(&ctor.head);
-                if ctor.is_unsafe
+                if ctor.is_unsafe != block_unsafe
                     || to_usize(ctor.num_params)? != num_params
                     || to_usize(ctor.cidx)? != constructors.len()
                     || ctor_params != type_params
@@ -4958,6 +5129,8 @@ impl SuszVisit<'_> {
                     num_indices: to_usize(ty.num_indices)?,
                     constructors,
                     recursors: Vec::new(),
+                    flags: map_susz_flags(ty.flags),
+                    is_unsafe: block_unsafe,
                 },
                 to_usize(ty.num_nested)?,
             ));
@@ -4968,7 +5141,7 @@ impl SuszVisit<'_> {
         let mut recursors = Vec::with_capacity(ind.recs.len());
         for rec in &ind.recs {
             let (rec_name, rec_params, rec_ty) = self.head(&rec.head);
-            if rec.is_unsafe
+            if rec.is_unsafe != block_unsafe
                 || self.resolve_names(rec.all) != members
                 || to_usize(rec.num_motives)? != ind.recs.len()
                 || to_usize(rec.num_params)? != block[0].0.num_params
@@ -4988,6 +5161,7 @@ impl SuszVisit<'_> {
                 params: rec_params,
                 ty: rec_ty,
                 k: rec.k,
+                num_minors: None,
                 rules,
             });
         }
@@ -5102,19 +5276,14 @@ pub(crate) fn check_susz(
     skip_checks: bool,
 ) -> Result<usize> {
     let file = File::open(&bytes[..]).map_err(susz_failure)?;
+    kernel.set_format_v32(file.section(susz::format::SEC_FLAGS).is_some());
 
     let main_exprs = file.counts[2] as usize;
-    let unindexed_override = std::env::var("AITP_UNINDEXED_ARENA").ok();
-    let use_unindexed = match unindexed_override.as_deref() {
-        Some("1") => true,
-        Some("0") => false,
-        _ => main_exprs >= 250_000
-            || crate::scheduler::unindexed_by_default(threads, main_exprs >= 250_000, skip_checks),
-    };
-    let force_lazy_blocks = std::env::var("AITP_SUSZ_LAZY_BLOCKS").is_ok_and(|v| v == "1");
+    let use_unindexed = main_exprs >= 250_000
+        || crate::scheduler::unindexed_by_default(threads, main_exprs >= 250_000, skip_checks);
     let defer = threads > 1 || use_unindexed || skip_checks;
 
-    if use_unindexed && defer && !force_lazy_blocks {
+    if use_unindexed && defer {
         // SAFETY: `File<'a>` borrows `&bytes[..]` only inside `check_susz_fast`,
         // which drops `file` before `bytes` is moved or dropped.
         let file_detached: File<'static> = unsafe { std::mem::transmute(file) };
@@ -5123,9 +5292,7 @@ pub(crate) fn check_susz(
 
     if use_unindexed {
         kernel.disable_arena_index();
-    } else if main_exprs >= 64
-        && std::env::var("AITP_PRESIZE").map_or(true, |value| value != "0")
-    {
+    } else if main_exprs >= 64 {
         kernel.reserve_nodes(main_exprs);
     }
     if defer {
@@ -5185,6 +5352,7 @@ pub(crate) fn check_susz(
                         names,
                         levels,
                         blocks: SuszProofContext::sorted_blocks(blocks),
+                        total_proof_exprs: 0,
                     });
                     kernel.set_susz_context(ctx);
                 }
@@ -5227,6 +5395,7 @@ pub(crate) fn check_susz(
                             names,
                             levels,
                             blocks: SuszProofContext::sorted_blocks(blocks),
+                            total_proof_exprs: 0,
                         });
                         kernel.set_susz_context(ctx);
                     }

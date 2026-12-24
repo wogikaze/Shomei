@@ -7,10 +7,10 @@ use crate::{
     error::{Error, Result},
     kernel::{
         Kernel,
-        inductive::{SimpleInductive, SimpleRecursor},
+        inductive::{InductiveFlags, SimpleInductive, SimpleRecursor},
     },
 };
-use serde_json::Value;
+use crate::reader::json::Value;
 use std::collections::HashMap;
 
 /// Values by export index. lean4export numbers records consecutively, so a
@@ -344,6 +344,7 @@ pub(crate) struct Export {
     names: NameTable,
     levels: Table<Univ>,
     exprs: ExprTable,
+    format_v32: bool,
     /// Reusable scratch buffers for zero-allocation fast-path loading.
     u64_buf: Vec<u64>,
     level_buf: Vec<Univ>,
@@ -421,14 +422,21 @@ impl Export {
         self.levels.reserve((est_exprs / 64).max(32));
     }
 
+    pub(crate) fn is_format_v32(&self) -> bool {
+        self.format_v32
+    }
+
     pub(crate) fn new(meta: &Value, identity_exprs: bool) -> Result<Self> {
-        if !matches!(meta["format"]["version"].as_str(), Some("3.1.0" | "3.2.0")) {
-            return Err(invalid("unsupported: lean4export version"));
-        }
+        let format_v32 = match meta["format"]["version"].as_str() {
+            Some("3.1.0") => false,
+            Some("3.2.0") => true,
+            _ => return Err(invalid("unsupported: lean4export version")),
+        };
         Ok(Self {
             names: NameTable::new(),
             levels: Table::with(0, Univ::ZERO),
             exprs: ExprTable::new(identity_exprs),
+            format_v32,
             u64_buf: Vec::with_capacity(8),
             level_buf: Vec::with_capacity(8),
             param_buf: Vec::with_capacity(8),
@@ -575,11 +583,12 @@ impl Export {
                         ty,
                         val,
                         lp_meta,
-                        height,
+                        height_meta,
                     } => {
-                        let lp_off = lp_meta & 0x00FF_FFFF;
-                        let lp_len = (lp_meta >> 24) & 0x3F;
-                        let safety = (lp_meta >> 30) as u8;
+                        let lp_off = lp_meta & 0x000F_FFFF;
+                        let lp_len = lp_meta >> 20;
+                        let safety = (height_meta >> 30) as u8;
+                        let raw_h = height_meta & 0x3FFF_FFFF;
                         let name = self.names.resolve(name as usize)?;
                         let ty = self.exprs.get(ty as usize)?;
                         let val = self.exprs.get(val as usize)?;
@@ -597,7 +606,7 @@ impl Export {
                         if let Err(err) = res {
                             return Some(Err(err));
                         }
-                        let height = if height == u32::MAX { u64::MAX } else { u64::from(height) };
+                        let height = if raw_h == 0x3FFF_FFFF { u64::MAX } else { u64::from(raw_h) };
                         kernel.set_height(name, height);
                         return Some(Ok(true));
                     }
@@ -707,6 +716,10 @@ impl Export {
             ScannedExpr::Str(off, len) => {
                 Node::String(crate::arena::lit::StrLit::new(slice_str(off, len)))
             }
+            ScannedExpr::ByteArray(off, len) => {
+                let lit = crate::arena::lit::ByteArrayLit::from_hex(slice_str(off, len))?;
+                Node::ByteArray(lit)
+            }
         };
         let term = kernel.intern(node);
         if self.exprs.put(id, term).is_err() {
@@ -781,6 +794,14 @@ impl Export {
                     data.as_str()
                         .ok_or_else(|| invalid("expected string literal"))?,
                 )),
+                "byteArrayVal" => {
+                    let hex = data
+                        .as_str()
+                        .ok_or_else(|| invalid("expected byte array hex string"))?;
+                    let lit = crate::arena::lit::ByteArrayLit::from_hex(hex)
+                        .ok_or_else(|| invalid("invalid byte array hex literal"))?;
+                    Node::ByteArray(lit)
+                }
                 "sort" => Node::Sort(lookup(&self.levels, data)?),
                 "const" => {
                     let us = indices(&self.levels, &data["us"])?;
@@ -849,6 +870,18 @@ impl Export {
                     return Ok(true);
                 }
                 "axiom" | "def" | "thm" | "opaque" => {
+                    // Like Lean's reader of this format; that of 3.1 took no
+                    // notice of other keys.
+                    if self.format_v32
+                        && tag == "axiom"
+                        && let Some((key, _)) = data.as_object().and_then(|data| {
+                            data.iter().find(|(key, _)| {
+                                !["name", "levelParams", "type", "isUnsafe"].contains(&key.as_str())
+                            })
+                        })
+                    {
+                        return Err(invalid(format!("unknown key `{key}` in an axiom")));
+                    }
                     let value = if tag == "axiom" {
                         None
                     } else {
@@ -915,6 +948,24 @@ fn resolve_names_val(
         .collect()
 }
 
+fn parse_inductive_flags(ty: &Value, format_v32: bool) -> Result<Option<InductiveFlags>> {
+    if !format_v32 {
+        return Ok(None);
+    }
+    let bool_field = |key: &str| {
+        ty[key]
+            .as_bool()
+            .ok_or_else(|| invalid(format!("missing or invalid inductive flag {key}")))
+    };
+    Ok(Some(InductiveFlags {
+        is_impredicative: bool_field("isImpredicative")?,
+        is_k: bool_field("isK")?,
+        has_projections: bool_field("hasProjections")?,
+        has_eta: bool_field("hasEta")?,
+        has_large_elim: bool_field("hasLargeElim")?,
+    }))
+}
+
 pub(crate) fn apply_inductive_value(
     kernel: &mut Kernel,
     data: &Value,
@@ -938,14 +989,15 @@ pub(crate) fn apply_inductive_value(
     let num_indices = index(&ty["numIndices"])?;
     let type_name = resolve_name_val(&ty["name"], resolve_name)?;
     let type_params = resolve_names_val(&ty["levelParams"], resolve_name)?;
-    if ty["isUnsafe"].as_bool() != Some(false)
-        || resolve_names_val(&ty["all"], resolve_name)? != [type_name]
-    {
+    let is_unsafe = ty["isUnsafe"]
+        .as_bool()
+        .ok_or_else(|| invalid("invalid enumeration safety flag"))?;
+    if resolve_names_val(&ty["all"], resolve_name)? != [type_name] {
         return Err(invalid("invalid enumeration metadata"));
     }
     let mut constructors = Vec::new();
     for (i, ctor) in ctors.iter().enumerate() {
-        if ctor["isUnsafe"].as_bool() != Some(false)
+        if ctor["isUnsafe"].as_bool() != Some(is_unsafe)
             || index(&ctor["numParams"])? != num_params
             || index(&ctor["cidx"])? != i
             || resolve_name_val(&ctor["induct"], resolve_name)? != type_name
@@ -954,9 +1006,6 @@ pub(crate) fn apply_inductive_value(
             return Err(invalid("invalid enumeration constructor metadata"));
         }
         let fields = index(&ctor["numFields"])?;
-        if fields > 512 {
-            return Err(invalid("unsupported: more than 512 constructor fields"));
-        }
         constructors.push((
             resolve_name_val(&ctor["name"], resolve_name)?,
             get_expr(&ctor["type"])?,
@@ -971,7 +1020,7 @@ pub(crate) fn apply_inductive_value(
     }
     let mut recursors = Vec::new();
     for rec in array(data, "recs")? {
-        if rec["isUnsafe"].as_bool() != Some(false)
+        if rec["isUnsafe"].as_bool() != Some(is_unsafe)
             || index(&rec["numParams"])? != num_params
             || index(&rec["numIndices"])? != num_indices
             || rec["numMotives"].as_u64() != Some(1)
@@ -995,9 +1044,11 @@ pub(crate) fn apply_inductive_value(
             k: rec["k"]
                 .as_bool()
                 .ok_or_else(|| invalid("invalid enumeration recursor K flag"))?,
+            num_minors: Some(ctors.len()),
             rules,
         });
     }
+    let flags = parse_inductive_flags(ty, kernel.is_format_v32())?;
     kernel.add_simple_inductive(SimpleInductive {
         name: type_name,
         num_params,
@@ -1006,6 +1057,8 @@ pub(crate) fn apply_inductive_value(
         ty: get_expr(&ty["type"])?,
         constructors,
         recursors,
+        flags,
+        is_unsafe,
     })
 }
 
@@ -1028,11 +1081,15 @@ fn apply_grouped_inductive_value(
     for ty in types {
         members.push(resolve_name_val(&ty["name"], resolve_name)?);
     }
+    let block_unsafe = types
+        .first()
+        .and_then(|ty| ty["isUnsafe"].as_bool())
+        .ok_or_else(|| invalid("invalid inductive block safety flag"))?;
     let mut block = Vec::new();
     let mut total = 0;
     for ty in types {
         let type_name = resolve_name_val(&ty["name"], resolve_name)?;
-        if ty["isUnsafe"].as_bool() != Some(false)
+        if ty["isUnsafe"].as_bool() != Some(block_unsafe)
             || resolve_names_val(&ty["all"], resolve_name)? != members
         {
             return Err(invalid("invalid inductive block membership"));
@@ -1044,7 +1101,7 @@ fn apply_grouped_inductive_value(
             if resolve_name_val(&ctor["induct"], resolve_name)? != type_name {
                 continue;
             }
-            if ctor["isUnsafe"].as_bool() != Some(false)
+            if ctor["isUnsafe"].as_bool() != Some(block_unsafe)
                 || index(&ctor["numParams"])? != num_params
                 || index(&ctor["cidx"])? != constructors.len()
                 || resolve_names_val(&ctor["levelParams"], resolve_name)? != type_params
@@ -1065,6 +1122,7 @@ fn apply_grouped_inductive_value(
             return Err(invalid("invalid grouped constructor membership"));
         }
         total += constructors.len();
+        let flags = parse_inductive_flags(ty, kernel.is_format_v32())?;
         block.push((
             SimpleInductive {
                 name: type_name,
@@ -1074,6 +1132,8 @@ fn apply_grouped_inductive_value(
                 num_indices: index(&ty["numIndices"])?,
                 constructors,
                 recursors: Vec::new(),
+                flags,
+                is_unsafe: block_unsafe,
             },
             index(&ty["numNested"])?,
         ));
@@ -1083,7 +1143,7 @@ fn apply_grouped_inductive_value(
     }
     let mut recursors = Vec::new();
     for rec in recs {
-        if rec["isUnsafe"].as_bool() != Some(false)
+        if rec["isUnsafe"].as_bool() != Some(block_unsafe)
             || resolve_names_val(&rec["all"], resolve_name)? != members
             || index(&rec["numMotives"])? != recs.len()
             || index(&rec["numParams"])? != block[0].0.num_params
@@ -1108,15 +1168,22 @@ fn apply_grouped_inductive_value(
             k: rec["k"]
                 .as_bool()
                 .ok_or_else(|| invalid("invalid grouped recursor K flag"))?,
+            num_minors: Some(index(&rec["numMinors"])?),
             rules,
         });
     }
-    let total_rules = recursors.iter().map(|rec| rec.rules.len()).sum::<usize>();
-    if recs
-        .iter()
-        .any(|rec| rec["numMinors"].as_u64() != Some(total_rules as u64))
-    {
-        return Err(invalid("invalid grouped recursor minor count"));
+    let has_large_elim = block
+        .first()
+        .and_then(|(d, _)| d.flags)
+        .map_or(true, |f| f.has_large_elim);
+    if has_large_elim {
+        let total_rules = recursors.iter().map(|rec| rec.rules.len()).sum::<usize>();
+        if recs
+            .iter()
+            .any(|rec| rec["numMinors"].as_u64() != Some(total_rules as u64))
+        {
+            return Err(invalid("invalid grouped recursor minor count"));
+        }
     }
     kernel.check_inductive_block(block, recursors)
 }
@@ -1143,13 +1210,14 @@ pub(crate) enum ScannedDecl {
         lp_off: u32,
         lp_len: u16,
     },
-    /// `lp_meta = (safety << 30) | (lp_len << 24) | lp_off`; `height == u32::MAX` means `abbrev`.
+    /// `lp_meta = (lp_len << 20) | lp_off` (up to 4095 level params, 1M pool offset);
+    /// `height_meta = (safety << 30) | height` (`0x3FFF_FFFF` means `abbrev`).
     Def {
         name: u32,
         ty: u32,
         val: u32,
         lp_meta: u32,
-        height: u32,
+        height_meta: u32,
     },
     Axiom {
         name: u32,
@@ -1207,6 +1275,8 @@ pub(crate) enum ScannedExpr {
     Nat(u32, u32),
     /// Byte `(offset, len)` inside the record line (validated UTF-8).
     Str(u32, u32),
+    /// Byte `(offset, len)` inside the record line (lowercase hex).
+    ByteArray(u32, u32),
 }
 
 const _: () = assert!(!std::mem::needs_drop::<Scanned>());
@@ -1337,23 +1407,25 @@ fn scan_decl(
             if (seen & REQ) != REQ || (seen & !ALLOWED) != 0 {
                 return None;
             }
-            if lp_off >= (1 << 24) || lp_len >= 64 || safety >= 4 {
+            if lp_off >= (1 << 20) || lp_len >= (1 << 12) || safety >= 4 {
                 return None;
             }
-            let h32 = if height == u64::MAX {
-                u32::MAX
-            } else if height < u64::from(u32::MAX) {
+            const ABBREV_H30: u32 = 0x3FFF_FFFF;
+            let h30 = if height == u64::MAX {
+                ABBREV_H30
+            } else if height < u64::from(ABBREV_H30) {
                 height as u32
             } else {
                 return None;
             };
-            let lp_meta = lp_off | (lp_len << 24) | (u32::from(safety) << 30);
+            let lp_meta = lp_off | (lp_len << 20);
+            let height_meta = h30 | (u32::from(safety) << 30);
             Some(ScannedDecl::Def {
                 name,
                 ty,
                 val,
                 lp_meta,
-                height: h32,
+                height_meta,
             })
         }
         b"axiom" => {
@@ -1767,6 +1839,10 @@ fn scan_general(line: &[u8], u64_pool: &mut Vec<u64>) -> Option<Scanned> {
             b"strVal" => {
                 let (off, len) = span_of(s.string()?)?;
                 Some((b"ie", Payload::Expr(ScannedExpr::Str(off, len))))
+            }
+            b"byteArrayVal" => {
+                let (off, len) = span_of(s.string()?)?;
+                Some((b"ie", Payload::Expr(ScannedExpr::ByteArray(off, len))))
             }
             b"str" => {
                 s.eat(b'{')?;

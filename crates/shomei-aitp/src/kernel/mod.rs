@@ -140,6 +140,7 @@ impl FastConst {
 pub struct Seed {
     /// Per-worker soft value limit for the hash-consed heap.
     heap_limit: u32,
+    open_limit: u32,
     arena: Arc<Arena>,
     tables: crate::arena::SharedTables,
     env_len: usize,
@@ -149,11 +150,14 @@ pub struct Seed {
     ctor_structures: Arc<HashMap<Name, (Name, usize, usize)>>,
     recursors: Arc<HashMap<Name, recursor::Recursor>>,
     inductives: Arc<HashSet<Name>>,
+    inductive_infos: Arc<HashMap<Name, inductive::InductiveInfo>>,
     quotients: Arc<HashSet<Name>>,
     proof_fields: Arc<HashMap<Name, Vec<bool>>>,
     unsafe_constants: Arc<HashSet<Name>>,
     partial_constants: Arc<HashSet<Name>>,
     canonical_nat: bool,
+    verified_nat_ops: u32,
+    format_v32: bool,
     fuel_limit: Option<usize>,
     susz_ctx: Option<Arc<crate::reader::susz::SuszProofContext>>,
     ndjson_ctx: Option<Arc<crate::reader::ndjson_blocks::NdjsonProofContext>>,
@@ -167,7 +171,7 @@ impl Seed {
 
     /// See [`Arena::fill_base_metas_range`].
     pub(crate) fn fill_arena_metas_range(&self, start: usize, end: usize) {
-        self.arena.fill_base_metas_range(start, end);
+        self.arena.fill_proof_metas(start, end);
     }
 
     pub(crate) fn arena_nodes(&self) -> usize {
@@ -176,6 +180,15 @@ impl Seed {
 
     pub(crate) fn evict_start_ie(&self) -> usize {
         self.arena.evict_start_ie()
+    }
+
+    pub(crate) fn arena_is_file_backed(&self) -> bool {
+        self.arena.is_file_backed()
+    }
+
+    /// Drop the text of names that was read lately.
+    pub(crate) fn evict_name_text(&self) {
+        self.tables.names.evict_text();
     }
 
     /// Evict completed expression nodes (when file-backed) and lazily-
@@ -248,43 +261,30 @@ impl Task {
             TaskKind::SimpleInductive(s) => idx(s.ty),
         }
     }
+}
 
-    /// Prefix covering up to the first two encoded namespace components
-    /// (`s<len>:<part>` / `n<num>:`) for namespace-locality task grouping.
-    pub(crate) fn namespace_key(&self) -> &'static str {
-        let s = self.name.as_str();
-        let bytes = s.as_bytes();
-        let mut i = 0usize;
-        let mut comps = 0usize;
-        while i < bytes.len() && comps < 2 {
-            match bytes[i] {
-                b's' => {
-                    i += 1;
-                    let mut len = 0usize;
-                    while i < bytes.len() && bytes[i].is_ascii_digit() {
-                        len = len * 10 + usize::from(bytes[i] - b'0');
-                        i += 1;
-                    }
-                    if i < bytes.len() && bytes[i] == b':' {
-                        i += 1;
-                    }
-                    i = (i + len).min(bytes.len());
-                    comps += 1;
-                }
-                b'n' => {
-                    i += 1;
-                    while i < bytes.len() && bytes[i].is_ascii_digit() {
-                        i += 1;
-                    }
-                    if i < bytes.len() && bytes[i] == b':' {
-                        i += 1;
-                    }
-                    comps += 1;
-                }
-                _ => break,
-            }
+/// The universe parameters in scope: a few names, looked through one by one,
+/// or many, kept in order.
+#[derive(Default)]
+struct ParamSet(Vec<Name>);
+
+impl ParamSet {
+    const FEW: usize = 16;
+
+    fn set(&mut self, params: &[Name]) {
+        self.0.clear();
+        self.0.extend_from_slice(params);
+        if params.len() > Self::FEW {
+            self.0.sort_unstable_by_key(|name| name.raw());
         }
-        &s[..i]
+    }
+
+    fn contains(&self, name: Name) -> bool {
+        if self.0.len() > Self::FEW {
+            self.0.binary_search_by_key(&name.raw(), |name| name.raw()).is_ok()
+        } else {
+            self.0.contains(&name)
+        }
     }
 }
 
@@ -300,15 +300,22 @@ pub struct Kernel {
     fast_consts: Option<Arc<[FastConst]>>,
     delta_fast: HashMap<u32, FastConst>,
     local_fast: Vec<FastConst>,
-    params: HashSet<Name>,
+    params: ParamSet,
     fuel: usize,
     erase_decidable: bool,
     erased_whnf_cache: HashMap<ExprId, ExprId>,
     erased_cheap_cache: HashMap<ExprId, ExprId>,
     canonical_nat: bool,
+    /// Bitmask of `NatOp` variants (bits 0..14) and `ByteArray`/`UInt8`
+    /// built-ins (bits 16..18) whose definitions have been verified against
+    /// Lean's defining equations before enabling native reduction.
+    verified_nat_ops: u32,
     native_cache: HashMap<ExprId, ExprId>,
     fuel_limit: Option<usize>,
     locals: Vec<(ExprId, Option<ExprId>)>,
+    /// The limit the hash-consed checker ran into in this declaration: if it
+    /// stops, the declaration is not decided.
+    limit_hit: Option<Error>,
     /// Whether every local in a term is `let`-bound to a value whose locals
     /// are too (see `locals_let_bound`).
     let_bound_cache: HashMap<ExprId, bool>,
@@ -418,6 +425,8 @@ pub struct Kernel {
     /// Reusable scratch buffers for `mentions` DAG traversals (avoids per-field allocs).
     mentions_stack: Vec<ExprId>,
     mentions_seen: HashSet<ExprId>,
+    /// Empty between rewrites; kept for its memory.
+    rewrite_cache: HashMap<(ExprId, usize), ExprId>,
     /// Set while a closed native operation evaluates its operands.
     evaluating_operands: bool,
     eval_constructors: HashMap<Name, Option<(usize, usize, bool)>>,
@@ -434,9 +443,19 @@ pub struct Kernel {
     ctor_structures: Arc<HashMap<Name, (Name, usize, usize)>>,
     recursors: Arc<HashMap<Name, recursor::Recursor>>,
     inductives: Arc<HashSet<Name>>,
+    inductive_infos: Arc<HashMap<Name, inductive::InductiveInfo>>,
+    /// Export format 3.2.0 (Lean 4.38+ kernel logic renovation).
+    format_v32: bool,
 }
 
 impl Kernel {
+    pub(crate) fn set_format_v32(&mut self, v32: bool) {
+        self.format_v32 = v32;
+    }
+
+    pub(crate) fn is_format_v32(&self) -> bool {
+        self.format_v32
+    }
     pub fn add(&mut self, decl: Declaration) -> Result<()> {
         let (name, params, ty, value, unfold, theorem) = match decl {
             Declaration::Axiom { name, params, ty } => (name, params, ty, None, false, false),
@@ -551,14 +570,14 @@ impl Kernel {
         let params = params.into();
         self.check_new_name(name, &params)?;
         if self.trusted || skip_checks() {
-            self.params = params.iter().cloned().collect();
+            self.params.set(&params);
             self.refuel();
         } else {
             #[cfg(feature = "attribution")]
             let span = crate::attribution::begin(self.line, name.as_str(),
                 if theorem { "thm" } else if unfold { "def" } else if value.is_some() { "opaque" }
                 else { "axiom" }, "inline", self);
-            let result = self.check_constant(name, &params, ty, value, theorem);
+            let result = self.check_constant(name, params, ty, value, theorem);
             #[cfg(feature = "attribution")]
             if let Some(span) = span {
                 span.finish(if result.is_ok() { "ok" } else { "error" }, self.checkpoint(), || self.profile_tables());
@@ -736,6 +755,17 @@ impl Kernel {
             prop_arity: 0,
             proof_class: 0,
         };
+        if check_native
+            && native_op.is_none()
+            && let Some(op) = self.native_signature_ok(&name)
+            && self.hc_verify_nat_op(name, op)
+        {
+            self.verified_nat_ops |= 1u32 << (op as u8);
+            self.local_fast[idx].native_op = Some(op);
+            self.local_fast[idx].flags |= FLAG_NATIVE;
+        } else if check_native {
+            self.maybe_verify_builtin(name);
+        }
         if unfold {
             self.deferred_fast_defs.push(name);
         }
@@ -764,7 +794,10 @@ impl Kernel {
         }
         let evict_start = self.arena.evict_start_ie();
         let defs = std::mem::take(&mut self.deferred_fast_defs);
-        for name in defs {
+        for (n, name) in defs.into_iter().enumerate() {
+            if n % 64 == 0 {
+                self.arena.trim_nodes();
+            }
             let idx = name.raw() as usize;
             let Some(val) = self.local_fast.get(idx).and_then(|fc| fc.value) else {
                 continue;
@@ -1075,7 +1108,7 @@ impl Kernel {
     fn check_constant(
         &mut self,
         name: Name,
-        params: &[Name],
+        params: Params,
         ty: ExprId,
         value: Option<ExprId>,
         theorem: bool,
@@ -1083,10 +1116,20 @@ impl Kernel {
         #[cfg(feature = "profile")]
         let decl_start = crate::profiler::is_enabled().then(std::time::Instant::now);
         crate::profile_span!("check_decl");
-        self.params.clear();
-        self.params.extend(params.iter().copied());
+        self.params.set(&params);
         self.refuel();
         reset(&mut self.refuted_closed);
+        self.limit_hit = None;
+        // A declaration without universe parameters can name none.
+        if params.is_empty()
+            && (self.arena.has_univ_param(ty)
+                || value.is_some_and(|value| self.arena.has_univ_param(value)))
+        {
+            return Err(Error::kinded(
+                ErrKind::UndeclaredUniverseParameter,
+                format!("undeclared universe parameter in {}", name.as_str()),
+            ));
+        }
         // The hash-consed checker decides all constant declarations
         // (safe, unsafe, and partial) without fallback.
         let accepted = self.hc_check(name, params, ty, value, theorem);
@@ -1096,6 +1139,8 @@ impl Kernel {
         }
         if accepted {
             Ok(())
+        } else if let Some(limit) = self.limit_hit.take() {
+            Err(limit)
         } else {
             Err(Error::kinded(
                 ErrKind::TypeMismatch,
@@ -1175,6 +1220,7 @@ impl Kernel {
             if let Some(slot) = self.local_fast.get_mut(idx) {
                 *slot = FastConst::EMPTY;
             }
+            self.delta_fast.remove(&(idx as u32));
             return;
         };
         let mut flags = 0u8;
@@ -1193,9 +1239,9 @@ impl Kernel {
         if !self.quotients.is_empty() && self.quotients.contains(&name) {
             flags |= FLAG_QUOTIENT;
         }
-        // From the declaration itself: a kernel layered over a seed looks
-        // constants up in the very table this entry is being made for.
-        let native_op = self.native_operation_of(&name, &constant);
+        // In a kernel layered over a seed the constant is found only once its
+        // entry is made: the operation is verified below then.
+        let native_op = self.native_operation(&name);
         if native_op.is_some() {
             flags |= FLAG_NATIVE;
         }
@@ -1293,30 +1339,7 @@ impl Kernel {
             }
             proof_class = pc;
         }
-        if self.fast_consts.is_some() {
-            self.delta_fast.insert(
-                idx as u32,
-                FastConst {
-                    height: self.heights.get(&name).unwrap_or(0),
-                    ty: Some(constant.ty),
-                    value: constant.value,
-                    order: constant.order,
-                    params: constant.params,
-                    flags,
-                    native_op,
-                    proj_arg,
-                    branch_arg,
-                    branch_arity,
-                    prop_arity,
-                    proof_class,
-                },
-            );
-            return;
-        }
-        if idx >= self.local_fast.len() {
-            self.local_fast.resize(idx + 1, FastConst::EMPTY);
-        }
-        self.local_fast[idx] = FastConst {
+        let entry = FastConst {
             height: self.heights.get(&name).unwrap_or(0),
             ty: Some(constant.ty),
             value: constant.value,
@@ -1330,6 +1353,64 @@ impl Kernel {
             prop_arity,
             proof_class,
         };
+        if self.fast_consts.is_some() {
+            self.delta_fast.insert(idx as u32, entry);
+        } else {
+            if idx >= self.local_fast.len() {
+                self.local_fast.resize(idx + 1, FastConst::EMPTY);
+            }
+            self.local_fast[idx] = entry;
+        }
+        if native_op.is_none()
+            && let Some(op) = self.native_signature_ok(&name)
+            && self.hc_verify_nat_op(name, op)
+        {
+            self.verified_nat_ops |= 1u32 << (op as u8);
+            let entry = if self.fast_consts.is_some() {
+                self.delta_fast.get_mut(&(idx as u32))
+            } else {
+                self.local_fast.get_mut(idx)
+            };
+            if let Some(entry) = entry {
+                entry.native_op = Some(op);
+                entry.flags |= FLAG_NATIVE;
+            }
+        } else {
+            self.maybe_verify_builtin(name);
+        }
+    }
+
+    /// Verify non-`NatOp` built-in shortcuts (`ByteArray.size`,
+    /// `ByteArray.getAsNat!`, `UInt8.ofNat`) against Lean's defining equations
+    /// before enabling fast reduction on them.
+    fn maybe_verify_builtin(&mut self, name: Name) {
+        match name.as_str() {
+            literal::BYTE_ARRAY_SIZE => {
+                if !self.has_verified_byte_array_size()
+                    && self.byte_array_size_signature_ok(&name)
+                    && self.hc_verify_byte_array_size(name)
+                {
+                    self.verified_nat_ops |= literal::VERIFIED_BYTE_ARRAY_SIZE;
+                }
+            }
+            literal::BYTE_ARRAY_GET_AS_NAT => {
+                if (self.verified_nat_ops & literal::VERIFIED_BYTE_ARRAY_GET_AS_NAT) == 0
+                    && self.byte_array_get_as_nat_signature_ok(&name)
+                    && self.hc_verify_byte_array_get_as_nat(name)
+                {
+                    self.verified_nat_ops |= literal::VERIFIED_BYTE_ARRAY_GET_AS_NAT;
+                }
+            }
+            literal::UINT8_OF_NAT => {
+                if (self.verified_nat_ops & literal::VERIFIED_UINT8_OF_NAT) == 0
+                    && self.uint8_of_nat_signature_ok(&name)
+                    && self.hc_verify_uint8_of_nat(name)
+                {
+                    self.verified_nat_ops |= literal::VERIFIED_UINT8_OF_NAT;
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Classify a safe constant's return sort and proof-irrelevance class from
@@ -1373,6 +1454,29 @@ impl Kernel {
         domains: &[ExprId; 32],
         order: u32,
     ) -> u8 {
+        match Self::classify_return_split(arena, table, cur, arity, domains, order) {
+            Ok(class) => class,
+            Err((u, class)) => {
+                if hc::univ_nonzero(u) {
+                    class
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
+    /// [`Self::classify_return_expr`] without reading the level table (which
+    /// is thread-local): `Err((u, class))` means `class` if `u` is nonzero,
+    /// else 0.
+    fn classify_return_split(
+        arena: &Arena,
+        table: &[FastConst],
+        cur: ExprId,
+        arity: usize,
+        domains: &[ExprId; 32],
+        order: u32,
+    ) -> std::result::Result<u8, (crate::arena::level::Univ, u8)> {
         if let Node::Bvar(j) = arena.get(cur) {
             if j < arity {
                 let bind_idx = arity - 1 - j;
@@ -1380,14 +1484,14 @@ impl Kernel {
                     && let Node::Sort(u) = arena.get(domains[bind_idx])
                 {
                     if u.is_zero() {
-                        return PROOF_CLASS_PROOF_ALWAYS;
+                        return Ok(PROOF_CLASS_PROOF_ALWAYS);
                     }
-                    if hc::univ_nonzero(u) && arity <= 252 {
-                        return (arity + 1) as u8;
+                    if arity <= 252 {
+                        return Err((u, (arity + 1) as u8));
                     }
                 }
             }
-            return 0;
+            return Ok(0);
         }
         let (head_e, m) = arena.application_shape(cur);
         if let Node::Const(head_name, _) = arena.get(head_e)
@@ -1400,16 +1504,16 @@ impl Kernel {
             && m + 1 == usize::from(hfc.prop_arity)
         {
             if (hfc.flags & FLAG_NEVER_PROP) == 0 {
-                return PROOF_CLASS_PROOF_ALWAYS;
+                return Ok(PROOF_CLASS_PROOF_ALWAYS);
             }
             if (hfc.flags & FLAG_INDUCTIVE) != 0 {
-                return PROOF_CLASS_NON_PROOF_ALWAYS;
+                return Ok(PROOF_CLASS_NON_PROOF_ALWAYS);
             }
             if arity <= 252 {
-                return (arity + 1) as u8;
+                return Ok((arity + 1) as u8);
             }
         }
-        0
+        Ok(0)
     }
 
     /// Populate `prop_arity`, `FLAG_NEVER_PROP`, and `proof_class` across all
@@ -1418,64 +1522,115 @@ impl Kernel {
     fn classify_fast_consts(&mut self) {
         let evict_start = self.arena.evict_start_ie();
         let len = self.local_fast.len();
-        // Pass 1: classify all type & Prop formers (`... -> Sort u`).
-        for idx in 0..len {
-            let fc = self.local_fast[idx];
-            let Some(ty) = fc.ty else { continue };
-            if (fc.flags & (FLAG_UNSAFE | FLAG_PARTIAL)) != 0 {
-                continue;
+        let threads = if len >= 1 << 16 {
+            std::thread::available_parallelism().map_or(1, |p| p.get()).min(8)
+        } else {
+            1
+        };
+        let per = len.div_ceil(threads).max(1);
+        let arena = &self.arena;
+        let skip = |fc: &FastConst| -> Option<ExprId> {
+            let ty = fc.ty?;
+            if (fc.flags & (FLAG_UNSAFE | FLAG_PARTIAL)) != 0
+                || (evict_start != 0 && (ty.raw() as usize) > evict_start)
+            {
+                return None;
             }
-            if evict_start != 0 && (ty.raw() as usize) > evict_start {
-                continue;
-            }
-            let mut cur = ty;
-            let mut arity = 0usize;
-            while let Some((_, b)) = self.arena.pi(cur) {
-                cur = b;
-                arity += 1;
-            }
-            if let Node::Sort(u) = self.arena.get(cur) {
-                let pa = if arity < 255 { (arity + 1) as u8 } else { 0 };
-                let entry = &mut self.local_fast[idx];
-                if u.is_zero() {
-                    entry.prop_arity = pa;
-                } else if hc::univ_nonzero(u) {
-                    entry.flags |= FLAG_NEVER_PROP;
-                    entry.prop_arity = pa;
+            Some(ty)
+        };
+        // Pass 1: classify all type & Prop formers (`... -> Sort u`). Each
+        // entry is read and written only by itself.
+        let pass1 = |base: usize, chunk: &mut [FastConst]| -> Vec<(usize, crate::arena::level::Univ, u8)> {
+            let mut pending = Vec::new();
+            for (off, entry) in chunk.iter_mut().enumerate() {
+                if off % 64 == 0 {
+                    arena.trim_nodes();
                 }
-                entry.proof_class = PROOF_CLASS_NON_PROOF_ALWAYS;
+                let Some(ty) = skip(entry) else { continue };
+                let mut cur = ty;
+                let mut arity = 0usize;
+                while let Some((_, b)) = arena.pi(cur) {
+                    cur = b;
+                    arity += 1;
+                }
+                if let Node::Sort(u) = arena.get(cur) {
+                    let pa = if arity < 255 { (arity + 1) as u8 } else { 0 };
+                    if u.is_zero() {
+                        entry.prop_arity = pa;
+                    } else {
+                        pending.push((base + off, u, pa));
+                    }
+                    entry.proof_class = PROOF_CLASS_NON_PROOF_ALWAYS;
+                }
+            }
+            pending
+        };
+        let pending: Vec<Vec<(usize, crate::arena::level::Univ, u8)>> = if threads <= 1 {
+            vec![pass1(0, &mut self.local_fast)]
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = self
+                    .local_fast
+                    .chunks_mut(per)
+                    .enumerate()
+                    .map(|(k, chunk)| scope.spawn(move || pass1(k * per, chunk)))
+                    .collect();
+                handles.into_iter().map(|h| h.join().expect("classify worker")).collect()
+            })
+        };
+        for (idx, u, pa) in pending.into_iter().flatten() {
+            if hc::univ_nonzero(u) {
+                let entry = &mut self.local_fast[idx];
+                entry.flags |= FLAG_NEVER_PROP;
+                entry.prop_arity = pa;
             }
         }
-        // Pass 2: classify value & proof constants from their return type head.
-        for idx in 0..len {
-            let fc = self.local_fast[idx];
-            if fc.proof_class != 0 || (fc.flags & (FLAG_UNSAFE | FLAG_PARTIAL)) != 0 {
-                continue;
-            }
-            let Some(ty) = fc.ty else { continue };
-            if evict_start != 0 && (ty.raw() as usize) > evict_start {
-                continue;
-            }
-            let mut cur = ty;
-            let mut arity = 0usize;
-            let mut domains = [ty; 32];
-            while let Some((d, b)) = self.arena.pi(cur) {
-                if arity < 32 {
-                    domains[arity] = d;
+        // Pass 2: classify value & proof constants from their return type
+        // head. It reads only what pass 1 wrote, so entries are independent.
+        let table = &self.local_fast;
+        let pass2 = |range: std::ops::Range<usize>| -> Vec<std::result::Result<u8, (crate::arena::level::Univ, u8)>> {
+            let mut out = vec![Ok(0u8); range.len()];
+            for (n, (slot, fc)) in out.iter_mut().zip(&table[range]).enumerate() {
+                if n % 64 == 0 {
+                    arena.trim_nodes();
                 }
-                cur = b;
-                arity += 1;
+                if fc.proof_class != 0 {
+                    continue;
+                }
+                let Some(ty) = skip(fc) else { continue };
+                let mut cur = ty;
+                let mut arity = 0usize;
+                let mut domains = [ty; 32];
+                while let Some((d, b)) = arena.pi(cur) {
+                    if arity < 32 {
+                        domains[arity] = d;
+                    }
+                    cur = b;
+                    arity += 1;
+                }
+                *slot = Self::classify_return_split(arena, table, cur, arity, &domains, fc.order);
             }
-            let pc = Self::classify_return_expr(
-                &self.arena,
-                &self.local_fast,
-                cur,
-                arity,
-                &domains,
-                fc.order,
-            );
+            out
+        };
+        let classes: Vec<Vec<std::result::Result<u8, (crate::arena::level::Univ, u8)>>> = if threads <= 1 {
+            vec![pass2(0..len)]
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..len)
+                    .step_by(per)
+                    .map(|lo| scope.spawn(move || pass2(lo..(lo + per).min(len))))
+                    .collect();
+                handles.into_iter().map(|h| h.join().expect("classify worker")).collect()
+            })
+        };
+        for (entry, class) in self.local_fast.iter_mut().zip(classes.into_iter().flatten()) {
+            let pc = match class {
+                Ok(pc) => pc,
+                Err((u, pc)) if hc::univ_nonzero(u) => pc,
+                Err(_) => 0,
+            };
             if pc != 0 {
-                self.local_fast[idx].proof_class = pc;
+                entry.proof_class = pc;
             }
         }
     }
@@ -1498,6 +1653,21 @@ impl Kernel {
             (fc.flags & FLAG_INDUCTIVE) != 0 && (fc.flags & FLAG_HAS_VALUE) == 0
         } else {
             false
+        }
+    }
+
+    /// Mark the names of an unsafe inductive (its type, constructors and
+    /// recursors) so that safe declarations may not refer to them.
+    pub(super) fn mark_unsafe_names(&mut self, names: impl IntoIterator<Item = Name>) {
+        let names: Vec<Name> = names.into_iter().collect();
+        {
+            let set = Arc::make_mut(&mut self.unsafe_constants);
+            for &name in &names {
+                set.insert(name);
+            }
+        }
+        for name in names {
+            self.sync_fast_const(name);
         }
     }
 
@@ -1687,7 +1857,7 @@ impl Kernel {
             let saved_params = std::mem::take(&mut self.params);
             let saved_session = self.session;
             self.session = false;
-            self.params.extend(constant.params.iter().copied());
+            self.params.set(&constant.params);
             let mut flags = Vec::with_capacity(fields_n);
             let mut ctx = parameters.to_vec();
             for &field in fields {
@@ -1715,7 +1885,7 @@ impl Kernel {
     ) -> Result<()> {
         self.add_lowered(*name, params, ty, None, false, false)?;
         if let Some(value) = value {
-            let result = self.check_constant(*name, &params, ty, Some(value), false);
+            let result = self.check_constant(*name, params, ty, Some(value), false);
             if result.is_err() {
                 Arc::make_mut(&mut self.env).remove(name);
                 self.sync_fast_const(*name);
@@ -1777,17 +1947,26 @@ impl Kernel {
     /// proof-only expressions into a file-backed evictable region `[p_aligned..)`
     /// before freezing the seed for parallel checking.
     pub(crate) fn compact_arena(&mut self, tasks: &mut [Task]) {
+        let min_nodes = crate::arena::interner::compact_min_nodes();
+        let total_exprs = self.arena.checkpoint()
+            + self.susz_ctx.as_ref().map_or(0, |c| c.total_proof_exprs());
+        // For huge lazy `.susz` inputs (>=80M MAIN nodes, e.g. flt / rh-alpoge),
+        // keeping the entire MAIN slab file-backed avoids pinning >1 GB of
+        // persistent nodes into non-evictable anonymous RAM and avoids extra
+        // re-faults on proof-only lemmas.
+        let susz_skip_compact = self.susz_ctx.as_ref().is_some_and(|c| {
+            !c.can_remap() || self.arena.checkpoint() >= 80_000_000
+        });
         if !self.arena.is_unindexed_base()
-            || self.arena.checkpoint() < crate::arena::interner::compact_min_nodes()
-            || self.susz_ctx.is_some()
+            || total_exprs < min_nodes
+            || self.arena.checkpoint() < min_nodes
+            || susz_skip_compact
             || self.ndjson_ctx.is_some()
-            || std::env::var("AITP_COMPACT_ARENA").is_ok_and(|v| v == "0")
         {
             self.referenced_names = None;
             self.long_edge_bits = None;
             return;
         }
-        let t0 = std::time::Instant::now();
         // Drop redundant loader maps before allocating the remap table to keep
         // peak RSS during compaction below the check budget.
         self.env_len = self.env.len();
@@ -1801,18 +1980,14 @@ impl Kernel {
             }
         };
         let mut roots: Vec<ExprId> = Vec::with_capacity(self.local_fast.len());
-        let mut kept_consts = 0usize;
-        let mut total_consts = 0usize;
         for (idx, fc) in self.local_fast.iter().enumerate() {
             if fc.ty.is_none() {
                 continue;
             }
-            total_consts += 1;
             let always = (fc.flags
                 & (FLAG_INDUCTIVE | FLAG_RECURSOR | FLAG_QUOTIENT | FLAG_NATIVE))
                 != 0;
             if always || is_ref(idx) {
-                kept_consts += 1;
                 if let Some(ty) = fc.ty {
                     roots.push(ty);
                 }
@@ -1873,7 +2048,11 @@ impl Kernel {
                         roots.push(*ty);
                     }
                 }
-                TaskKind::LazyTheorem(b) => roots.push(b.1),
+                TaskKind::LazyTheorem(b) => {
+                    if is_ref(task.name.raw() as usize) {
+                        roots.push(b.1);
+                    }
+                }
                 TaskKind::SimpleInductive(s) => {
                     roots.push(s.ty);
                     for &(_, cty, _) in &s.constructors {
@@ -1890,8 +2069,6 @@ impl Kernel {
         }
         drop(ref_bits);
         let pre_long_edges = self.long_edge_bits.take();
-        let old_n = self.arena.checkpoint();
-        let t_compact = std::time::Instant::now();
         let compact_res = std::thread::scope(|scope| {
             scope.spawn(move || {
                 drop(old_env);
@@ -1899,21 +2076,16 @@ impl Kernel {
             });
             self.arena.compact_persistent(&roots, pre_long_edges)
         });
-        let Some((remap, p, p_aligned, old_garbage)) = compact_res else {
+        let Some((remap, p, _p_aligned, old_garbage)) = compact_res else {
             return;
         };
-        let dt_compact = t_compact.elapsed().as_secs_f64();
-        let t_tables = std::time::Instant::now();
         drop(roots);
-        let (dt_tables, dt_metas) = std::thread::scope(|scope| {
+        std::thread::scope(|scope| {
             // `old_garbage` has already been evicted via `MADV_DONTNEED`, so
             // unmapping + closing its `O_TMPFILE` concurrently adds ~0 RSS and
             // hides the kernel teardown behind table remap and metadata fill.
             scope.spawn(move || drop(old_garbage));
-            let map = |e: ExprId| -> ExprId {
-                let idx = (e.raw() as usize) - 1;
-                ExprId::from_raw(remap[idx]).expect("remapped ExprId")
-            };
+            let map = |e: ExprId| -> ExprId { remap.map_id(e) };
             for fc in &mut self.local_fast {
                 if let Some(ty) = fc.ty.as_mut() {
                     *ty = map(*ty);
@@ -1958,46 +2130,21 @@ impl Kernel {
                 }
             }
             Arc::make_mut(&mut self.theorem_values).remap_all(map);
+            if let Some(ctx) = self.susz_ctx.as_mut() {
+                Arc::get_mut(ctx)
+                    .expect("unique susz_ctx before seed")
+                    .remap_main_exprs(&remap, self.arena.checkpoint() as u32);
+            }
             drop(remap);
-            let dt_tables = t_tables.elapsed().as_secs_f64();
-            let t_metas = std::time::Instant::now();
             self.arena.fill_base_metas_parallel(0, p);
-            (dt_tables, t_metas.elapsed().as_secs_f64())
         });
-        if std::env::var("AITP_LOAD_TIMING").is_ok_and(|v| v == "1") {
-            let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-            let vm = |k: &str| {
-                status
-                    .lines()
-                    .find(|l| l.starts_with(k))
-                    .unwrap_or("")
-                    .trim()
-                    .to_string()
-            };
-            eprintln!(
-                "[aitp compact] {:.3}s (cp={:.3}s tbl={:.3}s meta={:.3}s) kept_consts={}/{} persistent={}/{} ({:.1}%) p_aligned={} | {} | {} | {} | {}",
-                t0.elapsed().as_secs_f64(),
-                dt_compact,
-                dt_tables,
-                dt_metas,
-                kept_consts,
-                total_consts,
-                p,
-                old_n,
-                (p as f64) * 100.0 / (old_n.max(1) as f64),
-                p_aligned,
-                vm("VmRSS:"),
-                vm("VmHWM:"),
-                vm("RssAnon:"),
-                vm("RssFile:"),
-            );
-        }
     }
 
     /// Freeze everything read so far for checking deferred declarations on
     /// other threads: the arena and the name and level tables become shared
     /// bases (this kernel continues on layers over them).
     pub fn seed(&mut self, threads: usize) -> Seed {
+        self.arena.read_flat();
         self.finalize_fast_const_hints();
         self.classify_fast_consts();
         let mut arena = std::mem::take(&mut self.arena);
@@ -2005,7 +2152,7 @@ impl Kernel {
             arena.drop_index();
         }
         if arena.evict_start_ie() == 0 {
-            arena.evict_nodes_range(524_288, arena.checkpoint());
+            arena.evict_checked_range(524_288, arena.checkpoint());
         }
         let arena = Arc::new(arena);
         self.arena = Arena::overlay(arena.clone());
@@ -2022,31 +2169,13 @@ impl Kernel {
         self.env = Arc::default();
         self.heights = Arc::default();
         self.fast_consts = Some(fast_consts.clone());
-        if std::env::var("AITP_LOAD_TIMING").is_ok_and(|v| v == "1") {
-            let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-            let vm = |k: &str| {
-                status
-                    .lines()
-                    .find(|l| l.starts_with(k))
-                    .unwrap_or("")
-                    .trim()
-                    .to_string()
-            };
-            eprintln!(
-                "[aitp seed_mem] arena_nodes={} fast_consts={} env_len={} structs={} recs={} | {} | {} | {} | {}",
-                arena.checkpoint(),
-                fast_consts.len(),
-                env_len,
-                self.structures.len(),
-                self.recursors.len(),
-                vm("VmRSS:"),
-                vm("VmHWM:"),
-                vm("RssAnon:"),
-                vm("RssFile:"),
-            );
-        }
-        let heap_limit = hc::heap_limit_for(arena.checkpoint(), threads) as u32;
-        if self.susz_ctx.is_none() && self.ndjson_ctx.is_none() && arena.checkpoint() >= 1_000_000 {
+        let total_exprs = arena.checkpoint()
+            + self.susz_ctx.as_ref().map_or(0, |c| c.total_proof_exprs());
+        let heap_limit = hc::heap_limit_for(total_exprs, threads) as u32;
+        if self.susz_ctx.as_ref().is_none_or(|c| !c.needs_name_interner())
+            && self.ndjson_ctx.is_none()
+            && arena.checkpoint() >= 1_000_000
+        {
             let mut keep_names: Vec<Name> = Vec::with_capacity(
                 self.recursors.len() + self.inductives.len() + self.structures.len() + 64,
             );
@@ -2060,7 +2189,13 @@ impl Kernel {
                 literal::NAT_SUCC,
                 literal::NAT_REC,
                 literal::STRING,
+                literal::BYTE_ARRAY,
+                literal::BYTE_ARRAY_SIZE,
+                literal::BYTE_ARRAY_GET_AS_NAT,
                 "s6:Strings6:ofList",
+                "s5:Arrays2:mk",
+                "s5:UInt8",
+                "s5:UInt8s5:ofNat",
                 "s4:Char",
                 "s4:Chars5:ofNat",
                 "s4:Lists3:nil",
@@ -2098,6 +2233,7 @@ impl Kernel {
         }
         Seed {
             heap_limit,
+            open_limit: hc::open_limit_for(heap_limit, threads),
             arena,
             tables: crate::arena::SharedTables::freeze(),
             env_len,
@@ -2107,11 +2243,14 @@ impl Kernel {
             ctor_structures: self.ctor_structures.clone(),
             recursors: self.recursors.clone(),
             inductives: self.inductives.clone(),
+            inductive_infos: self.inductive_infos.clone(),
             quotients: self.quotients.clone(),
             proof_fields: self.proof_fields.clone(),
             unsafe_constants: self.unsafe_constants.clone(),
             partial_constants: self.partial_constants.clone(),
             canonical_nat: self.canonical_nat,
+            verified_nat_ops: self.verified_nat_ops,
+            format_v32: self.format_v32,
             fuel_limit: self.fuel_limit,
             susz_ctx: self.susz_ctx.clone(),
             ndjson_ctx: self.ndjson_ctx.clone(),
@@ -2146,6 +2285,7 @@ impl Kernel {
     /// Check with the memory of a kernel this one replaces.
     pub(crate) fn reuse_hc_storage(&mut self, storage: HcStorage) {
         self.hc = hc::Hc::reuse(storage.0);
+        self.hc.set_overlay_floor(self.session_start);
     }
 
     /// A kernel for checking deferred declarations on this thread, in a
@@ -2153,6 +2293,8 @@ impl Kernel {
     pub fn from_seed(seed: &Seed, recursion_limit: Option<usize>) -> Self {
         seed.tables.adopt();
         let session_start = seed.arena.checkpoint();
+        let mut hc = hc::Hc::with_limits(seed.heap_limit, seed.open_limit);
+        hc.set_overlay_floor(session_start);
         Self {
             session: session_nodes() > 0,
             session_start,
@@ -2164,16 +2306,19 @@ impl Kernel {
             ctor_structures: seed.ctor_structures.clone(),
             recursors: seed.recursors.clone(),
             inductives: seed.inductives.clone(),
+            inductive_infos: seed.inductive_infos.clone(),
             quotients: seed.quotients.clone(),
             proof_fields: seed.proof_fields.clone(),
             unsafe_constants: seed.unsafe_constants.clone(),
             partial_constants: seed.partial_constants.clone(),
             canonical_nat: seed.canonical_nat,
+            verified_nat_ops: seed.verified_nat_ops,
+            format_v32: seed.format_v32,
             fuel_limit: seed.fuel_limit,
             susz_ctx: seed.susz_ctx.clone(),
             ndjson_ctx: seed.ndjson_ctx.clone(),
             recursion_limit,
-            hc: hc::Hc::with_limit(seed.heap_limit),
+            hc,
             ..Self::default()
         }
     }
@@ -2212,6 +2357,7 @@ impl Kernel {
         (
             Seed {
                 heap_limit,
+                open_limit: hc::open_limit_for(heap_limit, 1),
                 arena,
                 tables: crate::arena::SharedTables::freeze(),
                 env_len,
@@ -2221,11 +2367,14 @@ impl Kernel {
                 ctor_structures: self.ctor_structures.clone(),
                 recursors: self.recursors.clone(),
                 inductives: self.inductives.clone(),
+                inductive_infos: self.inductive_infos.clone(),
                 quotients: self.quotients.clone(),
                 proof_fields: self.proof_fields.clone(),
                 unsafe_constants: self.unsafe_constants.clone(),
                 partial_constants: self.partial_constants.clone(),
                 canonical_nat: self.canonical_nat,
+                verified_nat_ops: self.verified_nat_ops,
+                format_v32: self.format_v32,
                 fuel_limit: None,
                 susz_ctx: None,
                 ndjson_ctx: None,
@@ -2332,7 +2481,7 @@ impl Kernel {
                 self.order_limit = Some(task.order);
                 if self.session {
                     let value = Some(self.decode_lazy(*block)?);
-                    let result = self.check_constant(task.name, params, *ty, value, true);
+                    let result = self.check_constant(task.name, *params, *ty, value, true);
                     if self.checkpoint() - self.session_start > session_nodes() {
                         self.end_session();
                     }
@@ -2346,7 +2495,7 @@ impl Kernel {
                         return Err(err);
                     }
                 };
-                let result = self.check_constant(task.name, params, *ty, value, true);
+                let result = self.check_constant(task.name, *params, *ty, value, true);
                 self.discard_temporary(checkpoint);
                 result
             }
@@ -2368,12 +2517,12 @@ impl Kernel {
                     // Type is checked before `name` is visible; value may reference
                     // `name` itself (for `partial` self-recursion).
                     self.order_limit = Some(task.order);
-                    let mut result = self.check_constant(task.name, params, *ty, None, false);
+                    let mut result = self.check_constant(task.name, *params, *ty, None, false);
                     if result.is_ok()
                         && let Some(val) = *value
                     {
                         self.order_limit = Some(task.order + 1);
-                        result = self.check_constant(task.name, params, *ty, Some(val), false);
+                        result = self.check_constant(task.name, *params, *ty, Some(val), false);
                     }
                     self.allow_unsafe = false;
                     self.allow_partial = false;
@@ -2388,14 +2537,14 @@ impl Kernel {
                 self.order_limit = Some(task.order);
                 if self.session {
                     let result =
-                        self.check_constant(task.name, params, *ty, *value, theorem);
+                        self.check_constant(task.name, *params, *ty, *value, theorem);
                     if self.checkpoint() - self.session_start > session_nodes() {
                         self.end_session();
                     }
                     return result;
                 }
                 let checkpoint = self.checkpoint();
-                let result = self.check_constant(task.name, params, *ty, *value, theorem);
+                let result = self.check_constant(task.name, *params, *ty, *value, theorem);
                 self.discard_temporary(checkpoint);
                 result
             }
@@ -2456,6 +2605,8 @@ impl Kernel {
     pub(crate) fn release_hc(&mut self) {
         self.hc = hc::Hc::with_limit(4096);
         self.hc_high = 0;
+        self.fast_eval = None;
+        self.fast_eval_open = None;
     }
 
     /// Forget the hash-consed heap if its values may refer to nodes at or
@@ -2463,11 +2614,13 @@ impl Kernel {
     fn clear_hc_above(&mut self, floor: usize) {
         self.hc.clear_free_above(floor);
         if self.hc_high > floor {
-            if std::env::var_os("AITP_HC_CLEARS").is_some() {
-                eprintln!("HCCLR line {} high {} floor {}", self.line, self.hc_high, floor);
+            if floor >= self.hc.overlay_floor() {
+                self.hc.clear_tier1_above(floor);
+                self.hc_high = floor;
+            } else {
+                self.hc.clear("truncate");
+                self.hc_high = 0;
             }
-            self.hc.clear("truncate");
-            self.hc_high = 0;
         }
     }
 
@@ -2568,18 +2721,10 @@ impl Kernel {
     }
 }
 
-/// Debugging aid: `AITP_SKIP_CHECKS=1` only loads declarations, to time the
-/// reader. Never use it for a verdict.
-/// Nodes a checking session may create before it starts over
-/// (`AITP_SESSION_NODES`; 0 disables sessions).
-fn session_nodes() -> usize {
-    static NODES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *NODES.get_or_init(|| {
-        std::env::var("AITP_SESSION_NODES")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(32_768)
-    })
+/// Nodes a checking session may create before it starts over.
+#[inline(always)]
+const fn session_nodes() -> usize {
+    32_768
 }
 
 /// Whether a term has neither loose bound variables nor locals, so that
@@ -2591,13 +2736,6 @@ impl Kernel {
     }
 }
 
-#[cfg(feature = "unsafe-skip-checks")]
-fn skip_checks() -> bool {
-    static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SKIP.get_or_init(|| std::env::var("AITP_SKIP_CHECKS").is_ok_and(|v| v == "1"))
-}
-
-#[cfg(not(feature = "unsafe-skip-checks"))]
 #[inline(always)]
 const fn skip_checks() -> bool {
     false

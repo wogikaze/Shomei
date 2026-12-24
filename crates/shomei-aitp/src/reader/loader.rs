@@ -23,7 +23,7 @@ use crate::{
     hash::{HashMap, HashSet},
     kernel::{
         Kernel,
-        inductive::{SimpleInductive, SimpleRecursor},
+        inductive::{InductiveFlags, SimpleInductive, SimpleRecursor},
     },
 };
 use std::{
@@ -85,6 +85,26 @@ pub(crate) fn madvise_dontneed(ptr: *const u8, length: usize) {
                 "event":"dontneed", "bytes":bytes, "rc":_rc,
                 "before_resident_bytes":resident, "after_resident_bytes":after
             }));
+        }
+    }
+}
+
+/// `MADV_WILLNEED` the page-aligned span covering `ptr..ptr + length` so the OS
+/// queues asynchronous readahead for cold-cache file scans.
+#[cfg(unix)]
+pub(crate) fn madvise_willneed(ptr: *const u8, length: usize) {
+    const MADV_WILLNEED: i32 = 3;
+    if length == 0 {
+        return;
+    }
+    let page = page_size();
+    let begin = ptr as usize;
+    let aligned_start = begin & !(page - 1);
+    let end = begin.saturating_add(length);
+    let bytes = end - aligned_start;
+    if bytes > 0 {
+        unsafe {
+            let _ = madvise(aligned_start as *mut std::ffi::c_void, bytes, MADV_WILLNEED);
         }
     }
 }
@@ -394,40 +414,61 @@ fn push_u64_ascii(buf: &mut Vec<u8>, mut n: u64) {
     buf.extend_from_slice(&tmp[i..]);
 }
 
+/// The text of name `in_id`, into `out_buf`. `prefix` is the name whose text
+/// `out_buf` starts with, and its length there: the names under one parent
+/// mostly follow each other, and then only the last part is written again.
+/// Start with `(u32::MAX, 0)`.
 pub(crate) fn format_raw_name(
     in_id: u32,
     raw_names: &[CompactRawName],
     name_slabs: &[&[u8]],
     stack: &mut Vec<u32>,
     out_buf: &mut Vec<u8>,
+    prefix: &mut (u32, usize),
 ) {
-    stack.clear();
-    let mut cur = in_id;
-    while cur != 0 {
-        stack.push(cur);
-        cur = raw_names[cur as usize].parent;
+    if in_id == 0 {
+        out_buf.clear();
+        *prefix = (0, 0);
+        return;
     }
-    out_buf.clear();
-    for &id in stack.iter().rev() {
-        let r = raw_names[id as usize];
-        if r.len == u32::MAX {
-            out_buf.push(b'n');
-            if r.slab == 0 {
-                push_u32_ascii(out_buf, r.off_or_num);
-            } else {
-                let full = u64::from(r.off_or_num) | (u64::from(r.slab) << 32);
-                push_u64_ascii(out_buf, full);
-            }
-            out_buf.push(b':');
-        } else {
-            let start = r.off_or_num as usize;
-            let end = start + r.len as usize;
-            let part = &name_slabs[r.slab as usize][start..end];
-            out_buf.push(b's');
-            push_u32_ascii(out_buf, r.len);
-            out_buf.push(b':');
-            out_buf.extend_from_slice(part);
+    let last = raw_names[in_id as usize];
+    if prefix.0 == last.parent {
+        out_buf.truncate(prefix.1);
+    } else {
+        stack.clear();
+        let mut cur = last.parent;
+        while cur != 0 {
+            stack.push(cur);
+            cur = raw_names[cur as usize].parent;
         }
+        out_buf.clear();
+        for &id in stack.iter().rev() {
+            push_name_part(raw_names[id as usize], name_slabs, out_buf);
+        }
+        *prefix = (last.parent, out_buf.len());
+    }
+    push_name_part(last, name_slabs, out_buf);
+}
+
+#[inline(always)]
+fn push_name_part(r: CompactRawName, name_slabs: &[&[u8]], out_buf: &mut Vec<u8>) {
+    if r.len == u32::MAX {
+        out_buf.push(b'n');
+        if r.slab == 0 {
+            push_u32_ascii(out_buf, r.off_or_num);
+        } else {
+            let full = u64::from(r.off_or_num) | (u64::from(r.slab) << 32);
+            push_u64_ascii(out_buf, full);
+        }
+        out_buf.push(b':');
+    } else {
+        let start = r.off_or_num as usize;
+        let end = start + r.len as usize;
+        let part = &name_slabs[r.slab as usize][start..end];
+        out_buf.push(b's');
+        push_u32_ascii(out_buf, r.len);
+        out_buf.push(b':');
+        out_buf.extend_from_slice(part);
     }
 }
 
@@ -465,6 +506,7 @@ pub(crate) fn resolve_names_parallel(
                 let mut cur: Vec<u8> = Vec::with_capacity(1 << 20);
                 let mut stack: Vec<u32> = Vec::with_capacity(16);
                 let mut buf: Vec<u8> = Vec::with_capacity(128);
+                let mut prefix = (u32::MAX, 0);
 
                 for id in start..end {
                     if needed[id].load(Ordering::Relaxed) == 0 {
@@ -473,7 +515,14 @@ pub(crate) fn resolve_names_parallel(
                     let s: &'static str = if id == 0 {
                         ""
                     } else {
-                        format_raw_name(id as u32, raw_names, name_slabs, &mut stack, &mut buf);
+                        format_raw_name(
+                            id as u32,
+                            raw_names,
+                            name_slabs,
+                            &mut stack,
+                            &mut buf,
+                            &mut prefix,
+                        );
                         let blen = buf.len();
                         if blen == 0 {
                             ""
@@ -727,6 +776,8 @@ pub(crate) struct RawSimpleInductive {
     pub(crate) rec_ty: u32,
     pub(crate) rec_k: bool,
     pub(crate) rec_rules: Vec<(u32, u32, usize)>,
+    pub(crate) flags: Option<InductiveFlags>,
+    pub(crate) is_unsafe: bool,
     pub(crate) prechecked: Option<(Univ, bool, bool)>,
 }
 
@@ -743,15 +794,38 @@ pub(crate) fn precheck_simple_inductive_ro(
 ) -> Option<(Univ, bool, bool)> {
     let p = raw.num_params;
     let n = raw.num_indices;
-    if p > 1024 || n > 1024 {
+    // Unsafe inductives are verified on the loading thread, where their names
+    // can be marked unsafe before any other declaration is checked.
+    if raw.is_unsafe {
         return None;
     }
     let m = raw.constructors.len();
-    if raw.rec_rules.len() != m {
+    let expected_rules = if raw.flags.is_some_and(|f| !f.has_large_elim) {
+        0
+    } else {
+        m
+    };
+    if raw.rec_rules.len() != expected_rules {
         return None;
     }
-    for (&(cn, _, cf), &(rn, _, rf)) in raw.constructors.iter().zip(raw.rec_rules.iter()) {
-        if resolved_names[cn as usize] != resolved_names[rn as usize] || cf != rf {
+    if expected_rules == m {
+        for (&(cn, _, cf), &(rn, _, rf)) in raw.constructors.iter().zip(raw.rec_rules.iter()) {
+            if resolved_names[cn as usize] != resolved_names[rn as usize] || cf != rf {
+                return None;
+            }
+        }
+    }
+    if let Some(flags) = raw.flags {
+        if flags.has_projections && (m != 1 || n != 0 || flags.is_impredicative) {
+            return None;
+        }
+        if flags.has_eta && !flags.has_projections {
+            return None;
+        }
+        if flags.is_k != raw.rec_k {
+            return None;
+        }
+        if flags.has_large_elim && flags.is_impredicative {
             return None;
         }
     }
@@ -784,8 +858,11 @@ pub(crate) fn precheck_simple_inductive_ro(
             seen.clear();
             stack.push(field);
             let mut found = false;
+            let mut steps = 0u32;
             while let Some(id) = stack.pop() {
-                if !seen.insert(id) {
+                steps += 1;
+                // Few nodes cost less to visit again than to remember.
+                if steps > 64 && !seen.insert(id) {
                     continue;
                 }
                 match arena.get(id) {
@@ -842,7 +919,11 @@ pub(crate) fn precheck_simple_inductive_ro(
             k_empty = true;
         }
     }
-    if m == 1 && n == 0 && any_recursive {
+    if let Some(flags) = raw.flags {
+        if flags.has_eta && any_recursive {
+            return None;
+        }
+    } else if m == 1 && n == 0 && any_recursive {
         return None;
     }
     Some((level, any_recursive, k_empty))
@@ -892,6 +973,14 @@ pub(crate) fn register_raw_simple_inductive(
             )
         })
         .collect();
+    if kernel.is_format_v32() && raw.flags.is_none() {
+        return (
+            Err(Error::new(
+                "missing inductive feature flags in format 3.2.0".into(),
+            )),
+            false,
+        );
+    }
     let decl = SimpleInductive {
         name: ind_name,
         num_params: raw.num_params,
@@ -904,8 +993,11 @@ pub(crate) fn register_raw_simple_inductive(
             params: rec_params,
             ty: ExprId::from_raw(raw.rec_ty + 1).unwrap(),
             k: raw.rec_k,
+            num_minors: Some(raw.constructors.len()),
             rules: rec_rules,
         }],
+        flags: raw.flags,
+        is_unsafe: raw.is_unsafe,
     };
     let (r, used_pre) = if let Some((level, any_recursive, k_empty)) = raw.prechecked
         && rec_name.as_str().strip_prefix(ind_name.as_str()) == Some("s3:rec")

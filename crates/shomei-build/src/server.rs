@@ -355,7 +355,7 @@ impl Server {
             "initialize" => Ok(json!({
                 "shomei": env!("CARGO_PKG_VERSION"),
                 "lean": shomei_host::toolchain::LEAN_VERSION,
-                "kernel": "shomei-aitp",
+                "kernel": format!("shomei-aitp {}", shomei_aitp::VERSION),
                 // The server does not call a host yet: what Shomei does not support is reported as unsupported.
                 "host": Value::Null,
                 "workers": self.workers.len(),

@@ -11,7 +11,7 @@
 //! 2. **Single-pass parallel scan directly into `Arena::nodes` + `raw_names`**:
 //!    Pre-allocates `Arena::nodes` (1.71 GB) and `raw_names` (136 MB) ONCE as
 //!    2 MiB THP-advised `mmap` VMAs. All worker threads steal chunks via
-//!    zero-copy `mmap` (or `pread` when `AITP_MMAP=0`), streaming the ~97%
+//!    zero-copy `mmap` (with `pread` fallback), streaming the ~97%
 //!    dominant JSON lines directly up to `\n` with SWAR 8-byte decimal parsing,
 //!    writing pure `Node`s directly through `ArenaSeqCursor` and raw names
 //!    directly into `raw_names[id]` (backed by 1 `name_bytes` slab per worker).
@@ -36,7 +36,7 @@ use crate::{
         expr::{ExprId, Node},
         interner::{ArenaSeqCursor, TempNodeSlab},
         level::{Levels, Univ},
-        lit::{NatLit, StrLit},
+        lit::{ByteArrayLit, NatLit, StrLit},
         name::Name,
     },
     diag,
@@ -57,7 +57,7 @@ use crate::{
         simd,
     },
 };
-use serde_json::Value;
+use crate::reader::json::{self, Value};
 use std::{
     fs::File,
     os::unix::fs::FileExt,
@@ -90,6 +90,10 @@ enum PatchKind {
         in_lim: u32,
     },
     Str {
+        off: u32,
+        len: u32,
+    },
+    ByteArray {
         off: u32,
         len: u32,
     },
@@ -148,6 +152,16 @@ impl WorkerScratch {
     }
 }
 
+/// Set when a line is certainly malformed (not JSON, or a literal of the
+/// wrong shape): the export is rejected without the line-by-line reader
+/// loading and checking everything before that line again.
+static MALFORMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cold]
+fn malformed() {
+    MALFORMED.store(true, Ordering::Relaxed);
+}
+
 struct ChunkScanResult {
     ok: bool,
     /// Absolute file offset of the line being parsed by the non-pure paths.
@@ -183,6 +197,28 @@ fn eq_u32_le(bytes: &[u8], off: usize, pat: &[u8; 4]) -> bool {
     a == b
 }
 
+/// The number whose eight decimal digits are the bytes of `x`, the first
+/// (lowest) byte the most significant.
+#[inline(always)]
+fn eight_digits(x: u64) -> u32 {
+    #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
+    // SAFETY: the target has SSSE3.
+    unsafe {
+        use std::arch::x86_64::*;
+        let x = _mm_cvtsi64_si128(x as i64);
+        let x = _mm_maddubs_epi16(x, _mm_set1_epi16(0x010A)); // pairs, up to 99
+        let x = _mm_madd_epi16(x, _mm_set1_epi32(0x0001_0064)); // fours, up to 9999
+        let x = _mm_packs_epi32(x, x);
+        _mm_cvtsi128_si32(_mm_madd_epi16(x, _mm_set1_epi32(0x0001_2710))) as u32
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "ssse3")))]
+    {
+        let x = ((x & 0x0F00_0F00_0F00_0F00) >> 8) + ((x & 0x000F_000F_000F_000F) * 10);
+        let x = ((x & 0x00FF_0000_00FF_0000) >> 16) + ((x & 0x0000_00FF_0000_00FF) * 100);
+        ((x >> 32) + ((x & 0xFFFF) * 10000)) as u32
+    }
+}
+
 /// Branchless SWAR 8-byte decimal `u32` parser for hot streaming paths where
 /// the caller immediately validates a non-digit delimiter (`','`, `'}'`, `']'`, `'\n'`).
 #[inline(always)]
@@ -200,10 +236,7 @@ fn parse_u32_delim(bytes: &[u8], pos: &mut usize) -> Option<u32> {
         if (d & 0xFF) == 0 && n > 1 {
             return None;
         }
-        let mut x = d << ((8 - n) << 3);
-        x = ((x & 0x0F00_0F00_0F00_0F00) >> 8) + ((x & 0x000F_000F_000F_000F) * 10);
-        x = ((x & 0x00FF_0000_00FF_0000) >> 16) + ((x & 0x0000_00FF_0000_00FF) * 100);
-        let mut val = ((x >> 32) + ((x & 0xFFFF) * 10000)) as u32;
+        let mut val = eight_digits(d << ((8 - n) << 3));
         if n < 8 {
             *pos = p + n;
             return Some(val);
@@ -493,12 +526,13 @@ fn try_extract_raw_simple_inductive(data: &Value) -> Option<RawSimpleInductive> 
     let num_indices = idx_usize(&ty["numIndices"])?;
     let type_name = idx_u32(&ty["name"])?;
     let type_params = idx_arr(&ty["levelParams"])?;
-    if ty["isUnsafe"].as_bool() != Some(false) || idx_arr(&ty["all"])? != [type_name] {
+    let is_unsafe = ty["isUnsafe"].as_bool()?;
+    if idx_arr(&ty["all"])? != [type_name] {
         return None;
     }
     let mut constructors = Vec::with_capacity(ctors.len());
     for (i, ctor) in ctors.iter().enumerate() {
-        if ctor["isUnsafe"].as_bool() != Some(false)
+        if ctor["isUnsafe"].as_bool() != Some(is_unsafe)
             || idx_usize(&ctor["numParams"])? != num_params
             || idx_usize(&ctor["cidx"])? != i
             || idx_u32(&ctor["induct"])? != type_name
@@ -507,9 +541,6 @@ fn try_extract_raw_simple_inductive(data: &Value) -> Option<RawSimpleInductive> 
             return None;
         }
         let fields = idx_usize(&ctor["numFields"])?;
-        if fields > 512 {
-            return None;
-        }
         constructors.push((idx_u32(&ctor["name"])?, idx_u32(&ctor["type"])?, fields));
     }
     if idx_arr(&ty["ctors"])?
@@ -519,7 +550,7 @@ fn try_extract_raw_simple_inductive(data: &Value) -> Option<RawSimpleInductive> 
         return None;
     }
     let rec = &recs[0];
-    if rec["isUnsafe"].as_bool() != Some(false)
+    if rec["isUnsafe"].as_bool() != Some(is_unsafe)
         || idx_usize(&rec["numParams"])? != num_params
         || idx_usize(&rec["numIndices"])? != num_indices
         || rec["numMotives"].as_u64() != Some(1)
@@ -537,6 +568,22 @@ fn try_extract_raw_simple_inductive(data: &Value) -> Option<RawSimpleInductive> 
             idx_usize(&rule["nfields"])?,
         ));
     }
+    let flags = if ty.get("isImpredicative").is_some()
+        || ty.get("isK").is_some()
+        || ty.get("hasProjections").is_some()
+        || ty.get("hasEta").is_some()
+        || ty.get("hasLargeElim").is_some()
+    {
+        Some(crate::kernel::inductive::InductiveFlags {
+            is_impredicative: ty["isImpredicative"].as_bool()?,
+            is_k: ty["isK"].as_bool()?,
+            has_projections: ty["hasProjections"].as_bool()?,
+            has_eta: ty["hasEta"].as_bool()?,
+            has_large_elim: ty["hasLargeElim"].as_bool()?,
+        })
+    } else {
+        None
+    };
     Some(RawSimpleInductive {
         name: type_name,
         num_params,
@@ -549,6 +596,8 @@ fn try_extract_raw_simple_inductive(data: &Value) -> Option<RawSimpleInductive> 
         rec_ty: idx_u32(&rec["type"])?,
         rec_k: rec["k"].as_bool()?,
         rec_rules,
+        flags,
+        is_unsafe,
         prechecked: None,
     })
 }
@@ -719,18 +768,24 @@ unsafe fn parse_u32_hot(base: *const u8, pos: &mut usize) -> Option<u32> {
     let w = unsafe { (base.add(p) as *const u64).read_unaligned() }.to_le();
     let d = w.wrapping_sub(0x3030_3030_3030_3030);
     let not_digit = (d | d.wrapping_add(0x7676_7676_7676_7676)) & 0x8080_8080_8080_8080;
-    let n = (not_digit.trailing_zeros() >> 3) as usize;
-    if n == 0 || ((d & 0xFF) == 0 && n > 1) {
+    let first = d as u8;
+    if not_digit != 0 {
+        // The first other byte's top bit, `8 * digits + 7`.
+        let at = not_digit.trailing_zeros();
+        if first.wrapping_sub(1) > 8 {
+            if first != 0 || at != 15 {
+                return None;
+            }
+            *pos = p + 1;
+            return Some(0);
+        }
+        *pos = p + (at >> 3) as usize;
+        return Some(eight_digits(d << (71 - at)));
+    }
+    if first == 0 {
         return None;
     }
-    let mut x = d << ((8 - n) << 3);
-    x = ((x & 0x0F00_0F00_0F00_0F00) >> 8) + ((x & 0x000F_000F_000F_000F) * 10);
-    x = ((x & 0x00FF_0000_00FF_0000) >> 16) + ((x & 0x0000_00FF_0000_00FF) * 100);
-    let mut val = ((x >> 32) + ((x & 0xFFFF) * 10000)) as u32;
-    if n < 8 {
-        *pos = p + n;
-        return Some(val);
-    }
+    let mut val = eight_digits(d);
     let mut i = p + 8;
     let d8 = unsafe { *base.add(i) }.wrapping_sub(b'0');
     if d8 <= 9 {
@@ -752,13 +807,18 @@ unsafe fn skip_u32_hot(base: *const u8, pos: &mut usize) -> bool {
     let w = unsafe { (base.add(p) as *const u64).read_unaligned() }.to_le();
     let d = w.wrapping_sub(0x3030_3030_3030_3030);
     let not_digit = (d | d.wrapping_add(0x7676_7676_7676_7676)) & 0x8080_8080_8080_8080;
-    let n = (not_digit.trailing_zeros() >> 3) as usize;
-    if n == 0 || ((d & 0xFF) == 0 && n > 1) {
-        return false;
-    }
-    if n < 8 {
-        *pos = p + n;
+    let first = d as u8;
+    if not_digit != 0 {
+        // As in `parse_u32_hot`.
+        let at = not_digit.trailing_zeros();
+        if first.wrapping_sub(1) > 8 && (first != 0 || at != 15) {
+            return false;
+        }
+        *pos = p + (at >> 3) as usize;
         return true;
+    }
+    if first == 0 {
+        return false;
     }
     let mut i = p + 8;
     if unsafe { *base.add(i) }.wrapping_sub(b'0') <= 9 {
@@ -810,24 +870,40 @@ unsafe fn skip_binder_info_hot(base: *const u8, pos: &mut usize) -> bool {
     }
 }
 
-/// Cached ASCII decimal representation of `cursor.index()` (`< 100_000_000`)
-/// so `try_parse_pure_expr_hot` verifies sequential `ie` IDs in 3 instructions
-/// instead of running SWAR decimal parsing on every line.
-struct IdAscii {
+/// The first id that is written with more than eight digits.
+const WIDE_ID: u32 = 100_000_000;
+
+/// Cached ASCII decimal representation of `cursor.index()` so
+/// `try_parse_pure_expr_hot` verifies sequential `ie` IDs in 3 instructions
+/// instead of running SWAR decimal parsing on every line. Without `WIDE`, no
+/// text matches an id from `WIDE_ID` on.
+struct IdAscii<const WIDE: bool> {
     val: u32,
+    /// Steps until the last digit needs a carry.
+    left: u32,
+    /// The digits, or the last eight of them.
     bytes: u64,
     mask: u64,
+    /// One in the last digit.
+    unit: u64,
     len: usize,
+    /// From `WIDE_ID` on, the one or two digits before `bytes`.
+    head: u16,
+    head_mask: u16,
 }
 
-impl IdAscii {
+impl<const WIDE: bool> IdAscii<WIDE> {
     #[inline(always)]
     fn new(v: u32) -> Self {
         let mut s = Self {
             val: 0,
+            left: 0,
             bytes: 0,
             mask: 0,
+            unit: 0,
             len: 0,
+            head: 0,
+            head_mask: 0,
         };
         s.set(v);
         s
@@ -836,11 +912,13 @@ impl IdAscii {
     #[inline(never)]
     fn set(&mut self, v: u32) {
         self.val = v;
-        if v >= 100_000_000 {
-            self.len = 0;
+        if !WIDE && v >= WIDE_ID {
+            // No text matches, and none is counted up.
+            self.left = u32::MAX;
+            (self.bytes, self.mask, self.unit, self.len) = (u64::MAX, 0, 0, 0);
             return;
         }
-        let mut buf = [0u8; 8];
+        let mut buf = [0u8; 10];
         let mut x = v;
         let mut n = 0usize;
         loop {
@@ -852,8 +930,15 @@ impl IdAscii {
             }
         }
         buf[..n].reverse();
-        self.bytes = u64::from_le_bytes(buf);
-        self.mask = if n == 8 { u64::MAX } else { (1u64 << (n * 8)) - 1 };
+        let (head, tail) = (n.saturating_sub(8), n.min(8));
+        let mut last = [0u8; 8];
+        last[..tail].copy_from_slice(&buf[head..n]);
+        self.bytes = u64::from_le_bytes(last);
+        self.mask = u64::MAX >> (64 - tail * 8);
+        self.unit = 1u64 << ((tail - 1) * 8);
+        self.head_mask = [0, 0xFF, 0xFFFF][head];
+        self.head = u16::from_le_bytes([buf[0], buf[1]]) & self.head_mask;
+        self.left = 10 - v % 10;
         self.len = n;
     }
 
@@ -873,34 +958,43 @@ impl IdAscii {
     #[inline(always)]
     fn bump(&mut self) {
         self.val += 1;
+        self.bytes = self.bytes.wrapping_add(self.unit);
+        self.left -= 1;
+        if self.left == 0 {
+            self.carry();
+        }
+    }
+
+    /// Carry the ten that the last digit has reached.
+    #[inline(never)]
+    fn carry(&mut self) {
         if self.len == 0 {
+            self.left = u32::MAX;
             return;
         }
-        let mut shift = (self.len - 1) * 8;
-        let last = ((self.bytes >> shift) & 0xFF) as u8;
-        if last < b'9' {
-            self.bytes += 1u64 << shift;
-            return;
-        }
-        // Carry across trailing '9' digits in registers without integer division.
-        self.bytes -= 9u64 << shift;
+        self.left = 10;
+        let mut shift = (self.len.min(8) - 1) * 8;
         while shift > 0 {
+            self.bytes -= 10u64 << shift;
             shift -= 8;
-            let d = ((self.bytes >> shift) & 0xFF) as u8;
-            if d < b'9' {
-                self.bytes += 1u64 << shift;
+            self.bytes += 1u64 << shift;
+            if (self.bytes >> shift) & 0xFF <= u64::from(b'9') {
                 return;
             }
-            self.bytes -= 9u64 << shift;
         }
         // Rolled over a power of 10 (e.g. 999_999 -> 1_000_000).
         self.set(self.val);
     }
 
+    /// Whether the text at `pos` starts with the id.
     #[inline(always)]
-    unsafe fn matches(&self, base: *const u8, pos: usize) -> bool {
-        if self.len == 0 {
-            return false;
+    unsafe fn matches(&self, base: *const u8, mut pos: usize) -> bool {
+        if WIDE {
+            let w = unsafe { (base.add(pos) as *const u16).read_unaligned() }.to_le();
+            if w & self.head_mask != self.head {
+                return false;
+            }
+            pos += self.len.saturating_sub(8);
         }
         let w = unsafe { (base.add(pos) as *const u64).read_unaligned() }.to_le();
         (w & self.mask) == self.bytes
@@ -911,11 +1005,11 @@ impl IdAscii {
 /// `lam` 9.8%, `forallE` 8.2%). Caller guarantees `*pos + 128 <= end`, so all
 /// fixed-width literal matches and SWAR digit loads need zero bounds checks.
 #[inline(always)]
-unsafe fn try_parse_pure_expr_hot(
+unsafe fn try_parse_pure_expr_hot<const WIDE: bool>(
     base: *const u8,
     pos: &mut usize,
     cursor: &mut ArenaSeqCursor,
-    id_ascii: &mut IdAscii,
+    id_ascii: &mut IdAscii<WIDE>,
 ) -> std::result::Result<bool, ()> {
     debug_assert_eq!(id_ascii.val as usize, cursor.index());
     let start = *pos;
@@ -1251,6 +1345,184 @@ fn try_parse_pure_expr(
     Ok(false)
 }
 
+/// A name record, `{"in":<id>,"str":{"pre":<p>,"str":"<text>"}}` or
+/// `{"in":<id>,"num":{"i":<n>,"pre":<p>}}`, on a line of its own. `Ok(false)`
+/// leaves every other shape, and text that is escaped, not ASCII or of 64 bytes
+/// and more, to [`parse_non_pure_streaming`]. Caller guarantees 128 readable
+/// bytes from `*pos`.
+#[inline(always)]
+#[cfg_attr(target_arch = "x86_64", allow(unused_unsafe))]
+unsafe fn try_parse_name_hot(
+    base: *const u8,
+    pos: &mut usize,
+    raw_names: &RawNameSlab,
+    worker_id: u32,
+    name_bytes: &mut Vec<u8>,
+    out: &mut ChunkScanResult,
+) -> std::result::Result<bool, ()> {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: the text starts at most 48 bytes after `*pos`, as a number takes
+    // at most 10, and at most 64 of it are read: all within the 128 bytes.
+    unsafe {
+        use std::arch::x86_64::*;
+        const LOW6: u64 = 0x0000_FFFF_FFFF_FFFF;
+        let read = |p: usize| (base.add(p) as *const u64).read_unaligned();
+        let start = *pos;
+        if read(start) & LOW6 != u64::from_ne_bytes(*b"{\"in\":\0\0") {
+            return Ok(false);
+        }
+        let mut p = start + 6;
+        let Some(id) = parse_u32_hot(base, &mut p) else { return Ok(false) };
+        let kind = read(p);
+        if kind == u64::from_ne_bytes(*b",\"str\":{") {
+            if read(p + 6) != u64::from_ne_bytes(*b":{\"pre\":") {
+                return Ok(false);
+            }
+            p += 14;
+            let Some(pre) = parse_u32_hot(base, &mut p) else { return Ok(false) };
+            if read(p) != u64::from_ne_bytes(*b",\"str\":\"") {
+                return Ok(false);
+            }
+            p += 8;
+            name_bytes.reserve(64);
+            let off = name_bytes.len();
+            let to = name_bytes.as_mut_ptr().add(off);
+            let mut len = 0usize;
+            loop {
+                let text = _mm_loadu_si128(base.add(p + len) as *const __m128i);
+                _mm_storeu_si128(to.add(len) as *mut __m128i, text);
+                // Signed: bytes from 0x80 are below a space too.
+                let special = _mm_or_si128(
+                    _mm_cmplt_epi8(text, _mm_set1_epi8(0x20)),
+                    _mm_or_si128(
+                        _mm_cmpeq_epi8(text, _mm_set1_epi8(b'"' as i8)),
+                        _mm_cmpeq_epi8(text, _mm_set1_epi8(b'\\' as i8)),
+                    ),
+                );
+                let special = _mm_movemask_epi8(special) as u32;
+                if special != 0 {
+                    len += special.trailing_zeros() as usize;
+                    break;
+                }
+                len += 16;
+                if len == 64 {
+                    return Ok(false);
+                }
+            }
+            p += len;
+            if (base.add(p) as *const u32).read_unaligned() != u32::from_ne_bytes(*b"\"}}\n") {
+                return Ok(false);
+            }
+            let start = u32::try_from(off).map_err(|_| ())?;
+            push_in_direct!(raw_names, out, id, pre, start, len as u32, worker_id);
+            // Reserved and written above.
+            name_bytes.set_len(off + len);
+            *pos = p + 4;
+            return Ok(true);
+        }
+        if kind == u64::from_ne_bytes(*b",\"num\":{")
+            && (base.add(p + 8) as *const u32).read_unaligned() == u32::from_ne_bytes(*b"\"i\":")
+        {
+            p += 12;
+            let Some(num) = parse_u32_hot(base, &mut p) else { return Ok(false) };
+            if read(p) & 0x00FF_FFFF_FFFF_FFFF != u64::from_ne_bytes(*b",\"pre\":\0") {
+                return Ok(false);
+            }
+            p += 7;
+            let Some(pre) = parse_u32_hot(base, &mut p) else { return Ok(false) };
+            if (base.add(p) as *const u32).read_unaligned() & 0x00FF_FFFF
+                != u32::from_ne_bytes(*b"}}\n\0")
+            {
+                return Ok(false);
+            }
+            push_in_direct!(raw_names, out, id, pre, num, u32::MAX, 0);
+            *pos = p + 3;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (base, pos, raw_names, worker_id, name_bytes, out);
+        Ok(false)
+    }
+}
+
+/// A constant, `{"const":{"name":<n>,"us":[<u>,...]},"ie":<id>}` with at most
+/// four levels, on a line of its own; as [`try_parse_name_hot`].
+#[inline(always)]
+unsafe fn try_parse_const_hot<const WIDE: bool>(
+    base: *const u8,
+    pos: &mut usize,
+    cursor: &mut ArenaSeqCursor,
+    id_ascii: &IdAscii<WIDE>,
+    out: &mut ChunkScanResult,
+) -> std::result::Result<bool, ()> {
+    debug_assert_eq!(id_ascii.val as usize, cursor.index());
+    let read = |p: usize| unsafe { (base.add(p) as *const u64).read_unaligned() };
+    let start = *pos;
+    if read(start) != u64::from_ne_bytes(*b"{\"const\"")
+        || read(start + 8) != u64::from_ne_bytes(*b":{\"name\"")
+        || unsafe { *base.add(start + 16) } != b':'
+    {
+        return Ok(false);
+    }
+    // From here on at most 5 numbers of 10 bytes and 27 other bytes are
+    // passed before the last read of 8.
+    let mut p = start + 17;
+    let Some(name) = (unsafe { parse_u32_hot(base, &mut p) }) else { return Ok(false) };
+    if read(p) & 0x00FF_FFFF_FFFF_FFFF != u64::from_ne_bytes(*b",\"us\":[\0") {
+        return Ok(false);
+    }
+    p += 7;
+    let us_start = out.us_pool.len();
+    let mut us = [0u32; 4];
+    let mut count = 0;
+    if unsafe { *base.add(p) } != b']' {
+        loop {
+            if count == us.len() {
+                return Ok(false);
+            }
+            let Some(u) = (unsafe { parse_u32_hot(base, &mut p) }) else { return Ok(false) };
+            us[count] = u;
+            count += 1;
+            match unsafe { *base.add(p) } {
+                b',' => p += 1,
+                b']' => break,
+                _ => return Ok(false),
+            }
+        }
+    }
+    if read(p) != u64::from_ne_bytes(*b"]},\"ie\":") {
+        return Ok(false);
+    }
+    p += 8;
+    if !unsafe { id_ascii.matches(base, p) } {
+        return Ok(false);
+    }
+    p += id_ascii.len;
+    if unsafe { (base.add(p) as *const u16).read_unaligned() } != u16::from_ne_bytes(*b"}\n") {
+        return Ok(false);
+    }
+    let id = id_ascii.val;
+    let us_off = u32::try_from(us_start).map_err(|_| ())?;
+    push_ie_direct!(cursor, id, Node::ErasedProof);
+    out.us_pool.extend_from_slice(&us);
+    out.us_pool.truncate(us_start + count);
+    out.patches.push(NodePatch {
+        ie: id,
+        kind: PatchKind::Const {
+            name,
+            us_off,
+            us_len: count as u16,
+            in_lim: out.in_cursor,
+            il_lim: if out.first_il.is_some() { out.last_il + 1 } else { 0 },
+        },
+    });
+    *pos = p + 2;
+    Ok(true)
+}
+
 /// Out-of-line warm handler for the remaining ~11.8% lines (`in`, `const`,
 /// `thm`, `def`, `proj`, `sort`, `letE`, and general fallback). Marked
 /// `#[inline(never)]` so its state never causes register spills in the 88.2%
@@ -1515,13 +1787,14 @@ fn parse_non_pure_streaming(
                 let mut p = 14;
                 let lp_start = out.decl_lp_pool.len();
                 if skip_u32_array(slice, &mut p) && eat_lit(slice, &mut p, b",\"hints\":") {
+                    const ABBREV_H30: u32 = 0x3FFF_FFFF;
                     let height_opt = if eat_lit(slice, &mut p, b"\"abbrev\"") {
-                        Some(u32::MAX)
+                        Some(ABBREV_H30)
                     } else if eat_lit(slice, &mut p, b"\"opaque\"") {
                         Some(0u32)
                     } else if eat_lit(slice, &mut p, b"{\"regular\":") {
                         let h = parse_u32_delim(slice, &mut p);
-                        if h.is_some() && eat_lit(slice, &mut p, b"}") && h != Some(u32::MAX) {
+                        if h.is_some_and(|v| v < ABBREV_H30) && eat_lit(slice, &mut p, b"}") {
                             h
                         } else {
                             None
@@ -1529,7 +1802,7 @@ fn parse_non_pure_streaming(
                     } else {
                         None
                     };
-                    if let Some(height) = height_opt
+                    if let Some(h30) = height_opt
                         && eat_lit(slice, &mut p, b",\"levelParams\":")
                         && parse_u32_array_into(slice, &mut p, &mut out.decl_lp_pool)
                         && eat_lit(slice, &mut p, b",\"name\":")
@@ -1554,9 +1827,9 @@ fn parse_non_pure_streaming(
                             && &slice[p..p + 3] == b"}}\n"
                         {
                             let lp_len = out.decl_lp_pool.len() - lp_start;
-                            if lp_start < (1 << 24) && lp_len < 64 {
-                                let lp_meta =
-                                    (lp_start as u32) | ((lp_len as u32) << 24) | (safety << 30);
+                            if lp_start < (1 << 20) && lp_len < (1 << 12) {
+                                let lp_meta = (lp_start as u32) | ((lp_len as u32) << 20);
+                                let height_meta = h30 | (safety << 30);
                                 out.decls.push(ChunkDecl {
                                     line_off,
                                     byte_start: out.line_start,
@@ -1567,7 +1840,7 @@ fn parse_non_pure_streaming(
                                         ty,
                                         val,
                                         lp_meta,
-                                        height,
+                                        height_meta,
                                     }),
                                 });
                                 *pos = start + p + 3;
@@ -1628,7 +1901,7 @@ fn parse_line_fallback(
     let cur_ie_lim = cursor.index() as u32;
 
     if line.starts_with(b"{\"inductive\":") {
-        let val: Value = serde_json::from_slice(line).map_err(|_| ())?;
+        let val: Value = json::from_slice(line).map_err(|_| ())?;
         let obj = val.as_object().ok_or(())?;
         if obj.len() != 1 {
             return Err(());
@@ -1651,14 +1924,14 @@ fn parse_line_fallback(
 
     u64_pool.clear();
     let Some(scanned) = scan_into(line, u64_pool) else {
-        let val: Value = serde_json::from_slice(line).map_err(|_| ())?;
+        let val: Value = json::from_slice(line).map_err(|_| malformed())?;
         let obj = val.as_object().ok_or(())?;
         if let Some(id_v) = obj.get("ie")
             && obj.len() == 2
             && let Some(s_v) = obj.get("strVal")
         {
             let id = u32::try_from(id_v.as_u64().ok_or(())?).map_err(|_| ())?;
-            let s = s_v.as_str().ok_or(())?;
+            let s = s_v.as_str().ok_or_else(malformed)?;
             let dst_off = u32::try_from(out.str_bytes.len()).map_err(|_| ())?;
             let slen = u32::try_from(s.len()).map_err(|_| ())?;
             out.str_bytes.extend_from_slice(s.as_bytes());
@@ -1666,6 +1939,25 @@ fn parse_line_fallback(
             out.patches.push(NodePatch {
                 ie: id,
                 kind: PatchKind::Str {
+                    off: dst_off,
+                    len: slen,
+                },
+            });
+            return Ok(());
+        }
+        if let Some(id_v) = obj.get("ie")
+            && obj.len() == 2
+            && let Some(b_v) = obj.get("byteArrayVal")
+        {
+            let id = u32::try_from(id_v.as_u64().ok_or(())?).map_err(|_| ())?;
+            let s = b_v.as_str().ok_or_else(malformed)?;
+            let dst_off = u32::try_from(out.str_bytes.len()).map_err(|_| ())?;
+            let slen = u32::try_from(s.len()).map_err(|_| ())?;
+            out.str_bytes.extend_from_slice(s.as_bytes());
+            push_ie_direct!(cursor, id, Node::ErasedProof);
+            out.patches.push(NodePatch {
+                ie: id,
+                kind: PatchKind::ByteArray {
                     off: dst_off,
                     len: slen,
                 },
@@ -1877,6 +2169,19 @@ fn parse_line_fallback(
                     },
                 });
             }
+            ScannedExpr::ByteArray(off, slen) => {
+                let sbytes = &line[off as usize..off as usize + slen as usize];
+                let dst_off = u32::try_from(out.str_bytes.len()).map_err(|_| ())?;
+                out.str_bytes.extend_from_slice(sbytes);
+                push_ie_direct!(cursor, id, Node::ErasedProof);
+                out.patches.push(NodePatch {
+                    ie: id,
+                    kind: PatchKind::ByteArray {
+                        off: dst_off,
+                        len: slen,
+                    },
+                });
+            }
         },
         Scanned::Decl(mut decl) => {
             let relocate = |pool: &mut Vec<u32>,
@@ -1903,14 +2208,13 @@ fn parse_line_fallback(
                     )?;
                 }
                 ScannedDecl::Def { lp_meta, .. } => {
-                    let old_off = *lp_meta & 0x00FF_FFFF;
-                    let lp_len = (*lp_meta >> 24) & 0x3F;
-                    let safety = *lp_meta >> 30;
+                    let old_off = *lp_meta & 0x000F_FFFF;
+                    let lp_len = *lp_meta >> 20;
                     let new_off = relocate(&mut out.decl_lp_pool, u64_pool, old_off, lp_len)?;
-                    if new_off >= (1 << 24) {
+                    if new_off >= (1 << 20) {
                         return Err(());
                     }
-                    *lp_meta = new_off | (lp_len << 24) | (safety << 30);
+                    *lp_meta = new_off | (lp_len << 20);
                 }
             }
             out.decls.push(ChunkDecl {
@@ -1923,6 +2227,101 @@ fn parse_line_fallback(
         }
     }
     Ok(())
+}
+
+/// Bytes of a mapped input kept behind and ahead of the scan.
+const WINDOW: usize = 8usize << 20;
+
+/// Which pages of a mapped input were given back.
+struct Release {
+    on: bool,
+    to: usize,
+    next: usize,
+}
+
+/// Read the lines from `pos` to `hot_end`, or, unless `WIDE`, to the first id
+/// that is not less than `WIDE_ID`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn scan_hot_lines<const WIDE: bool>(
+    buf: &[u8],
+    base_off: u64,
+    pos: &mut usize,
+    hot_end: usize,
+    safe_end: usize,
+    lines: &mut usize,
+    release: &mut Release,
+    u64_pool: &mut Vec<u64>,
+    cursor: &mut ArenaSeqCursor,
+    raw_names: &RawNameSlab,
+    worker_id: u32,
+    name_bytes: &mut Vec<u8>,
+    out: &mut ChunkScanResult,
+) -> bool {
+    let base = buf.as_ptr();
+    let mut id_ascii = IdAscii::<WIDE>::new(cursor.index() as u32);
+    while *pos < hot_end {
+        if release.on && *pos >= release.next {
+            crate::reader::loader::madvise_dontneed(
+                unsafe { base.add(release.to) },
+                *pos - release.to,
+            );
+            let prefetch_start = *pos + WINDOW;
+            if prefetch_start < buf.len() {
+                crate::reader::loader::madvise_willneed(
+                    unsafe { base.add(prefetch_start) },
+                    (buf.len() - prefetch_start).min(WINDOW),
+                );
+            }
+            release.to = *pos;
+            release.next = *pos + WINDOW;
+        }
+        let line_off = *lines;
+        *lines += 1;
+        match unsafe { try_parse_pure_expr_hot(base, pos, cursor, &mut id_ascii) } {
+            Ok(true) => continue,
+            Err(()) => return false,
+            Ok(false) => {
+                match unsafe {
+                    try_parse_name_hot(base, pos, raw_names, worker_id, name_bytes, out)
+                } {
+                    Ok(true) => continue,
+                    Err(()) => return false,
+                    Ok(false) => {}
+                }
+                match unsafe { try_parse_const_hot(base, pos, cursor, &id_ascii, out) } {
+                    Ok(true) => {
+                        id_ascii.bump();
+                        continue;
+                    }
+                    Err(()) => return false,
+                    Ok(false) => {}
+                }
+                out.line_start = base_off + *pos as u64;
+                if parse_non_pure_streaming(
+                    buf,
+                    pos,
+                    safe_end,
+                    line_off,
+                    u64_pool,
+                    cursor,
+                    raw_names,
+                    worker_id,
+                    name_bytes,
+                    out,
+                )
+                .is_err()
+                {
+                    return false;
+                }
+                if !WIDE && cursor.index() >= WIDE_ID as usize {
+                    return true;
+                }
+                id_ascii.sync(cursor.index());
+            }
+        }
+    }
+    true
 }
 
 fn scan_slice_direct(
@@ -1945,47 +2344,22 @@ fn scan_slice_direct(
     let mut lines = out.line_count;
     let hot_end = safe_end.saturating_sub(128);
     let base = buf.as_ptr();
-    // Periodically drop resident mmap pages behind the scan cursor so a
-    // multi-GB file does not accumulate in RSS for the whole load phase
-    // (pages re-fault transparently if ever touched again).
-    let mut released_to = 0usize;
-    let mut next_release = 8usize << 20;
-    let mut id_ascii = IdAscii::new(cursor.index() as u32);
-    while pos < hot_end {
-        if release_mmap && pos >= next_release {
-            crate::reader::loader::madvise_dontneed(
-                unsafe { base.add(released_to) },
-                pos - released_to,
-            );
-            released_to = pos;
-            next_release = pos + (8usize << 20);
-        }
-        let line_off = lines;
-        lines += 1;
-        match unsafe { try_parse_pure_expr_hot(base, &mut pos, cursor, &mut id_ascii) } {
-            Ok(true) => continue,
-            Err(()) => return false,
-            Ok(false) => {
-                out.line_start = base_off + pos as u64;
-                if parse_non_pure_streaming(
-                    buf,
-                    &mut pos,
-                    safe_end,
-                    line_off,
-                    u64_pool,
-                    cursor,
-                    raw_names,
-                    worker_id,
-                    name_bytes,
-                    out,
-                )
-                .is_err()
-                {
-                    return false;
-                }
-                id_ascii.sync(cursor.index());
-            }
-        }
+    // Keep 8–16 MiB of asynchronous readahead in flight ahead of the scan cursor
+    // while dropping resident pages behind it so multi-GB files stream fast on
+    // cold cache without accumulating in RSS.
+    if release_mmap && buf.len() >= (1usize << 20) {
+        crate::reader::loader::madvise_willneed(base, buf.len().min(WINDOW * 2));
+    }
+    let mut release = Release { on: release_mmap, to: 0, next: WINDOW };
+    // Ids of nine digits are read by a loop of their own.
+    if !scan_hot_lines::<false>(
+        buf, base_off, &mut pos, hot_end, safe_end, &mut lines, &mut release, u64_pool, cursor,
+        raw_names, worker_id, name_bytes, out,
+    ) || !scan_hot_lines::<true>(
+        buf, base_off, &mut pos, hot_end, safe_end, &mut lines, &mut release, u64_pool, cursor,
+        raw_names, worker_id, name_bytes, out,
+    ) {
+        return false;
     }
     while pos < safe_end {
         let line_off = lines;
@@ -2286,8 +2660,7 @@ pub(crate) fn load_parallel_file(
     kernel: &mut Kernel,
     threads: usize,
 ) -> Result<Option<usize>> {
-    let lazy = std::env::var("AITP_NDJSON_LAZY").is_ok_and(|v| v == "1");
-    load_parallel_file_with(file, file_len, kernel, threads, lazy)
+    load_parallel_file_with(file, file_len, kernel, threads, false)
 }
 
 /// [`load_parallel_file`], keeping theorem proofs used by nothing else out
@@ -2299,8 +2672,8 @@ fn load_parallel_file_with(
     threads: usize,
     lazy_proofs: bool,
 ) -> Result<Option<usize>> {
-    let timing = std::env::var("AITP_LOAD_TIMING").is_ok_and(|v| v == "1");
-    let use_mmap = std::env::var("AITP_MMAP").map_or(true, |v| v != "0");
+    let timing = false;
+    let use_mmap = true;
     let t0 = Instant::now();
 
     // 1. Parse line 1 header (`{"meta": ...}`).
@@ -2312,15 +2685,18 @@ fn load_parallel_file_with(
     let Some(first_nl) = simd::find_newline(&head_buf[..head_read]) else {
         return Ok(None);
     };
-    let Ok(header) = serde_json::from_slice::<Value>(&head_buf[..first_nl]) else {
+    let Ok(header) = json::from_slice(&head_buf[..first_nl]) else {
         return Ok(None);
     };
     let Some(meta) = header.get("meta") else {
         return Ok(None);
     };
-    if !matches!(meta["format"]["version"].as_str(), Some("3.1.0" | "3.2.0")) {
-        return Ok(None);
-    }
+    let format_v32 = match meta["format"]["version"].as_str() {
+        Some("3.1.0") => false,
+        Some("3.2.0") => true,
+        _ => return Ok(None),
+    };
+    kernel.set_format_v32(format_v32);
     let data_start = first_nl as u64 + 1;
     if data_start >= file_len {
         return Ok(Some(0));
@@ -2328,6 +2704,7 @@ fn load_parallel_file_with(
 
     let load_span = crate::profiler::enter_span("load_export");
     let workers = threads.max(1);
+    crate::arena::interner::set_workers(workers);
     let data_len = file_len - data_start;
 
     // Probe `total_ie` and `total_in` from the tail of the file.
@@ -2536,6 +2913,9 @@ fn load_parallel_file_with(
     let t_unmap1 = Instant::now();
 
     if aborted.load(Ordering::Relaxed) != 0 {
+        if MALFORMED.load(Ordering::Relaxed) {
+            return Err(Error::new("malformed export line".to_owned()));
+        }
         if timing {
             eprintln!("[aitp load_timing] fallback: direct scan aborted");
         }
@@ -2680,7 +3060,9 @@ fn load_parallel_file_with(
                                 }
                                 needed_in[type_name as usize].store(1, Ordering::Relaxed);
                             }
-                            PatchKind::Str { .. } | PatchKind::BigNat { .. } => {}
+                            PatchKind::Str { .. }
+                            | PatchKind::ByteArray { .. }
+                            | PatchKind::BigNat { .. } => {}
                         }
                     }
                     // SAFETY: each `idx` is claimed exclusively.
@@ -2727,8 +3109,8 @@ fn load_parallel_file_with(
                                         name,
                                         ty,
                                         Some(val),
-                                        lp_meta & 0x00FF_FFFF,
-                                        (lp_meta >> 24) & 0x3F,
+                                        lp_meta & 0x000F_FFFF,
+                                        lp_meta >> 20,
                                     ),
                                     ScannedDecl::Axiom {
                                         name,
@@ -2900,6 +3282,19 @@ fn load_parallel_file_with(
                         writer.write_one(p.ie as usize, Node::String(StrLit::new(s)));
                     }
                 }
+                PatchKind::ByteArray { off, len } => {
+                    let s = unsafe {
+                        std::str::from_utf8_unchecked(
+                            &c.str_bytes[off as usize..off as usize + len as usize],
+                        )
+                    };
+                    let Some(lit) = ByteArrayLit::from_hex(s) else {
+                        return Err(Error::new("malformed byteArrayVal literal".to_owned()));
+                    };
+                    unsafe {
+                        writer.write_one(p.ie as usize, Node::ByteArray(lit));
+                    }
+                }
                 PatchKind::BigNat { off, len } => {
                     let s = unsafe {
                         std::str::from_utf8_unchecked(
@@ -2917,12 +3312,9 @@ fn load_parallel_file_with(
             }
         }
     }
-    let max_name_raw = resolved_names
-        .iter()
-        .map(|n| n.raw() as usize)
-        .max()
-        .unwrap_or(0)
-        + 1;
+    // Not the maximum over `resolved_names`: slots of unneeded names are
+    // uninitialized, and garbage there sized this bitmap by up to 512 MiB.
+    let max_name_raw = max_name_bound.max(1);
     let ref_bits: Vec<std::sync::atomic::AtomicU64> = (0..max_name_raw.div_ceil(64))
         .map(|_| std::sync::atomic::AtomicU64::new(0))
         .collect();
@@ -2997,7 +3389,9 @@ fn load_parallel_file_with(
                                 }
                                 Node::Proj(rn, idx, ExprId::from_raw(st + 1).unwrap())
                             }
-                            PatchKind::Str { .. } | PatchKind::BigNat { .. } => continue,
+                            PatchKind::Str { .. }
+                            | PatchKind::ByteArray { .. }
+                            | PatchKind::BigNat { .. } => continue,
                         };
                         unsafe {
                             writer.write_one(p.ie as usize, node);
@@ -3250,16 +3644,12 @@ fn load_parallel_file_with(
     let mut n_ind_fall = 0usize;
     let mut n_ind_grp = 0usize;
     let diag_basic = diag::level() >= diag::BASIC;
-    let slow = std::env::var("AITP_SLOW")
-        .ok()
-        .and_then(|value| value.parse::<f64>().ok());
 
     for c in &all_chunks {
         for d in &c.decls {
             let line_no = c.start_line + d.line_off + 1;
             let ie_l = if d.ie_lim == 0 { c.start_ie } else { d.ie_lim };
             let in_l = if d.in_lim == 0 { c.start_in } else { d.in_lim };
-            let started = slow.map(|_| Instant::now());
             kernel.set_line(line_no);
 
             let (res, needs_discard): (Result<()>, bool) = match &d.payload {
@@ -3310,15 +3700,16 @@ fn load_parallel_file_with(
                             ty,
                             val,
                             lp_meta,
-                            height,
+                            height_meta,
                         } => {
-                            let lp_off = lp_meta & 0x00FF_FFFF;
-                            let lp_len = (lp_meta >> 24) & 0x3F;
-                            let safety = (lp_meta >> 30) as u8;
-                            let h = if height == u32::MAX {
+                            let lp_off = lp_meta & 0x000F_FFFF;
+                            let lp_len = lp_meta >> 20;
+                            let safety = (height_meta >> 30) as u8;
+                            let raw_h = height_meta & 0x3FFF_FFFF;
+                            let h = if raw_h == 0x3FFF_FFFF {
                                 u64::MAX
                             } else {
-                                u64::from(height)
+                                u64::from(raw_h)
                             };
                             (
                                 name,
@@ -3458,12 +3849,6 @@ fn load_parallel_file_with(
             if diag_basic {
                 diag::declaration_end(None, kernel.checkpoint());
             }
-            if let (Some(limit), Some(started)) = (slow, started) {
-                let seconds = started.elapsed().as_secs_f64();
-                if seconds >= limit {
-                    eprintln!("slow: line {line_no}: {seconds:.2}s");
-                }
-            }
         }
     }
     diag::read_bytes(file_len as usize, cur_line as u64);
@@ -3582,6 +3967,37 @@ mod tests {
     }
 
     #[test]
+    fn parallel_loader_handles_many_def_level_params() {
+        let mut data = String::from("{\"meta\":{\"format\":{\"version\":\"3.2.0\"}}}\n");
+        let n_params = 70u32;
+        for i in 1..=n_params {
+            data.push_str(&format!("{{\"in\":{i},\"str\":{{\"pre\":0,\"str\":\"u{i}\"}}}}\n"));
+        }
+        let def_name = n_params + 1;
+        data.push_str(&format!(
+            "{{\"in\":{def_name},\"str\":{{\"pre\":0,\"str\":\"manyParamsDef\"}}}}\n"
+        ));
+        data.push_str("{\"ie\":0,\"sort\":0}\n");
+        data.push_str("{\"ie\":1,\"sort\":0}\n");
+        let lps = (1..=n_params)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        data.push_str(&format!(
+            "{{\"def\":{{\"all\":[{def_name}],\"hints\":{{\"regular\":9}},\"levelParams\":[{lps}],\"name\":{def_name},\"safety\":\"safe\",\"type\":1,\"value\":0}}}}\n"
+        ));
+        let (path, file, len) = temp_file_with(&data);
+        let mut kernel = Kernel::default();
+        kernel.disable_arena_index();
+        kernel.defer_checks();
+        let count = load_parallel_file(&file, len, &mut kernel, 2)
+            .expect("export should load")
+            .expect("def with >= 64 levelParams must stay on parallel fast path");
+        assert_eq!(count, 1);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
     fn parallel_loader_rejects_forward_ie_reference() {
         let data = concat!(
             "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
@@ -3597,6 +4013,206 @@ mod tests {
         let res = load_parallel_file(&file, len, &mut kernel, 2).unwrap();
         assert!(res.is_none());
         let _ = std::fs::remove_file(path);
+    }
+
+    fn empty_result() -> ChunkScanResult {
+        ChunkScanResult {
+            ok: true,
+            line_start: 0,
+            line_count: 0,
+            start_line: 0,
+            start_ie: 0,
+            start_in: 7,
+            start_il: 0,
+            in_cursor: 7,
+            in_end: 9,
+            first_il: None,
+            last_il: 0,
+            patches: Vec::new(),
+            us_pool: Vec::new(),
+            str_bytes: Vec::new(),
+            levels: Vec::new(),
+            decls: Vec::new(),
+            decl_lp_pool: Vec::new(),
+        }
+    }
+
+    /// The fast path of name records gives what the general one gives.
+    #[test]
+    fn name_records_are_read_alike() {
+        let mut records = Vec::new();
+        for len in 0..70 {
+            records.push(format!(r#"{{"in":7,"str":{{"pre":3,"str":"{}"}}}}"#, "x".repeat(len)));
+        }
+        for text in ["a b", "\u{7f}", "\u{3b1}", "xxxxxxxxxxxxxxxxxxxx\u{3b1}", r"a\n", r#"\""#, "\u{1}"] {
+            records.push(format!(r#"{{"in":7,"str":{{"pre":0,"str":"{text}"}}}}"#));
+        }
+        for (id, pre) in [("7", "7"), ("8", "0"), ("6", "0"), ("07", "0"), ("7", "00"), ("7", "4294967296"), ("0", "0")] {
+            records.push(format!(r#"{{"in":{id},"str":{{"pre":{pre},"str":"x"}}}}"#));
+            for num in ["0", "12", "99999999", "123456789", "4294967295", "4294967296", "01"] {
+                records.push(format!(r#"{{"in":{id},"num":{{"i":{num},"pre":{pre}}}}}"#));
+                records.push(format!(r#"{{"in":7,"num":{{"i":{num},"pre":4}}}}"#));
+            }
+        }
+        records.push(r#"{"in":7,"str":{"pre":3,"str":"x"},"x":1}"#.into());
+        records.push(r#"{"ie":7,"sort":3}"#.into());
+        let nodes = crate::arena::interner::TempNodeSlab::new(1);
+        let mut taken = 0;
+        for record in records {
+            let line = format!("{record}\n{}", " ".repeat(200));
+            let (buf, end) = (line.as_bytes(), record.len() + 1);
+            let run = |fast: bool| {
+                let names = RawNameSlab::alloc(9).unwrap();
+                let (mut pos, mut bytes, mut out) = (0, b"before".to_vec(), empty_result());
+                let done = if fast {
+                    unsafe { try_parse_name_hot(buf.as_ptr(), &mut pos, &names, 5, &mut bytes, &mut out) }
+                } else {
+                    let mut cursor = nodes.writer().seq_cursor(0, 0);
+                    let (pool, bytes) = (&mut Vec::new(), &mut bytes);
+                    parse_non_pure_streaming(
+                        buf, &mut pos, end, 0, pool, &mut cursor, &names, 5, bytes, &mut out,
+                    )
+                    .map(|()| true)
+                };
+                let name = names.as_slice()[7];
+                let name = (name.parent, name.off_or_num, name.len, name.slab);
+                (done, pos, bytes, out.in_cursor, name)
+            };
+            let fast = run(true);
+            if fast.0 != Ok(false) {
+                taken += 1;
+                let general = run(false);
+                assert_eq!(fast.0, general.0, "{record}");
+                if fast.0.is_ok() {
+                    assert_eq!(fast, general, "{record}");
+                }
+            }
+        }
+        #[cfg(target_arch = "x86_64")]
+        assert!(taken > 80, "{taken}");
+    }
+
+    /// The fast path of constants gives what the general one gives.
+    #[test]
+    fn constant_records_are_read_alike() {
+        let mut records = Vec::new();
+        for us in ["", "0", "5,6", "1,2,3,4", "4294967295,1234567890,99999999,1", "1,2,3,4,5"] {
+            for id in ["7", "8", "6", "07", "71"] {
+                records.push(format!(r#"{{"const":{{"name":3,"us":[{us}]}},"ie":{id}}}"#));
+            }
+        }
+        for us in [",", "1,", "01", "1 ", "4294967296"] {
+            records.push(format!(r#"{{"const":{{"name":3,"us":[{us}]}},"ie":7}}"#));
+        }
+        for name in ["0", "4294967295", "4294967296", "x", ""] {
+            records.push(format!(r#"{{"const":{{"name":{name},"us":[1]}},"ie":7}}"#));
+        }
+        records.push(r#"{"const":{"name":3,"us":[1]},"ie":7} "#.into());
+        let nodes = TempNodeSlab::new(9);
+        let mut taken = 0;
+        for record in records {
+            let line = format!("{record}\n{}", " ".repeat(200));
+            let (buf, end) = (line.as_bytes(), record.len() + 1);
+            let run = |fast: bool| {
+                let names = RawNameSlab::alloc(9).unwrap();
+                let mut cursor = nodes.writer().seq_cursor(7, 9);
+                let (mut pos, mut out) = (0, empty_result());
+                out.us_pool.push(9);
+                let done = if fast {
+                    let id = IdAscii::<false>::new(7);
+                    unsafe { try_parse_const_hot(buf.as_ptr(), &mut pos, &mut cursor, &id, &mut out) }
+                } else {
+                    let (pool, bytes) = (&mut Vec::new(), &mut Vec::new());
+                    parse_non_pure_streaming(
+                        buf, &mut pos, end, 0, pool, &mut cursor, &names, 5, bytes, &mut out,
+                    )
+                    .map(|()| true)
+                };
+                let patches: Vec<_> = out
+                    .patches
+                    .iter()
+                    .map(|p| match p.kind {
+                        PatchKind::Const { name, us_off, us_len, in_lim, il_lim } => {
+                            (p.ie, name, us_off, us_len, in_lim, il_lim)
+                        }
+                        _ => panic!("no constant"),
+                    })
+                    .collect();
+                (done, pos, cursor.index(), patches, out.us_pool)
+            };
+            let fast = run(true);
+            if fast.0 == Ok(false) {
+                assert!(fast.3.is_empty() && fast.4 == [9], "{record}");
+            } else {
+                taken += 1;
+                assert_eq!(fast, run(false), "{record}");
+            }
+        }
+        assert_eq!(taken, 7);
+    }
+
+    #[test]
+    fn hot_numbers_match_std() {
+        let read = |text: &str, after: &str| {
+            let line = format!("{text}{after}{}", " ".repeat(32));
+            let mut pos = 0;
+            let number = unsafe { parse_u32_hot(line.as_ptr(), &mut pos) }.map(|n| (n, pos));
+            let mut skipped = 0;
+            let skips = unsafe { skip_u32_hot(line.as_ptr(), &mut skipped) };
+            if number.is_some() || text.len() < 10 {
+                assert_eq!(skips.then_some(skipped), number.map(|(_, end)| end), "{text}");
+            }
+            number
+        };
+        let numbers = (0..10).flat_map(|k| {
+            let ten = 10u64.pow(k);
+            [ten - 1, ten, ten + 1, 7 * ten, 123_456_789 % ten, 9_876_543_210 % ten]
+        });
+        for n in numbers.chain([u64::from(u32::MAX), u64::from(u32::MAX) + 1, 9_999_999_999]) {
+            let text = n.to_string();
+            let want = u32::try_from(n).ok().map(|n| (n, text.len()));
+            for after in [",", "}", "]", "\n", "/", ":"] {
+                assert_eq!(read(&text, after), want, "{text}{after}");
+                assert_eq!(read(&format!("0{text}"), after), None, "0{text}{after}");
+            }
+        }
+        for text in ["", "-1", "x", "/", ":"] {
+            assert_eq!(read(text, ","), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn id_text_counts_up() {
+        fn check<const WIDE: bool>(id: &IdAscii<WIDE>, n: u32) {
+            assert_eq!(id.val, n);
+            let turned = n % WIDE_ID * 10 + n / WIDE_ID;
+            for m in [n, n + 1, n / 10, turned] {
+                let line = format!("{m}}}{}", " ".repeat(16));
+                let hit = unsafe { id.matches(line.as_ptr(), 0) } && line.as_bytes()[id.len] == b'}';
+                assert_eq!(hit, m == n && (WIDE || n < WIDE_ID), "{m} for {n}");
+            }
+        }
+        fn count<const WIDE: bool>() {
+            for start in [0, 95, 8_990, 999_985, 9_999_990, 99_999_970, 111_111_110, 999_999_980] {
+                let mut id = IdAscii::<WIDE>::new(start);
+                for n in start..start + 2_000 {
+                    check(&id, n);
+                    check(&IdAscii::<WIDE>::new(n), n);
+                    id.bump();
+                }
+            }
+        }
+        count::<false>();
+        count::<true>();
+    }
+
+    #[test]
+    fn eight_digits_reads_every_place() {
+        for n in (0..100_000_000u32).step_by(98_765).chain([0, 1, 99_999_999, 12_345_678]) {
+            let text = format!("{n:08}");
+            let x = u64::from_le_bytes(text.as_bytes().try_into().unwrap());
+            assert_eq!(eight_digits(x - 0x3030_3030_3030_3030), n);
+        }
     }
 
     #[test]
