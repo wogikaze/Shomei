@@ -626,21 +626,30 @@ impl FileElab {
 
     /// The notations in force with `syntax` (the reader's macros at a command), turned around for display: for
     /// each constant that a notation's template applies to the notation's terms, the notation.
-    pub fn notations(&mut self, syntax: &crate::front::macros::Snapshot) -> rustc_hash::FxHashMap<Name, crate::display::Notation> {
-        let mut out = rustc_hash::FxHashMap::default();
+    pub fn notations(&mut self, syntax: &crate::front::macros::Snapshot) -> crate::display::Notations {
+        let mut out = crate::display::Notations::default();
         for def in syntax.newest() {
             // The parser of a notation is declared under the name of its kind.
             let Some(value) = self.e.m.env.get_eager(def.kind).and_then(|c| c.value_if_ready()) else { continue };
             let Some(shape) = crate::display::parser_shape(&self.e.m.st, value) else { continue };
             if let Some((constant, notation)) = crate::display::notation_of(def, &shape) {
-                out.insert(constant, notation);
+                out.declared.insert(constant, notation);
             }
         }
-        out
+        // The builtins for the notations that code displays.
+        let names = &self.e.m.st.names;
+        let find = |name: &str| {
+            let mut at = Name::ANON;
+            for part in name.split('.') {
+                at = names.find_str(at, part)?;
+            }
+            Some(at)
+        };
+        out.with_builtins(&find, &|n| names.builtin_in_force(n))
     }
 
     /// The term as text for a reader: notations for the constants that have one, implicit arguments left out.
-    pub fn readable(&mut self, term: shomei_store::ExprId, notations: &rustc_hash::FxHashMap<Name, crate::display::Notation>) -> String {
+    pub fn readable(&mut self, term: shomei_store::ExprId, notations: &crate::display::Notations) -> String {
         // The binder kinds of a constant's arguments, from its type.
         let kinds = {
             let m = &self.e.m;
@@ -655,7 +664,7 @@ impl FileElab {
                 out
             }
         };
-        crate::display::Display::new(&self.e.m.st).with_notations(notations, &kinds).readable(term.into())
+        crate::display::Display::new(&self.e.m.st).with_notations(notations, &OfConstants(&self.e.m), &kinds).readable(term.into())
     }
 
     /// The term as text that is meant to read back as the term (whether it does is for the caller to see).
@@ -667,7 +676,7 @@ impl FileElab {
     /// see).  `closed`: the text is read on its own, up to the names of its binders (a binder under another of
     /// its name is named anew).  `escaped`: the binder names to write between `«` and `»`, the words that are
     /// tokens where the text is read.  `limit`: the bytes the text may have.
-    pub fn written(&self, term: shomei_store::ExprId, form: crate::display::Form, notations: &rustc_hash::FxHashMap<Name, crate::display::Notation>, closed: bool, escaped: &rustc_hash::FxHashSet<String>, limit: usize) -> Written {
+    pub fn written(&self, term: shomei_store::ExprId, form: crate::display::Form, notations: &crate::display::Notations, closed: bool, escaped: &rustc_hash::FxHashSet<String>, limit: usize) -> Written {
         let m = &self.e.m;
         // The binder kinds of a constant's arguments, from its type.
         let kinds = move |c: Name| -> Vec<crate::expr::BI> {
@@ -681,10 +690,12 @@ impl FileElab {
             out
         };
         let follow = move |c: Name, applied: usize| -> bool { m.env.get_eager(c).is_some_and(|constant| crate::display::levels_follow(&m.st, &constant.lparams, constant.ty, applied)) };
-        let display = crate::display::Display::new(&m.st).escaping(escaped).limited(limit).with_notations(notations, &kinds).with_levels(&follow);
+        let known = OfConstants(m);
+        let display = crate::display::Display::new(&m.st).escaping(escaped).limited(limit).with_notations(notations, &known, &kinds).with_levels(&follow);
         let display = if closed { display.renaming() } else { display };
         let text = match form {
-            crate::display::Form::Short => display.short(term.into()),
+            crate::display::Form::Short => display.short(term.into(), true),
+            crate::display::Form::Plain => display.short(term.into(), false),
             crate::display::Form::Explicit => display.reparsable(term.into()),
         };
         Written { text, unwritable: display.unwritable(), too_long: display.too_long() }
@@ -760,3 +771,20 @@ const _: () = {
     shared::<crate::front::ParsedFile>();
     shared::<Info>();
 };
+
+/// What the display asks of the constants of the environment.
+struct OfConstants<'a>(&'a crate::meta::Meta);
+
+impl crate::display::Known for OfConstants<'_> {
+    fn constant(&self, c: Name) -> Option<(&[Name], crate::expr::Expr)> {
+        self.0.env.get_eager(c).map(|c| (&c.lparams[..], c.ty))
+    }
+
+    fn coercion(&self, c: Name) -> Option<(crate::info::CoeKind, usize, usize)> {
+        self.0.info.coes.get(&c).map(|i| (i.kind, i.num_args as usize, i.coercee as usize))
+    }
+
+    fn projection(&self, c: Name) -> Option<usize> {
+        self.0.info.projections.get(&c).filter(|p| !p.from_class).map(|p| p.nparams as usize)
+    }
+}

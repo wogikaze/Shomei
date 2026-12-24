@@ -62,6 +62,8 @@ pub struct DisplayReport {
     pub readable_bytes: usize,
     /// The marked texts that are in the short form (the others have everything written).
     pub short: usize,
+    /// Of those, the ones written with the display builtins (as a reader is shown the term, but for types).
+    pub shown: usize,
     /// Why short texts did not read back, each with how many, and the first texts of each kind.
     pub short_reasons: BTreeMap<String, usize>,
     pub short_examples: BTreeMap<String, Vec<String>>,
@@ -77,7 +79,7 @@ impl DisplayReport {
     pub fn summary(&self) -> String {
         let rate = |marked: usize, all: usize| 100.0 * marked as f64 / all.max(1) as f64;
         format!(
-            "{} statements in {} modules in {:.1} s: {} read back ({:.1} %), of the {} written in the sources {} ({:.1} %); {} parts: {} read back ({:.1} %); {} texts not marked have what no text can write, {} written again with a binder's name in «»; {} violations; {} of the marked texts are in the short form; {} bytes a marked statement, {} bytes a statement for a reader",
+            "{} statements in {} modules in {:.1} s: {} read back ({:.1} %), of the {} written in the sources {} ({:.1} %); {} parts: {} read back ({:.1} %); {} texts not marked have what no text can write, {} written again with a binder's name in «»; {} violations; {} of the marked texts are in the short form, {} with the display builtins; {} bytes a marked statement, {} bytes a statement for a reader",
             self.statements,
             self.modules,
             self.seconds,
@@ -93,6 +95,7 @@ impl DisplayReport {
             self.escaped,
             self.violations.len(),
             self.short,
+            self.shown,
             self.bytes / self.statements_marked.max(1),
             self.readable_bytes / self.statements.max(1),
         )
@@ -125,7 +128,7 @@ impl Item {
     }
 
     /// Write the term in the form `form`.
-    fn write(&mut self, elab: &FileElab, form: Form, notations: &rustc_hash::FxHashMap<shomei_elab::name::Name, shomei_elab::display::Notation>) {
+    fn write(&mut self, elab: &FileElab, form: Form, notations: &shomei_elab::display::Notations) {
         let written = elab.written(self.term, form, notations, !self.part, &self.escaped, TEXT_LIMIT);
         (self.text, self.unwritable, self.too_long) = (written.text, written.unwritable, written.too_long);
     }
@@ -278,9 +281,9 @@ fn display_module(prepared: &mut crate::statements::Prepared, module: &HostModul
     let mut second = reader(prepared, module, READER, &header)?;
     second.set_step_budget(Some(10 * READ_BACK_STEPS));
     // The short form first; what does not read back in it, with everything written.
-    for form in [Form::Short, Form::Explicit] {
+    for form in [Form::Short, Form::Plain, Form::Explicit] {
         read_back(prepared, module, &header, &mut elab, &mut second, &notations, form, &mut items, report)?;
-        if form == Form::Short {
+        if form == Form::Plain {
             for item in items.iter().filter(|i| i.marked.is_none()) {
                 let (why, more) = item.reason.clone().unwrap_or_else(|| ("the text was not read".to_string(), None));
                 *report.short_reasons.entry(why.clone()).or_default() += 1;
@@ -300,7 +303,8 @@ fn display_module(prepared: &mut crate::statements::Prepared, module: &HostModul
         }
         match (&item.marked, &item.reason) {
             (Some(form), _) => {
-                report.short += (*form == Form::Short) as usize;
+                report.short += (*form != Form::Explicit) as usize;
+                report.shown += (*form == Form::Short) as usize;
                 if item.part {
                     report.parts_marked += 1;
                 } else {
@@ -344,7 +348,7 @@ fn read_back(
     header: &str,
     elab: &mut FileElab,
     second: &mut FileElab,
-    notations: &rustc_hash::FxHashMap<shomei_elab::name::Name, shomei_elab::display::Notation>,
+    notations: &shomei_elab::display::Notations,
     form: Form,
     items: &mut [Item],
     report: &mut DisplayReport,
