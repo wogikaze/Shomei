@@ -228,6 +228,7 @@ impl Meta {
 
     /// `isDefEq`: unify, keeping assignments only on success.
     pub fn is_def_eq(&mut self, t: Expr, s: Expr) -> R<bool> {
+        let _clock = crate::clock::enter(crate::clock::Work::DefEq);
         #[cfg(feature = "meta-profile")]
         let _scope = self.profile_defeq(t, s, true);
         // Lean's `isExprDefEq` resets the permanent cache on every call: a result without metavariables in `t` and

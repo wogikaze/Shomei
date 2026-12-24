@@ -762,6 +762,7 @@ impl<C: Core> Elab<C> {
     /// Lean's `Simp.main`: one run of the simplifier on `e` from a fresh state (no steps taken, empty caches); the
     /// context's statistics accumulate across runs.
     pub fn simp_main(&mut self, ctx: &mut SimpCtx, e: Expr) -> R<SRes> {
+        let _clock = crate::clock::enter(crate::clock::Work::Simp);
         ctx.steps = 0;
         ctx.cache.clear();
         ctx.dsimp_cache.clear();
@@ -4172,6 +4173,7 @@ impl<C: Core> Elab<C> {
     /// Lean's `dsimp` on a term: `rfl` lemmas and reductions, bottom-up, proofs and literals left
     /// alone.
     pub fn dsimp(&mut self, ctx: &mut SimpCtx, e: Expr) -> R<Expr> {
+        let _clock = crate::clock::enter(crate::clock::Work::Simp);
         if !ctx.cfg.dsimp {
             return Ok(e);
         }
@@ -4736,6 +4738,7 @@ impl<C: Core> Elab<C> {
     /// Lean's `simpTarget`/`simpGoal` on the main goal's target: the goal is closed when it becomes
     /// `True`, replaced otherwise.
     pub fn simp_target(&mut self, ctx: &mut SimpCtx, g: u32) -> R<Option<u32>> {
+        let _clock = crate::clock::enter(crate::clock::Work::Simp);
         let d = self.m.mdecl(g);
         let (t, lctx) = (d.ty, d.lctx);
         self.m.set_lctx(lctx);
@@ -4778,6 +4781,7 @@ impl<C: Core> Elab<C> {
     /// starts from `eq_self` and `iff_self`) and the arguments: lemmas (`←` reversed), definitions to
     /// unfold, simp sets, hypotheses (`*`), erasures (`-x`).
     pub(super) fn simp_ctx(&mut self, only: bool, config: &Syntax, args: &Syntax, kind: super::simp_args::SimpKind, goals: &[u32]) -> R<SimpCtx> {
+        let _clock = crate::clock::enter(crate::clock::Work::Simp);
         let simp = self.m.n("simp");
         Ok(self.mk_simp_context(config, only, args, kind, simp, goals)?.ctx)
     }
@@ -5467,6 +5471,7 @@ impl<C: Core> Elab<C> {
     /// Lean's `simpLocation`: `simpGoal` on the main goal at the location's hypotheses (at `*`, the nondependent
     /// propositional ones) and its target; the main goal replaced by the result. The run's statistics.
     pub(crate) fn simp_location(&mut self, ctx: &mut SimpCtx, loc: &Syntax, goals: &mut Vec<u32>) -> R<super::simp_stats::SimpStats> {
+        let _clock = crate::clock::enter(crate::clock::Work::Simp);
         let g = self.main_goal_pub(goals)?;
         let (hyps, target) = self.simp_location_targets(&self.expand_location(loc), g)?;
         let (r, stats) = self.with_goal_type_check_note(g, |me| me.simp_goal(ctx, g, target, &hyps, Default::default()))?;
@@ -5498,6 +5503,7 @@ impl<C: Core> Elab<C> {
     /// `stats` extended. `None` when the goal closed, else the hypotheses asserted anew and the new goal.
     pub(crate) fn simp_goal(&mut self, ctx: &mut SimpCtx, g: u32, target: bool, hyps: &[u32], stats: super::simp_stats::SimpStats)
         -> R<(Option<(Vec<u32>, u32)>, super::simp_stats::SimpStats)> {
+        let _clock = crate::clock::enter(crate::clock::Work::Simp);
         ctx.stats = stats;
         let r = self.simp_goal_core(ctx, g, hyps, target);
         let stats = std::mem::take(&mut ctx.stats);
@@ -5634,6 +5640,7 @@ impl<C: Core> Elab<C> {
     /// with the new hypothesis (`Eq.mp`).
     /// `simpLocalDecl`: the goal with the hypothesis `x` simplified, `None` when it closed.
     pub(super) fn simp_hyp_open(&mut self, ctx: &mut SimpCtx, g: u32, x: u32) -> R<Option<u32>> {
+        let _clock = crate::clock::enter(crate::clock::Work::Simp);
         Ok(match self.simp_hyp(ctx, g, x)? {
             HypResult::Closed => None,
             HypResult::Same => Some(g),
@@ -5746,6 +5753,7 @@ impl<C: Core> Elab<C> {
     /// extended.
     pub(crate) fn simp_all(&mut self, ctx: &mut SimpCtx, g: u32, stats: super::simp_stats::SimpStats)
         -> R<(Option<u32>, super::simp_stats::SimpStats)> {
+        let _clock = crate::clock::enter(crate::clock::Work::Simp);
         ctx.stats = stats;
         let r = self.simp_all_core(ctx, g);
         let stats = std::mem::take(&mut ctx.stats);

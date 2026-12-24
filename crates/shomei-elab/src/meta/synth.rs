@@ -276,6 +276,7 @@ fn trace_result(result: Option<Expr>) -> MsgData {
 impl Meta {
     /// `synthInstance?`: an instance of the class `ty`, if one is found.
     pub fn synth_instance(&mut self, ty: Expr) -> R<Option<Expr>> {
+        let _clock = crate::clock::enter(crate::clock::Work::Instances);
         self.sync_reducibility();
         let eta_saved = (!self.eta_struct).then(|| self.enter_eta_struct(true));
         let zeta_saved = (!self.zeta_delta).then(|| {

@@ -87,6 +87,30 @@ pub struct Stage {
     pub instructions: Option<u64>,
 }
 
+/// One of several kinds of work that alternate within a stage, to be told apart at its end ([`Meter::split`]).
+pub struct Part {
+    name: &'static str,
+    wall: Duration,
+    cpu: Duration,
+    begun: (Instant, Duration),
+}
+
+impl Part {
+    pub fn new(name: &'static str) -> Self {
+        Self { name, wall: Duration::ZERO, cpu: Duration::ZERO, begun: (Instant::now(), cpu_time()) }
+    }
+
+    pub fn begin(&mut self) {
+        self.begun = (Instant::now(), cpu_time());
+    }
+
+    /// What passed since [`Part::begin`] was this part's: the time, and the processor time of every thread.
+    pub fn end(&mut self) {
+        self.wall += self.begun.0.elapsed();
+        self.cpu += cpu_time().saturating_sub(self.begun.1);
+    }
+}
+
 /// Records the stages of a run.
 pub struct Meter {
     counter: Option<Instructions>,
@@ -125,17 +149,16 @@ impl Meter {
         (self.wall, self.cpu, self.instructions) = (wall, cpu, instructions);
     }
 
-    /// End the stage that began at the last call as several: `parts`, each with the time measured for it inside
-    /// the stage, and `rest` with what is left.  (The processor time of a part is taken as its time: the parts
-    /// run on this thread.)
-    pub fn split(&mut self, parts: &[(&'static str, Duration)], rest: &'static str) {
+    /// End the stage that began at the last call as several: `parts`, each with what was measured for it inside the
+    /// stage, and `rest` with what is left.
+    pub fn split(&mut self, parts: &[Part], rest: &'static str) {
         self.lap(rest);
         let whole = self.stages.pop().expect("the stage just ended");
-        let taken: Duration = parts.iter().map(|(_, time)| *time).sum();
-        for &(name, time) in parts {
-            self.stages.push(Stage { name, wall: time, cpu: time.min(whole.cpu), instructions: None });
+        for part in parts {
+            self.stages.push(Stage { name: part.name, wall: part.wall, cpu: part.cpu, instructions: None });
         }
-        self.stages.push(Stage { name: rest, wall: whole.wall.saturating_sub(taken), cpu: whole.cpu.saturating_sub(taken), instructions: whole.instructions });
+        let taken = |of: fn(&Part) -> Duration| -> Duration { parts.iter().map(of).sum() };
+        self.stages.push(Stage { name: rest, wall: whole.wall.saturating_sub(taken(|p| p.wall)), cpu: whole.cpu.saturating_sub(taken(|p| p.cpu)), instructions: whole.instructions });
     }
 
     /// The sum of the stages.

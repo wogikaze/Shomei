@@ -22,6 +22,7 @@ use crate::elab_data;
 use crate::pack_build::{PackOptions, build_pack, is_current, locate};
 use crate::project::{dependency_roots, outside_pack, project_modules};
 use rustc_hash::{FxHashMap, FxHashSet};
+use shomei_elab::clock::{Split, Timer};
 use shomei_elab::driver::{FileElab, ImportOf, Stated, Syntax, read_records};
 use shomei_elab::elab::lean_meta::catalog;
 use shomei_elab::env::consts_of_decl;
@@ -94,10 +95,13 @@ pub struct TheoremRecord {
     pub command: usize,
     pub line: usize,
     pub verdict: Verdict,
+    /// The processor time the statement took.
     pub seconds: f64,
     /// What Shomei made of the theorem's proof, and the time that took.
     pub proof: Proof,
     pub proof_seconds: f64,
+    /// Where the time of both went (all of it `rest` while the clock is off).
+    pub split: Split,
     /// The parts its proof was taken into, when proofs are taken apart.
     pub parts: Vec<crate::parts::PartRecord>,
 }
@@ -1540,7 +1544,7 @@ impl<'a> Run<'a> {
         let Some(stubbed) = stubbed.filter(|_| left_out.is_none()) else {
             let verdict = Verdict::Unsupported(left_out.unwrap_or_default());
             let name = host_name(self);
-            self.report.theorems.push(TheoremRecord { module: module.display.clone(), name, command: k, line, verdict, seconds: 0.0, proof: Proof::NotTried, proof_seconds: 0.0, parts: Vec::new() });
+            self.report.theorems.push(TheoremRecord { module: module.display.clone(), name, command: k, line, verdict, seconds: 0.0, proof: Proof::NotTried, proof_seconds: 0.0, split: Split::default(), parts: Vec::new() });
             return;
         };
         // What the command came to with holes stands when nothing it read has arrived since.
@@ -1550,10 +1554,10 @@ impl<'a> Run<'a> {
             let name = host_name(self);
             if stands.is_some() { self.report.kept.push(name) } else { self.report.remade.push(name) }
         }
-        let (stated, outcome, seconds) = match stands {
-            Some((stated, errors, unsupported, seconds)) => (stated, shomei_elab::driver::Outcome { consts: Vec::new(), errors, unsupported }, seconds),
+        let (stated, outcome, seconds, split) = match stands {
+            Some((stated, errors, unsupported, seconds)) => (stated, shomei_elab::driver::Outcome { consts: Vec::new(), errors, unsupported }, seconds, Split::default()),
             None => {
-                let started = Instant::now();
+                let started = Timer::start();
                 // With nothing of the host's to take up, a theorem stays as Shomei made it (an example makes none).
                 let keep = self.work.native && declared.is_some();
                 if self.work.holes {
@@ -1563,12 +1567,13 @@ impl<'a> Run<'a> {
                 shomei_elab::tactic_dump::pause(true);
                 let (stated, outcome) = self.elab.statement(&stubbed, syntax.clone(), keep);
                 shomei_elab::tactic_dump::pause(false);
-                let seconds = started.elapsed().as_secs_f64();
+                let (time, split) = started.stop();
+                let seconds = time.as_secs_f64();
                 if self.work.holes {
                     let reads = shomei_elab::reads::take();
                     self.made[k] = Some(Optimistic { reads, clean: true, theorem: Some((stated.clone(), outcome.errors.clone(), outcome.unsupported.clone(), seconds)) });
                 }
-                (stated, outcome, seconds)
+                (stated, outcome, seconds, split)
             }
         };
         if let Ok(wanted) = std::env::var("SHOMEI_DEBUG_THEOREM")
@@ -1601,7 +1606,7 @@ impl<'a> Run<'a> {
             if matches!(verdict, Verdict::Agrees) {
                 agreeing.push(self.report.theorems.len());
             }
-            self.report.theorems.push(TheoremRecord { module: module.display.clone(), name, command: k, line, verdict, seconds, proof: Proof::NotTried, proof_seconds: 0.0, parts: Vec::new() });
+            self.report.theorems.push(TheoremRecord { module: module.display.clone(), name, command: k, line, verdict, seconds, proof: Proof::NotTried, proof_seconds: 0.0, split, parts: Vec::new() });
         }
         // The proof, for a theorem whose statement is Shomei's: the command once more with its proof.  What it
         // adds to the environment is given up as the statement's was (the host's part of the command is taken up
@@ -1609,7 +1614,7 @@ impl<'a> Run<'a> {
         if self.work.proofs && !self.work.native && !self.work.holes && declared.is_some() && agreeing.len() == 1 {
             let with_proof = theorem_command(self.elab.names(), &command.stx, false, true);
             if let Some(with_proof) = with_proof {
-                let started = Instant::now();
+                let started = Timer::start();
                 let (_, outcome) = self.elab.proof(&with_proof, syntax.clone());
                 let parts: Vec<crate::parts::PartRecord> = self
                     .elab
@@ -1637,7 +1642,9 @@ impl<'a> Run<'a> {
                 let record = &mut self.report.theorems[agreeing[0]];
                 record.proof = proof;
                 record.parts = parts;
-                record.proof_seconds = started.elapsed().as_secs_f64();
+                let (time, split) = started.stop();
+                record.proof_seconds = time.as_secs_f64();
+                record.split += split;
             }
         }
         if !judged {
@@ -1647,7 +1654,7 @@ impl<'a> Run<'a> {
                 Verdict::Failed(outcome.errors.first().cloned().unwrap_or_else(|| "no theorem was made".into()))
             };
             let name = host_name(self);
-            self.report.theorems.push(TheoremRecord { module: module.display.clone(), name, command: k, line, verdict, seconds, proof: Proof::NotTried, proof_seconds: 0.0, parts: Vec::new() });
+            self.report.theorems.push(TheoremRecord { module: module.display.clone(), name, command: k, line, verdict, seconds, proof: Proof::NotTried, proof_seconds: 0.0, split, parts: Vec::new() });
         }
     }
 }

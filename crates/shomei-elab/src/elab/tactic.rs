@@ -340,6 +340,7 @@ impl<C: Core> Elab<C> {
     /// sequence (`nullKind`).
     fn eval_tactic_step(&mut self, stx: &Syntax, goals: &mut Goals) -> R<()> {
         crate::units::unit(crate::units::Path::Traverse);
+        let _clock = (crate::clock::is_on() && crate::clock::is_decision_procedure(&self.m.st_ref().names.display(stx.kind()).to_string())).then(|| crate::clock::enter(crate::clock::Work::Decision));
         let run = |me: &mut Self, goals: &mut Goals| me.with_tactic_info(stx, stx.kind(), goals, |me, gs| me.eval_tactic_core(stx, gs));
         if stx.kind() == self.k.null || stx.is_missing() {
             return run(self, goals);

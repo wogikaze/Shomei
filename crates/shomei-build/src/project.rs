@@ -28,12 +28,13 @@ mod module;
 
 use crate::{
     kernel::{Checker, Outcome, Refusal, mentioned},
-    measure::{Meter, Stage, peak_memory, stages_json},
+    measure::{Meter, Part, Stage, peak_memory, stages_json},
     pack_build::{PackOptions, build_pack, is_current, locate},
 };
 use module::{Found, Plan, Progress, ProjectModule};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sha2::{Digest, Sha256};
+use shomei_elab::clock::{self, Split, Timer, WORKS};
 use shomei_host::{
     DeclFiles, ExportRequest, Host, HostError, Level, Workspace,
     read::{read_aux, read_decls, read_modules},
@@ -50,7 +51,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 type Result<T> = std::result::Result<T, HostError>;
@@ -143,6 +144,11 @@ pub struct ProjectOptions {
     /// column each declaration begins at), as a copy with changes inside proofs does.  For judging changed
     /// proofs (`quality/conformance.md`, 証明破壊) without building the project again.
     pub overlay: Option<std::sync::Arc<FxHashMap<String, String>>>,
+    /// Divide the processor time of the elaboration by kinds of work ([`shomei_elab::clock`]).
+    pub clock: bool,
+    /// Have the official Lean say what time each declaration takes it ([`crate::host_times`]), with so many of its
+    /// processes at once: the weights of the self rate.  None: not asked for.
+    pub host_times: Option<usize>,
 }
 
 impl Default for ProjectOptions {
@@ -165,6 +171,8 @@ impl Default for ProjectOptions {
             proofs: true,
             parts: None,
             overlay: None,
+            clock: false,
+            host_times: None,
         }
     }
 }
@@ -244,9 +252,18 @@ pub struct DeclRecord {
     pub axioms: Vec<String>,
     /// Depends on an axiom that trusts the compiler.
     pub compiler_trust: bool,
+    /// The processor time of the kernel's check of the declaration.
     pub kernel_time: Duration,
-    /// The time Shomei took to elaborate what it made of the declaration.
+    /// The processor time of the kernel's check of the theorem as Shomei proved it, when it proved it: what the
+    /// check costs of a theorem that is Shomei's own.
+    pub own_kernel_time: Duration,
+    /// The processor time Shomei took to elaborate what it made of the declaration.
     pub elab_time: Duration,
+    /// Where that went ([`ProjectOptions::clock`]).
+    pub split: Split,
+    /// The processor time the official Lean takes for the command that declares it, when it was asked
+    /// ([`ProjectOptions::host_times`]) and this is the first declaration of the command.
+    pub host_time: Option<Duration>,
     /// The parts its proof was taken into ([`ProjectOptions::parts`]).
     pub parts: Vec<crate::parts::PartRecord>,
 }
@@ -266,6 +283,9 @@ pub struct ModuleRecord {
     pub decls: Vec<DeclRecord>,
     /// The time the host reported for building the module, when it built it.
     pub host_time: Option<Duration>,
+    /// What the official Lean takes for the module besides its declarations, when it was asked: its imports, and
+    /// the commands that declare nothing.
+    pub host_rest: Option<(Duration, Duration)>,
 }
 
 /// The result of checking a project.
@@ -280,6 +300,8 @@ pub struct ProjectReport {
     pub kernel: KernelPolicy,
     /// The modules went through the stages below the module's.
     pub staged: bool,
+    /// The processor time of the elaboration was divided by kinds of work.
+    pub clocked: bool,
     pub modules: Vec<ModuleRecord>,
     /// Statements Shomei made that are not the host's (candidates for a
     /// violation of S2): the declarations are the host's.
@@ -343,6 +365,41 @@ impl ProjectReport {
             }
         }
         t
+    }
+
+    /// The share of the declarations that are Shomei's own, weighted by the time the official Lean takes for each.
+    /// None when it was not asked for its times.
+    pub fn self_rate_by_time(&self) -> Option<f64> {
+        let (mut own, mut all) = (Duration::ZERO, Duration::ZERO);
+        for decl in self.modules.iter().filter(|m| !m.dependency).flat_map(|m| &m.decls) {
+            let Some(time) = decl.host_time else { continue };
+            all += time;
+            if decl.origin == Origin::Own {
+                own += time;
+            }
+        }
+        (!all.is_zero()).then(|| own.as_secs_f64() / all.as_secs_f64())
+    }
+
+    /// The parts of proofs ([`ProjectOptions::parts`]) Shomei proved, and all of them.
+    pub fn parts(&self) -> (usize, usize) {
+        let parts = || self.modules.iter().filter(|m| !m.dependency).flat_map(|m| &m.decls).flat_map(|d| &d.parts);
+        (parts().filter(|p| p.outcome == shomei_elab::elab::sub_proof::PartOutcome::Proved).count(), parts().count())
+    }
+
+    /// What the declarations cost: how many Shomei elaborated something of (`own` alone, or all), the processor time
+    /// of that by kind of work, and the kernel's.
+    pub fn costs(&self, own: bool) -> (usize, Split, Duration) {
+        let mut costs = (0, Split::default(), Duration::ZERO);
+        for decl in self.modules.iter().filter(|m| !m.dependency).flat_map(|m| &m.decls) {
+            if (own && decl.origin != Origin::Own) || decl.elab_time.is_zero() {
+                continue;
+            }
+            costs.0 += 1;
+            costs.1 += decl.split;
+            costs.2 += decl.own_kernel_time;
+        }
+        costs
     }
 
     /// The exit code of `shomei check` (`toolchain/cli.md`): 0 when every
@@ -413,11 +470,30 @@ impl ProjectReport {
             t.decls, t.checked, t.failed, t.disallowed, t.incomplete, t.undecided, t.unverified
         ));
         // The share of declarations Shomei elaborated itself, by number and
-        // weighted by the host's time.  The weight needs the host's time
-        // per declaration; with none of its own, both are zero.
+        // weighted by the host's time (`null` when the host was not asked
+        // for its times); with none of its own, both are zero.
         let rate = if t.decls == 0 { 0.0 } else { t.own as f64 / t.decls as f64 };
-        let by_time = if t.own == 0 { "0.000000" } else { "null" };
-        out.push_str(&format!("\"selfRate\":{{\"byCount\":{rate:.6},\"byTime\":{by_time}}},"));
+        let by_time = match self.self_rate_by_time() {
+            _ if t.own == 0 => "0.000000".to_string(),
+            Some(rate) => format!("{rate:.6}"),
+            None => "null".to_string(),
+        };
+        let by_part = match self.parts() {
+            (_, 0) => "null".to_string(),
+            (proved, all) => format!("{:.6}", proved as f64 / all as f64),
+        };
+        out.push_str(&format!("\"selfRate\":{{\"byCount\":{rate:.6},\"byTime\":{by_time},\"byPart\":{by_part}}},"));
+        for (what, own) in [("elaborated", false), ("own", true)] {
+            let (count, split, kernel) = self.costs(own);
+            let works: Vec<String> = WORKS.iter().map(|&w| format!("{}:{:.6}", quote(w.name()), split.of(w).as_secs_f64())).collect();
+            out.push_str(&format!(
+                "\"{what}Cost\":{{\"declarations\":{count},\"elabSeconds\":{:.6},\"divided\":{},\"byWork\":{{{}}},\"kernelSeconds\":{:.6}}},",
+                split.total().as_secs_f64(),
+                self.clocked,
+                works.join(","),
+                kernel.as_secs_f64()
+            ));
+        }
         out.push_str(&format!(
             "\"fallback\":{{\"module\":{},\"declaration\":{},\"proofBody\":{},\"partialProof\":0}},",
             t.module, t.declaration, t.proof_body
@@ -458,6 +534,9 @@ impl ProjectReport {
                 Some(time) => out.push_str(&format!("\"hostSeconds\":{:.3},", time.as_secs_f64())),
                 None => out.push_str("\"hostSeconds\":null,"),
             }
+            if let Some((imports, other)) = module.host_rest {
+                out.push_str(&format!("\"hostImportSeconds\":{:.6},\"hostOtherSeconds\":{:.6},", imports.as_secs_f64(), other.as_secs_f64()));
+            }
             out.push_str("\"declarations\":[");
             for (j, decl) in module.decls.iter().enumerate() {
                 if j > 0 {
@@ -477,11 +556,19 @@ impl ProjectReport {
                     out.push_str(&format!(",\"reason\":{}", quote(reason)));
                 }
                 out.push_str(&format!(",\"elabSeconds\":{:.6}", decl.elab_time.as_secs_f64()));
+                if self.clocked && !decl.elab_time.is_zero() {
+                    let works: Vec<String> = WORKS.iter().map(|&w| format!("{}:{:.6}", quote(w.name()), decl.split.of(w).as_secs_f64())).collect();
+                    out.push_str(&format!(",\"byWork\":{{{}}}", works.join(",")));
+                }
+                if let Some(time) = decl.host_time {
+                    out.push_str(&format!(",\"hostElabSeconds\":{:.6}", time.as_secs_f64()));
+                }
                 let axioms: Vec<String> = decl.axioms.iter().map(|a| quote(a)).collect();
                 out.push_str(&format!(
-                    ",\"axioms\":[{}],\"compilerTrust\":{},\"kernelSeconds\":{:.6}}}",
+                    ",\"axioms\":[{}],\"compilerTrust\":{},\"ownKernelSeconds\":{:.6},\"kernelSeconds\":{:.6}}}",
                     axioms.join(","),
                     decl.compiler_trust,
+                    decl.own_kernel_time.as_secs_f64(),
                     decl.kernel_time.as_secs_f64()
                 ));
             }
@@ -513,7 +600,22 @@ impl ProjectReport {
             t.unverified
         ));
         let rate = if t.decls == 0 { 0.0 } else { 100.0 * t.own as f64 / t.decls as f64 };
-        out.push_str(&format!("self rate: {rate:.1}% of declarations ({} of {})\n", t.own, t.decls));
+        out.push_str(&format!("self rate: {rate:.1}% of declarations ({} of {})", t.own, t.decls));
+        if let Some(rate) = self.self_rate_by_time() {
+            out.push_str(&format!(", {:.1}% weighted by the time of the official Lean", 100.0 * rate));
+        }
+        if let (proved, all @ 1..) = self.parts() {
+            out.push_str(&format!(", {:.1}% of the parts of proofs ({proved} of {all})", 100.0 * proved as f64 / all as f64));
+        }
+        out.push('\n');
+        if self.clocked {
+            for (what, own) in [("what Shomei elaborated", false), ("its own", true)] {
+                let (count, split, kernel) = self.costs(own);
+                let each = |time: Duration| 1e3 * time.as_secs_f64() / count.max(1) as f64;
+                let works: Vec<String> = WORKS.iter().map(|&w| format!("{} {:.2}", w.name(), each(split.of(w)))).collect();
+                out.push_str(&format!("processor time for each of {what} ({count}), in ms: {}, kernel {:.2}\n", works.join(", "), each(kernel)));
+            }
+        }
         out.push_str(&format!(
             "fallback: module {}, declaration {}, proof body {}, partial proof 0\n",
             t.module, t.declaration, t.proof_body
@@ -1019,6 +1121,20 @@ fn check_on_this_thread(host: &Host, workspace: &Workspace, options: &ProjectOpt
         None => None,
     };
 
+    let host_files = match options.host_times {
+        Some(jobs) if staged => {
+            let timed: Vec<crate::host_times::Timed> = project
+                .iter()
+                .map(|(module, path)| crate::host_times::Timed { module: module.clone(), path: path.clone(), options: crate::statements::lean_options(workspace, module) })
+                .collect();
+            let files = crate::host_times::host_files(host, workspace, &timed, jobs, options.timeout)?;
+            meter.lap("host: times of declarations");
+            files
+        }
+        _ => FxHashMap::default(),
+    };
+    clock::turn(options.clock);
+
     // The kernel checks every declaration with the whole environment in
     // view, not with the view of the declaration's module (see above: the
     // proof the host hands over may be another module's).  What the kernel
@@ -1054,21 +1170,27 @@ fn check_on_this_thread(host: &Host, workspace: &Workspace, options: &ProjectOpt
         host_time: &host_time,
     };
     let mut progress = Progress { checker, ..Progress::default() };
-    let (mut elaboration, mut kernel_work) = (Duration::ZERO, Duration::ZERO);
+    let (mut elaboration, mut kernel_work) = (Part::new("elaborate: statements"), Part::new("kernel: project declarations"));
     for position in 0..stages.len() {
         let source = plan.source(position, staging.as_ref());
-        let started = Instant::now();
+        elaboration.begin();
         let mut elaborated = plan.elaborate(position, &source, staging.as_mut(), &progress)?;
-        elaboration += started.elapsed();
-        let started = Instant::now();
-        let judged = plan.judge(position, &source, &mut elaborated, &mut progress);
-        kernel_work += started.elapsed();
+        elaboration.end();
+        // What the official Lean takes for each declaration, when it was asked.
+        let times = match (staging.as_mut(), host_files.get(&stages[position].display), source.text.as_deref()) {
+            (Some(prepared), Some(file), Some(text)) => Some(crate::host_times::module_times(&mut prepared.names, file, &source.records_bytes, text)?),
+            _ => None,
+        };
+        kernel_work.begin();
+        let judged = plan.judge(position, &source, &mut elaborated, times.as_ref(), &mut progress);
+        kernel_work.end();
         plan.record(position, &source, elaborated, judged, staging.as_mut(), &mut progress)?;
     }
     let Progress { checker, module_indices, records, discrepancies, rejected, .. } = progress;
     let dependency_units = checker.as_ref().map_or(0, |c| c.units_loaded);
     drop(checker);
-    meter.split(&[("elaborate: statements", elaboration), ("kernel: project declarations", kernel_work)], "project: the rest");
+    clock::turn(false);
+    meter.split(&[elaboration, kernel_work], "project: the rest");
 
     Ok(ProjectReport {
         project: workspace.package.clone(),
@@ -1078,6 +1200,7 @@ fn check_on_this_thread(host: &Host, workspace: &Workspace, options: &ProjectOpt
         pack_exports: options.pack_options.exports.clone().unwrap_or(location.exports),
         kernel: options.kernel,
         staged,
+        clocked: options.clock,
         modules: records,
         discrepancies,
         rejected,

@@ -61,6 +61,12 @@ Options:
   --optimistic          Elaborate each file once before the host's part of it
                         is taken up, and keep what stands
   --no-proofs           Do not elaborate proofs: every theorem takes the host's
+  --clock               Divide the processor time of the elaboration by kinds of
+                        work (simp, type classes, definitional equality,
+                        decision procedures) in the report
+  --host-times          Ask the official Lean what time each declaration takes
+                        it, to weight the self rate by (elaborates every file
+                        once more; --jobs of them at once)
   --no-check            (env build) Do not check the dependencies with the kernel
   --format FORMAT       (export) ndjson or susz (default: by the file name)
   --verify              (export) Check the written file with the kernel as a whole
@@ -104,6 +110,8 @@ struct Args {
     module_stage: bool,
     optimistic: bool,
     no_proofs: bool,
+    clock: bool,
+    host_times: bool,
     no_check: bool,
     jobs: Option<usize>,
     verify: bool,
@@ -185,6 +193,8 @@ fn parse(raw: &[String]) -> Result<Args, Failure> {
             "--module-stage" => args.module_stage = true,
             "--optimistic" => args.optimistic = true,
             "--no-proofs" => args.no_proofs = true,
+            "--clock" => args.clock = true,
+            "--host-times" => args.host_times = true,
             "--no-check" => args.no_check = true,
             "--verify" => args.verify = true,
             "--json" => args.json = true,
@@ -224,6 +234,8 @@ fn project_options(args: &Args, targets: &[String]) -> ProjectOptions {
         stages: !args.module_stage,
         optimistic: args.optimistic,
         proofs: !args.no_proofs,
+        clock: args.clock,
+        host_times: args.host_times.then(|| args.jobs.unwrap_or_else(shomei_build::read::default_threads)),
         kernel: args.kernel.unwrap_or_default(),
         fuel: args.fuel,
         ..ProjectOptions::default()

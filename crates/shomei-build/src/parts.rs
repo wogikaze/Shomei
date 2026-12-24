@@ -105,6 +105,9 @@ fn put_together(env: &shomei_store::env::Env, own: &mut StatementReport, others:
         let theirs: Vec<_> = others.iter().map(|o| &o.theorems[index]).collect();
         debug_assert!(theirs.iter().all(|t| t.name == record.name));
         record.proof_seconds += theirs.iter().map(|t| t.proof_seconds).sum::<f64>();
+        for theirs in &theirs {
+            record.split += theirs.split;
+        }
         // Whoever has the reason has it for all.
         if !matches!(record.proof, Proof::Own { .. }) {
             continue;

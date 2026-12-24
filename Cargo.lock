@@ -587,6 +587,7 @@ dependencies = [
  "bytemuck",
  "hashbrown 0.15.5",
  "im",
+ "libc",
  "memmap2",
  "num-bigint",
  "num-integer",

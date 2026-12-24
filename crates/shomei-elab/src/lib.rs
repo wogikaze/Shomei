@@ -12,6 +12,7 @@
 pub mod artifact;
 pub mod branch_terms;
 pub mod build;
+pub mod clock;
 pub mod core;
 pub mod display;
 pub mod driver;

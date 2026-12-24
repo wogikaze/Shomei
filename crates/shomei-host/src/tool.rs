@@ -98,6 +98,7 @@ pub fn elab_meta_version_id() -> String {
 /// change to it leaves the tool (and what was written with it: the packs) as it is.
 const GOALS_SOURCE: &str = include_str!("../lean-goals/Goals.lean");
 const VERDICTS_SOURCE: &str = include_str!("../lean-goals/Verdicts.lean");
+const TIMES_SOURCE: &str = include_str!("../lean-goals/Times.lean");
 
 /// The identifier of the goals program and of what it writes with.
 pub fn goals_version_id() -> String {
@@ -107,6 +108,11 @@ pub fn goals_version_id() -> String {
 /// The identifier of the verdicts program and of what it writes with.
 pub fn verdicts_version_id() -> String {
     script_version_id(VERDICTS_SOURCE)
+}
+
+/// The identifier of the times program.
+pub fn times_version_id() -> String {
+    script_version_id(TIMES_SOURCE)
 }
 
 fn script_version_id(source: &str) -> String {
@@ -340,6 +346,12 @@ impl HostTool {
     /// errors, one line `LINE COLUMN` each (`lean-goals/Verdicts.lean`).
     pub fn verdicts(&self, lean_path: &[PathBuf], file: &Path, module: &str, options: &[(String, String)], out: &Path, timeout: Duration) -> Result<()> {
         self.script("Verdicts", VERDICTS_SOURCE, "the verdicts", lean_path, file, module, options, out, timeout)
+    }
+
+    /// Have the official Lean elaborate `file` as the module `module`, on one thread and without linters, and write
+    /// to `out` the time of each command (`lean-goals/Times.lean`).
+    pub fn times(&self, lean_path: &[PathBuf], file: &Path, module: &str, options: &[(String, String)], out: &Path, timeout: Duration) -> Result<()> {
+        self.script("Times", TIMES_SOURCE, "the times", lean_path, file, module, options, out, timeout)
     }
 
     /// Run a program of the tool's that Lean interprets (`lean --run`) on a file: `name` with the text `source`.

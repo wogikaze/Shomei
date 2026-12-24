@@ -6,6 +6,7 @@ pub mod diff;
 pub mod display;
 pub mod export;
 pub mod goals;
+pub mod host_times;
 pub mod mutation;
 pub mod kernel;
 pub mod measure;

@@ -66,6 +66,8 @@ pub(super) struct Elaborated {
 /// What the kernel made of a module's declarations.
 pub(super) struct Judged {
     decls: Vec<DeclRecord>,
+    /// What the official Lean took for the imports, and for what is no declaration's.
+    host_rest: Option<(Duration, Duration)>,
     /// The ones that join the environment.
     accepted: Vec<Decl>,
     aux_entries: Vec<Entry>,
@@ -312,7 +314,7 @@ impl Plan<'_> {
     }
 
     /// The kernel on each declaration that is a unit of the module at `position`, in the host's order.
-    pub fn judge(&self, position: usize, source: &Source, elaborated: &mut Elaborated, progress: &mut Progress) -> Judged {
+    pub fn judge(&self, position: usize, source: &Source, elaborated: &mut Elaborated, times: Option<&crate::host_times::ModuleTimes>, progress: &mut Progress) -> Judged {
         let Plan { options, env, stream, mentions, allowed, .. } = *self;
         let (stage, store) = (&self.stages[position], &env.store);
         progress.statements.extend(std::mem::take(&mut elaborated.theorems).into_iter().map(|t| (t.name.clone(), t)));
@@ -329,10 +331,15 @@ impl Plan<'_> {
             let then = known.as_ref().and_then(|a| a.decls.get(&name));
 
             let statement = progress.statements.get(&name).filter(|_| matches!(decl, Decl::Thm { .. }));
+            let clock = Timer::start();
             let asked = Asked { checker: progress.checker.as_mut(), discrepancies: &mut progress.discrepancies, rejected: &mut progress.rejected };
             let (origin, elab_time, reason) = self.origin_of(stage, source.text.is_some(), &name, then, statement, &everything, asked);
 
-            let clock = Instant::now();
+            let own_kernel_time = match statement.map(|s| &s.proof) {
+                Some(crate::statements::Proof::Own { .. }) if then.is_none() => clock.stop().0,
+                _ => Duration::ZERO,
+            };
+            let clock = Timer::start();
             // A declaration that builds on one in error is in error, and the
             // kernel is not asked: it never saw what is missing.
             let verdict = match (names.iter().find(|n| progress.failed.contains(n)), then) {
@@ -348,7 +355,7 @@ impl Plan<'_> {
                     }
                 },
             };
-            let kernel_time = then.map_or_else(|| clock.elapsed(), |then| then.kernel_time);
+            let kernel_time = then.map_or_else(|| clock.stop().0, |then| then.kernel_time);
             let axioms = axioms_of(env, &everything, decl, names, &progress.own_axioms);
             let status = match &verdict {
                 Verdict::Unverified => Status::Unverified,
@@ -391,6 +398,7 @@ impl Plan<'_> {
             if !matches!(verdict, Verdict::Broken(_)) {
                 written.push((name.clone(), origin, verdict, kernel_time, elab_time, reason.clone()));
             }
+            let host_time = times.and_then(|t| t.decls.get(&name).copied());
             decl_records.push(DeclRecord {
                 name,
                 kind: decl.kind(),
@@ -400,11 +408,14 @@ impl Plan<'_> {
                 compiler_trust: axiom_names.iter().any(|a| is_compiler_trust(a)),
                 axioms: axiom_names,
                 kernel_time,
+                own_kernel_time,
                 elab_time,
+                split: statement.map(|s| s.split).unwrap_or_default(),
+                host_time,
                 parts: statement.map(|s| s.parts.clone()).unwrap_or_default(),
             });
         }
-        Judged { decls: decl_records, accepted, aux_entries, written }
+        Judged { decls: decl_records, host_rest: times.map(|t| (t.imports, t.other)), accepted, aux_entries, written }
     }
 
     /// The module at `position` joins the environment, and what was found of it the report and what the next run finds.
@@ -414,7 +425,7 @@ impl Plan<'_> {
         let info = &stage.module.info;
         let records_bytes = &source.records_bytes;
         let Elaborated { key, known, reader_interface, .. } = elaborated;
-        let Judged { decls: decl_records, accepted, aux_entries, written } = judged;
+        let Judged { decls: decl_records, host_rest, accepted, aux_entries, written } = judged;
         // The module joins the environment with the declarations the
         // kernel did not turn down.
         let shown = info.is_module.then(|| entries_of(self.exported, info.name));
@@ -463,6 +474,7 @@ impl Plan<'_> {
             reused: known.is_some(),
             decls: decl_records,
             host_time: self.host_time.get(&stage.display).copied(),
+            host_rest,
         });
         Ok(())
     }

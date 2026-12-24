@@ -330,6 +330,12 @@ impl Host {
         }
     }
 
+    /// Have the official Lean elaborate the file at `path`, the module `module` of `workspace`, one command after
+    /// the other and write the time of each to `out`: see [`HostTool::times`].
+    pub fn export_times(&self, workspace: &Workspace, path: &Path, module: &str, options: &[(String, String)], out: &Path, timeout: Duration) -> Result<()> {
+        HostTool::get(&self.lean)?.times(&workspace.lean_path(&self.lean), path, module, options, out, timeout)
+    }
+
     /// Elaborate, with Leap and inside the project, a file that imports
     /// `roots`, defines the host tool, and runs `body` as a command.
     fn run_leap_driver(&self, workspace: &Workspace, roots: &[String], body: &str, timeout: Duration) -> Result<()> {
