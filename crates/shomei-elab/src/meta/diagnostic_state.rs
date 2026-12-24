@@ -3,14 +3,14 @@
 use super::{Delayed, MKind, MVarDecl, Meta, Undo};
 use crate::{expr::Expr, level::Level, name::Name};
 use rustc_hash::FxHashMap;
-use std::{cell::OnceCell, fmt, hash::{Hash, Hasher}, rc::{Rc, Weak}};
+use std::{cell::OnceCell, fmt, hash::{Hash, Hasher}, sync::{Arc, Weak}};
 
 #[derive(Clone)]
-pub(crate) struct Version(Rc<Bookmark>);
+pub(crate) struct Version(Arc<Bookmark>);
 
 impl PartialEq for Version {
     fn eq(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
@@ -18,7 +18,7 @@ impl Eq for Version {}
 
 impl Hash for Version {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        Rc::as_ptr(&self.0).hash(state);
+        Arc::as_ptr(&self.0).hash(state);
     }
 }
 
@@ -35,7 +35,7 @@ struct Bookmark {
 
 struct Branch {
     ancestor: Version,
-    writes: Rc<[Change]>,
+    writes: Arc<[Change]>,
     start: usize,
 }
 
@@ -51,8 +51,8 @@ impl Versions {
             }
             self.0.pop();
         }
-        let bookmark = Rc::new(Bookmark { trail, branch: OnceCell::new() });
-        self.0.push((trail, Rc::downgrade(&bookmark)));
+        let bookmark = Arc::new(Bookmark { trail, branch: OnceCell::new() });
+        self.0.push((trail, Arc::downgrade(&bookmark)));
         Version(bookmark)
     }
 
@@ -69,8 +69,8 @@ impl Versions {
 }
 
 pub(super) struct Rollback {
-    bookmarks: Vec<Rc<Bookmark>>,
-    sealed: Vec<(Rc<Bookmark>, usize)>,
+    bookmarks: Vec<Arc<Bookmark>>,
+    sealed: Vec<(Arc<Bookmark>, usize)>,
     writes: Vec<Change>,
 }
 
@@ -87,7 +87,7 @@ impl Rollback {
     pub(super) fn finish(self, versions: &mut Versions, trail: usize) {
         if self.sealed.is_empty() { return; }
         let ancestor = versions.capture(trail);
-        let writes: Rc<[Change]> = self.writes.into();
+        let writes: Arc<[Change]> = self.writes.into();
         for (bookmark, start) in self.sealed {
             let branch = Branch { ancestor: ancestor.clone(), writes: writes.clone(), start };
             assert!(bookmark.branch.set(branch).is_ok(), "a live version is sealed once");
@@ -366,7 +366,7 @@ pub(crate) struct History {
     root_state_id: u64,
     end: usize,
     floor: usize,
-    branches: FxHashMap<*const Change, (Rc<[Change]>, Index)>,
+    branches: FxHashMap<*const Change, (Arc<[Change]>, Index)>,
     fvars: Option<FVarHistory>,
 }
 

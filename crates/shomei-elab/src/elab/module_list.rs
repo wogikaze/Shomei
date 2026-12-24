@@ -1,6 +1,6 @@
 use rustc_hash::FxHashMap;
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::Arc;
 
 pub(super) enum ListKind { Declarations, Lemmas, Matchers }
 
@@ -12,7 +12,7 @@ struct Marks {
 
 /// The marks held by the running tasks, including tasks suspended on other fibers.
 #[derive(Clone, Default)]
-pub(super) struct ModuleMarks(Rc<RefCell<Marks>>);
+pub(super) struct ModuleMarks(Arc<RefCell<Marks>>);
 
 impl ModuleMarks {
     pub(super) fn mark(&self, lengths: [usize; 3]) -> TaskEntryMark {

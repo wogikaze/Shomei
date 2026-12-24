@@ -324,7 +324,7 @@ impl<C: Core> Elab<C> {
             if closed {
                 // `withCaseRef arr tac <| closeUsingOrAdmit (evalTactic tac)`.
                 let r = Syntax::node(self.k.null, vec![stx.arg(2), tac.clone()]);
-                self.with_ref(&r, |me| me.close_using_or_admit(&mut gs, |me, gs| me.with_tactic_info(&shown, kind, gs, |me, gs| me.eval_tactic(&tac, gs))))?;
+                self.with_ref(&r, |me| me.close_using_or_admit(&tac, &mut gs, |me, gs| me.with_tactic_info(&shown, kind, gs, |me, gs| me.eval_tactic(&tac, gs))))?;
             } else {
                 self.with_tactic_info(&shown, kind, &mut gs, |me, gs| me.eval_tactic(&tac, gs))?;
                 self.prune(&mut gs);

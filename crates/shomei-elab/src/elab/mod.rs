@@ -57,6 +57,7 @@ mod lets;
 mod mathlib_degree;
 mod mathlib_module;
 mod mathlib_more;
+mod order;
 mod mathlib_small;
 mod mathlib_tactics;
 mod fun_prop;
@@ -108,6 +109,7 @@ pub mod size_of;
 pub mod split;
 pub mod split_match;
 pub mod structinst;
+pub mod sub_proof;
 pub mod sym;
 pub mod syntax_cmds;
 pub mod tactic;
@@ -139,7 +141,7 @@ pub enum OpenDecl {
 #[derive(Clone, Debug, Default)]
 pub struct Scope {
     pub ns: Name,
-    pub opens: std::rc::Rc<Vec<OpenDecl>>,
+    pub opens: std::sync::Arc<Vec<OpenDecl>>,
     pub univs: Vec<Name>,
     /// Unique section-variable names from Lean's `include` and `omit` commands.
     pub includes: Vec<Name>,
@@ -160,7 +162,7 @@ pub struct Scope {
     pub simp_depth: usize,
     pub(crate) red_scope: LocalEntries<crate::info::RedScopeEvent>,
     /// The module's `local` native macros (`syntax_cmds::native_macro`), by declaration order.
-    pub local_macros: LocalEntries<(u64, std::rc::Rc<syntax_cmds::native_macro::NativeMacro>)>,
+    pub local_macros: LocalEntries<(u64, std::sync::Arc<syntax_cmds::native_macro::NativeMacro>)>,
     /// Default body exposure from an enclosing `@[expose] section`.
     pub expose: bool,
     /// An enclosing `meta section` (Lean's `Scope.isMeta`).
@@ -344,17 +346,17 @@ pub enum SynthKind {
     /// `e` is (for "Application type mismatch"), and `calc`'s message for its endpoints.
     Coe { e: Expr, expected: Expr, header: String, f: Option<Expr>, calc: Option<calc::Endpoints> },
     /// A postponed term, resumed in its metavariable's local context (`resumePostponed`'s `mvarId.withContext`).
-    Postponed { stx: Syntax, context: std::rc::Rc<SavedTermContext> },
+    Postponed { stx: Syntax, context: std::sync::Arc<SavedTermContext> },
     /// A tactic's saved term reader and the conditions under which it is ready to run, in its metavariable's local
     /// context (`runTactic`'s `mvarId.withContext`).
-    Tactic { stx: Syntax, context: std::rc::Rc<SavedTermContext>, kind: tactic::TacticKind, delay_on_mvars: bool },
+    Tactic { stx: Syntax, context: std::sync::Arc<SavedTermContext>, kind: tactic::TacticKind, delay_on_mvars: bool },
 }
 
 /// The lexical context of a term or tactic resumed by synthetic metavariable synthesis.
 #[derive(Debug)]
 pub struct SavedTermContext {
     err_to_sorry: bool,
-    opens: std::rc::Rc<Vec<OpenDecl>>,
+    opens: std::sync::Arc<Vec<OpenDecl>>,
     scope_options: lean_meta::ScopeOptions,
     inherited_options: lean_meta::SavedOptions,
     reader: lean_meta::TermReader,
@@ -506,6 +508,8 @@ pub struct Elab<C: Core> {
     pub m: C,
     reference: Syntax,
     messages: log::MessageLog,
+    /// The taking apart of proofs into independent parts, when asked for.
+    pub sub_proofs: Option<Box<sub_proof::SubProofs>>,
     /// The message logs of the command's snapshot tasks (`Core.logSnapshotTask`), used only when the
     /// Lean meta runtime is unloaded (otherwise native tasks append directly to `messages.snapshot_tasks`).
     task_logs: Vec<TaskLog>,
@@ -566,7 +570,7 @@ pub struct Elab<C: Core> {
     /// The short name of the declaration being elaborated (Lean's `shortDeclName`), for recursive calls.
     pub decl_short: Name,
     /// Lean's `auxDeclToFullName`: the locals standing for definitions being defined, with their full names.
-    pub aux_rec_decls: std::rc::Rc<Vec<(u32, Name)>>,
+    pub aux_rec_decls: std::sync::Arc<Vec<(u32, Name)>>,
     /// Equation generation locally disables tactic hygiene for its binder names.
     suppress_tactic_hygiene: bool,
     /// The index of the command's declaration name generator (`auxDeclNGen` outside declarations, prefix
@@ -596,7 +600,7 @@ pub struct Elab<C: Core> {
     /// The parser state the current command was parsed in, for syntax commands and quotations.
     pub parser_view: Option<syntax_cmds::elab_host::ParserView>,
     /// The source of the file being elaborated (Lean's `FileMap` text), which positions in commands refer to.
-    pub file_text: std::rc::Rc<str>,
+    pub file_text: std::sync::Arc<str>,
     pub file_lines: Vec<u32>,
     /// The deriving clause class a deriving handler runs for: the reference of the commands it makes.
     pub(crate) deriving_ref: Syntax,
@@ -635,7 +639,7 @@ pub struct Elab<C: Core> {
     pub(super) check_deprecated: bool,
     /// `deprecatedSyntaxExt` of the module's environment: each deprecated syntax kind with its deprecation text, read
     /// at the first syntax step after the module begins and after each `deprecated_syntax` command.
-    pub(super) deprecated_syntax: Option<rustc_hash::FxHashMap<Name, Option<std::rc::Rc<str>>>>,
+    pub(super) deprecated_syntax: Option<rustc_hash::FxHashMap<Name, Option<std::sync::Arc<str>>>>,
     pub(super) tactic_recover: bool,
     /// The ambient Meta context of the tactic runner. Individual tactics can enter a goal's context.
     tactic_lctx: Option<crate::meta::Ctx>,
@@ -648,30 +652,30 @@ pub struct Elab<C: Core> {
     pub simp_red: u64,
     /// Simp's parameter information of metavariable-free functions, by function, number of arguments and
     /// transparency (as Lean's `getFunInfo` cache).
-    pub simp_param_deps: rustc_hash::FxHashMap<(Expr, usize, crate::meta::Transparency), std::rc::Rc<Vec<simp::ParamDeps>>>,
+    pub simp_param_deps: rustc_hash::FxHashMap<(Expr, usize, crate::meta::Transparency), std::sync::Arc<Vec<simp::ParamDeps>>>,
     /// Whether the last simp theorem tried failed at unifying its left side.
     pub simp_last_unify_failed: bool,
     /// The simp theorems a constant gives (by constant and direction), with their keys, shared across
     /// declarations under the record of what the declaration that made them looked up (see `Core::shared_end`).
-    pub simp_const_thms: rustc_hash::FxHashMap<(Name, bool), (std::rc::Rc<Vec<simp::ConstThm>>, crate::meta::Found)>,
+    pub simp_const_thms: rustc_hash::FxHashMap<(Name, bool), (std::sync::Arc<Vec<simp::ConstThm>>, crate::meta::Found)>,
     /// The simp theorems of constants this declaration made that cannot be shared with later ones (they read the
     /// hidden target or an auxiliary declaration of its own).
-    pub simp_const_thms_decl: rustc_hash::FxHashMap<(Name, bool), std::rc::Rc<Vec<simp::ConstThm>>>,
+    pub simp_const_thms_decl: rustc_hash::FxHashMap<(Name, bool), std::sync::Arc<Vec<simp::ConstThm>>>,
     /// Local theorem indexes made of lists of declarations (`add_local_thms`).
     pub simp_local_blocks: rustc_hash::FxHashMap<Vec<(Name, bool, bool, u32)>, simp::LocalBlock>,
     /// The constants Lean has not enabled realizations for (`enableRealizationsForConst`) when it applies an
     /// attribute this elaborator runs as a command of its own after the one that makes it, by the declaration the
     /// attribute applies to: an inductive command's constants while its `sizeOf_spec` theorems get `grind =`.
-    pub realizations_off: rustc_hash::FxHashMap<Name, std::rc::Rc<Vec<Name>>>,
+    pub realizations_off: rustc_hash::FxHashMap<Name, std::sync::Arc<Vec<Name>>>,
     /// Owners without a realization context in any active declaration-attribute frame.
-    realization_barriers: Vec<std::rc::Rc<Vec<Name>>>,
+    realization_barriers: Vec<std::sync::Arc<Vec<Name>>>,
     /// Whether the synthesis step runs tactic blocks.
     run_tactics: bool,
     pub trace_simp: bool,
     /// The native simproc the dispatcher last found enabled, which a step it returns is recorded as.
     pub(super) simproc_fired: std::cell::RefCell<Option<String>>,
     /// omega's rendered head constant names, for this declaration.
-    pub omega_heads: rustc_hash::FxHashMap<Name, std::rc::Rc<str>>,
+    pub omega_heads: rustc_hash::FxHashMap<Name, std::sync::Arc<str>>,
     pub trace_omega: bool,
     pub module: Name,
     /// Errors raised while resuming postponed problems with `postponeOnError` off.
@@ -736,24 +740,24 @@ pub struct Elab<C: Core> {
     /// `isBuiltinSimproc`'s answers: Lean's builtin simproc declarations, fixed once its initializers ran.
     pub builtin_simprocs: rustc_hash::FxHashMap<Name, bool>,
     /// The extensions of `norm_num` in force where it last ran, and the instance paths its terms are made with.
-    pub(in crate::elab) norm_nums: [Option<std::rc::Rc<norm_num::NormNums>>; 2],
+    pub(in crate::elab) norm_nums: [Option<std::sync::Arc<norm_num::NormNums>>; 2],
     /// The tables of `Elab::lib_table`, by the extension.
-    pub(in crate::elab) lib_tables: rustc_hash::FxHashMap<Name, std::rc::Rc<norm_num::LibTable>>,
+    pub(in crate::elab) lib_tables: rustc_hash::FxHashMap<Name, std::sync::Arc<norm_num::LibTable>>,
     /// The rule sets of `aesop`, by the entries that make them.
     pub(in crate::elab) aesop_sets: aesop::RuleSets,
     /// The keys `fun_prop` finds a theorem by, on a morphism or from one property to another.
-    pub(in crate::elab) fun_prop_keys: rustc_hash::FxHashMap<Name, std::rc::Rc<Vec<Vec<fun_prop::RKey>>>>,
-    pub(in crate::elab) inst_paths: rustc_hash::FxHashMap<(&'static str, &'static str), std::rc::Rc<[Name]>>,
+    pub(in crate::elab) fun_prop_keys: rustc_hash::FxHashMap<Name, std::sync::Arc<Vec<Vec<fun_prop::RKey>>>>,
+    pub(in crate::elab) inst_paths: rustc_hash::FxHashMap<(&'static str, &'static str), std::sync::Arc<[Name]>>,
     /// The simproc tables made so far, by the entries of the environment they are made of (`simp_procs`).
-    pub(in crate::elab) simproc_tables: rustc_hash::FxHashMap<u64, (std::rc::Rc<Vec<lean_meta::LeanSimproc>>, crate::meta::discr::Trie, crate::meta::discr::Trie)>,
-    pub extra_mod_uses_of: rustc_hash::FxHashMap<(Name, Name, bool, bool), std::rc::Rc<[(Name, bool, bool)]>>,
+    pub(in crate::elab) simproc_tables: rustc_hash::FxHashMap<u64, (std::sync::Arc<Vec<lean_meta::LeanSimproc>>, crate::meta::discr::Trie, crate::meta::discr::Trie)>,
+    pub extra_mod_uses_of: rustc_hash::FxHashMap<(Name, Name, bool, bool), std::sync::Arc<[(Name, bool, bool)]>>,
     /// The handler declarations `expandEval` records for a tactic kind the native elaborator takes, by module, kind,
     /// the active namespaces' hash and whether a tactic (`lean_tactic_handler`).
     pub lean_handlers: rustc_hash::FxHashMap<(Name, Name, u64, bool), Option<(Name, bool)>>,
     /// Set by `eval_native_tactic` when the native elaborator has no handler of the tactic's kind.
     pub native_tactic_unhandled: bool,
     /// The macros of a kind that apply, by module, kind and the active namespaces' hash (`macro_candidates`).
-    pub macro_candidates_of: rustc_hash::FxHashMap<(Name, Name, u64), std::rc::Rc<[(u32, bool, Name)]>>,
+    pub macro_candidates_of: rustc_hash::FxHashMap<(Name, Name, u64), std::sync::Arc<[(u32, bool, Name)]>>,
     /// The entries their matcher, sparse-case and reducibility registrations replaced, restored at `reset`.
     aux_restore: Vec<AuxRegistration>,
     /// The matchers and sparse `casesOn`s the module made before the current declaration (Lean's module-local
@@ -764,7 +768,7 @@ pub struct Elab<C: Core> {
     /// with its definition (Lean's `eqnsExt` `mapInv`, not exported).
     pub(in crate::elab) eqn_thm_owner: im::HashMap<Name, Name>,
     /// The module's global and scoped (with their namespace) native macros, by declaration order.
-    pub(in crate::elab) module_macros: LocalEntries<(u64, Option<Name>, std::rc::Rc<syntax_cmds::native_macro::NativeMacro>)>,
+    pub(in crate::elab) module_macros: LocalEntries<(u64, Option<Name>, std::sync::Arc<syntax_cmds::native_macro::NativeMacro>)>,
     /// The declaration order of the module's native macros.
     pub(in crate::elab) macro_seq: u64,
     /// The auxiliary lemmas the module made before the current declaration (Lean's module-local `auxLemmasExt`),
@@ -776,12 +780,12 @@ pub struct Elab<C: Core> {
     grind_bases: rustc_hash::FxHashMap<u64, grind::store::Base>,
     /// The structural and well-founded recursive definitions the file made (Lean's `Structural.eqnInfoExt` and
     /// `WF.eqnInfoExt`), under each function of their clique.
-    pub(in crate::elab) rec_eqn_infos: rustc_hash::FxHashMap<Name, std::rc::Rc<predef::fun_ind::RecEqnInfo>>,
+    pub(in crate::elab) rec_eqn_infos: rustc_hash::FxHashMap<Name, std::sync::Arc<predef::fun_ind::RecEqnInfo>>,
     /// The fresh names Lean's `mkAppM` would have drawn in the engine's application builder (`app_builder.rs`).
     pub(in crate::elab) app_builder_fresh: u64,
     /// The fixpoint information of the functions defined by `partial_fixpoint` and its lattice variants
     /// (`PartialFixpoint.eqnInfoExt`).
-    pub(in crate::elab) pf_eqn_infos: rustc_hash::FxHashMap<Name, std::rc::Rc<predef::partial_fixpoint::EqnInfo>>,
+    pub(in crate::elab) pf_eqn_infos: rustc_hash::FxHashMap<Name, std::sync::Arc<predef::partial_fixpoint::EqnInfo>>,
     /// The argument correspondences of native functional principles.
     pub(in crate::elab) fun_ind_infos: rustc_hash::FxHashMap<Name, predef::fun_ind::FunIndInfo>,
     /// The declaration being elaborated, which auxiliary declarations are named after (Lean's `declName?`).
@@ -855,7 +859,7 @@ pub struct Elab<C: Core> {
     pub(in crate::elab) proof_branch_starts: rustc_hash::FxHashMap<Name, usize>,
     /// The constants each theorem elaborated on a branch of its own added there, in the order the module has them,
     /// itself among them: the theorem's nested constants in Lean's `Environment.asyncConstsMap`.
-    pub proof_branches: PersistentMap<Name, std::rc::Rc<[Name]>>,
+    pub proof_branches: PersistentMap<Name, std::sync::Arc<[Name]>>,
     /// The constants of `realized_by`: the module's, whichever Lean environment branch realized them, as Lean
     /// memoizes a realization for every branch.
     pub(in crate::elab) realized_consts: PersistentSet<Name>,
@@ -1084,6 +1088,7 @@ impl<C: Core> Elab<C> {
             m,
             reference: Syntax::missing(),
             messages: Default::default(),
+            sub_proofs: None,
             defer_task_logs: false,
             task_logs: Vec::new(),
             task_had_err_or_sorry: false,
@@ -1467,7 +1472,7 @@ impl<C: Core> Elab<C> {
         self.auto_bound_forbidden.clear();
         self.aux_decls.clear();
         self.command_aux_commits.clear();
-        std::rc::Rc::make_mut(&mut self.aux_rec_decls).clear();
+        std::sync::Arc::make_mut(&mut self.aux_rec_decls).clear();
         self.simp_unify_failed.clear();
         self.simp_const_thms_decl.clear();
         self.omega_heads.clear();
@@ -2381,7 +2386,7 @@ impl<C: Core> Elab<C> {
     }
 
     fn postponed_term(&self, stx: Syntax) -> SynthKind {
-        SynthKind::Postponed { stx, context: std::rc::Rc::new(self.save_term_context()) }
+        SynthKind::Postponed { stx, context: std::sync::Arc::new(self.save_term_context()) }
     }
 
     fn save_term_context(&self) -> SavedTermContext {
@@ -3266,8 +3271,8 @@ pub(in crate::elab) struct RealizationUndo {
 /// unit that a request replays into the caller's environment.
 #[derive(Clone)]
 pub(in crate::elab) struct Realization {
-    pub(in crate::elab) consts: std::rc::Rc<[Name]>,
-    records: std::rc::Rc<[RealizationRecord]>,
+    pub(in crate::elab) consts: std::sync::Arc<[Name]>,
+    records: std::sync::Arc<[RealizationRecord]>,
 }
 
 #[derive(Clone)]
@@ -3316,7 +3321,7 @@ impl<C: Core> Elab<C> {
     /// memoized realizations its nested requests found: memoized for every later request, whichever branch makes it.
     pub(in crate::elab) fn memoize_realization(&mut self, key: Name, start: RealizationStart) {
         let mut seen = rustc_hash::FxHashSet::default();
-        let consts: std::rc::Rc<[Name]> = self.replayed.get(start.replayed..).unwrap_or_default().iter().copied()
+        let consts: std::sync::Arc<[Name]> = self.replayed.get(start.replayed..).unwrap_or_default().iter().copied()
             .chain(self.effects.consts.get(start.consts..).unwrap_or_default().iter().map(|c| c.name))
             .chain(self.aux_decls.get(start.aux_decls..).unwrap_or_default().iter().map(|d| d.name))
             .filter(|&n| seen.insert(n)).collect();
@@ -3423,7 +3428,7 @@ impl<C: Core> Elab<C> {
 
     /// The constants of the memoized realization that made `n`: the one keyed on `n`, or one that made it nested. None
     /// once a restore of the native environment took `n` back (`dropped_realized`): the next request realizes it again.
-    pub(in crate::elab) fn realization_of(&self, n: Name) -> Option<std::rc::Rc<[Name]>> {
+    pub(in crate::elab) fn realization_of(&self, n: Name) -> Option<std::sync::Arc<[Name]>> {
         if !self.realized_consts.contains(&n) || self.dropped_realized.contains(&n) || self.m.find(n).is_none() { return None; }
         if let Some(r) = self.realized_by.get(&n) && r.consts.contains(&n) { return Some(r.consts.clone()); }
         self.realized_by.values().find(|r| r.consts.contains(&n)).map(|r| r.consts.clone())

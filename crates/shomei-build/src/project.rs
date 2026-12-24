@@ -133,6 +133,8 @@ pub struct ProjectOptions {
     /// Elaborate the proofs of the theorems whose statements Shomei makes, and take the theorems the kernel
     /// accepts as Shomei proved them for its own.
     pub proofs: bool,
+    /// Take the proofs apart, for several elaborators to share (`architecture/pipeline.md`).
+    pub parts: Option<crate::parts::Parts>,
     /// Texts to elaborate in the places of the sources of some modules, by module.  The host's part is of the
     /// sources as they are on disk: a text here has to declare the same things at the same places (the line and
     /// column each declaration begins at), as a copy with changes inside proofs does.  For judging changed
@@ -158,6 +160,7 @@ impl Default for ProjectOptions {
             optimistic: false,
             reuse_modules: true,
             proofs: true,
+            parts: None,
             overlay: None,
         }
     }
@@ -241,6 +244,8 @@ pub struct DeclRecord {
     pub kernel_time: Duration,
     /// The time Shomei took to elaborate what it made of the declaration.
     pub elab_time: Duration,
+    /// The parts its proof was taken into ([`ProjectOptions::parts`]).
+    pub parts: Vec<crate::parts::PartRecord>,
 }
 
 /// One module of the project.
@@ -802,10 +807,13 @@ fn check_on_this_thread(host: &Host, workspace: &Workspace, options: &ProjectOpt
     // this version of Shomei would make another.
     let open = |path: &Path| pack::open(path).map_err(|e| HostError(format!("{}: {e}", path.display())));
     let location = locate(workspace, &roots)?;
+    // Its data for the elaborator, too, are those of this version (without them every module would be the host's).
+    let elaborates = options.stages && host.kind == shomei_host::HostKind::Lean;
+    let usable = |p: &Pack| is_current(&p.info) && (!elaborates || crate::elab_data::is_present(&location.pack, &p.info));
     let found = match &options.pack {
         Some(path) => Some(open(path)?),
         // One that cannot be read (another version's format) is as good as none.
-        None if location.pack.is_file() => open(&location.pack).ok().filter(|p| is_current(&p.info)),
+        None if location.pack.is_file() => open(&location.pack).ok().filter(usable),
         None => None,
     };
     let pack = match found {
@@ -1141,9 +1149,10 @@ fn check_on_this_thread(host: &Host, workspace: &Workspace, options: &ProjectOpt
                         optimistic: before.as_deref(),
                         proofs: options.proofs,
                         ahead: &ahead,
+                        parts: None,
                     };
                     let mut report = crate::statements::StatementReport::default();
-                    let finished = crate::statements::elaborate_module(&work, &mut prepared.names, &mut report)?.macros;
+                    let finished = crate::parts::elaborate_module_in_parts(&work, &mut prepared.names, &mut report, options.parts)?.macros;
                     for (_, def) in &mut interface.macros {
                         if let Some(done) = finished.get(&def.decl) {
                             *def = done.clone();
@@ -1195,6 +1204,12 @@ fn check_on_this_thread(host: &Host, workspace: &Workspace, options: &ProjectOpt
                                     // host's is what the environment gets).
                                     let mut refused = None;
                                     for extra in apart {
+                                        // What the host made the same is the host's: an axiom here is one of
+                                        // Shomei's own, which nothing stands behind.
+                                        if let Decl::Axiom { .. } = extra {
+                                            refused = Some(format!("the proof Shomei made needs an axiom of its own, {}", store.names.display(extra.main_name())));
+                                            break;
+                                        }
                                         match checker.check(&everything, extra) {
                                             Outcome::Accepted => {}
                                             Outcome::Undecided(message) => refused = Some(format!("the kernel has no verdict on what the proof Shomei made needs: {}", crate::statements::first_line(&message))),
@@ -1314,6 +1329,7 @@ fn check_on_this_thread(host: &Host, workspace: &Workspace, options: &ProjectOpt
                 axioms: axiom_names,
                 kernel_time,
                 elab_time,
+                parts: statement.map(|s| s.parts.clone()).unwrap_or_default(),
             });
         }
         kernel_work += started.elapsed();

@@ -24,7 +24,7 @@ use forward::ForwardRule;
 use rustc_hash::FxHashMap;
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// `PhaseName`.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -93,7 +93,7 @@ enum Tac {
     Text(Name),
     Stx(Syntax),
     /// What `forward` found (`forwardMatches`).
-    Matches(Vec<Rc<forward::FMatch>>),
+    Matches(Vec<Arc<forward::FMatch>>),
     Preprocess,
     /// One the host does not describe, or a pattern Shomei does not match.
     Unknown,
@@ -116,11 +116,11 @@ struct Index {
 /// `LocalRuleSet`.
 #[derive(Clone)]
 pub(super) struct RuleSet {
-    rules: Vec<Rc<Rule>>,
+    rules: Vec<Arc<Rule>>,
     erased: Vec<bool>,
     index: [Index; 3],
-    unfold: Rc<FxHashMap<Name, Option<Name>>>,
-    forward: Vec<Rc<ForwardRule>>,
+    unfold: Arc<FxHashMap<Name, Option<Name>>>,
+    forward: Vec<Arc<ForwardRule>>,
     forward_tree: Trie,
     /// What the values of `forward_tree` are: a rule and one of its premises.
     forward_places: Vec<(usize, usize)>,
@@ -139,7 +139,7 @@ impl RuleSet {
             rules: Vec::new(),
             erased: Vec::new(),
             index: [index(), index(), index()],
-            unfold: Rc::default(),
+            unfold: Arc::default(),
             forward: Vec::new(),
             forward_tree: Trie::new(),
             forward_places: Vec::new(),
@@ -164,7 +164,7 @@ impl RuleSet {
                 RuleIndex::Hyp => index.hyp.insert(keys, at as u32),
             }
         }
-        self.rules.push(Rc::new(rule));
+        self.rules.push(Arc::new(rule));
         self.erased.push(false);
     }
 
@@ -177,7 +177,7 @@ impl RuleSet {
             self.forward_tree.insert(keys, self.forward_places.len() as u32);
             self.forward_places.push((at, *premise));
         }
-        self.forward.push(Rc::new(rule));
+        self.forward.push(Arc::new(rule));
         self.forward_erased.push(false);
     }
 }
@@ -258,7 +258,7 @@ fn compare_percent(a: f64, b: f64) -> Ordering {
 }
 
 /// A rule set of the environment, kept for as long as its entries are the same.
-pub(super) type RuleSets = FxHashMap<u64, Rc<RuleSet>>;
+pub(super) type RuleSets = FxHashMap<u64, Arc<RuleSet>>;
 
 impl<C: Core> Elab<C> {
     /// `RuleName.compare`.
@@ -282,7 +282,7 @@ impl<C: Core> Elab<C> {
     // The rule sets of the environment.
 
     /// `mkLocalRuleSet` of the rule sets `names`.
-    fn aesop_rule_set(&mut self, names: Vec<Name>, g: u32) -> R<Rc<RuleSet>> {
+    fn aesop_rule_set(&mut self, names: Vec<Name>, g: u32) -> R<Arc<RuleSet>> {
         let sets: Vec<Name> = names.iter().map(|&n| {
             let text = self.m.st_ref().names.display(n).to_string();
             self.m.n(&format!("Aesop.ruleSet.{text}"))
@@ -306,7 +306,7 @@ impl<C: Core> Elab<C> {
             let entry = self.m.info().lib_entries[i].clone();
             self.add_recorded_rule(&mut set, &entry, g)?;
         }
-        let set = Rc::new(set);
+        let set = Arc::new(set);
         self.aesop_sets.insert(key, set.clone());
         Ok(set)
     }
@@ -319,7 +319,7 @@ impl<C: Core> Elab<C> {
             Some(1) => Phase::Safe,
             Some(2) => Phase::Unsafe,
             _ => {
-                Rc::make_mut(&mut set.unfold).insert(entry.name, entry.names.first().copied());
+                Arc::make_mut(&mut set.unfold).insert(entry.name, entry.names.first().copied());
                 return Ok(());
             }
         };
@@ -481,7 +481,7 @@ impl<C: Core> Elab<C> {
                 self.enter_goal(g);
                 self.erase_rule(&mut own, rule)?;
             }
-            set = Rc::new(own);
+            set = Arc::new(own);
         }
         if options.destruct != T::Reducible {
             return Err(unsupported("`aesop` with `destructProductsTransparency`"));
@@ -844,7 +844,7 @@ impl<C: Core> Elab<C> {
             Builder::Unfold => {
                 let Some(c) = self.global_rule_ident(b.term)? else { return err("aesop: unfold builder: not a constant") };
                 let thm = self.unfold_eqn_for(c, false)?;
-                Rc::make_mut(&mut set.unfold).insert(c, thm);
+                Arc::make_mut(&mut set.unfold).insert(c, thm);
             }
             Builder::Apply | Builder::Forward | Builder::Destruct => {
                 let e = self.aesop_term(b.g, b.term)?;
@@ -942,7 +942,7 @@ impl<C: Core> Elab<C> {
         }
         let norm = config.phase.is_none_or(|p| p == Phase::Norm);
         if !local && norm && takes(Builder::Unfold) && set.unfold.contains_key(&name) {
-            Rc::make_mut(&mut set.unfold).remove(&name);
+            Arc::make_mut(&mut set.unfold).remove(&name);
             any = true;
         }
         if takes(Builder::Simp) {

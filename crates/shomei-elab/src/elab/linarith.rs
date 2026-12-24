@@ -135,7 +135,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `elabTermWithoutNewMVars`.
-    fn elab_without_new_mvars(&mut self, t: &Syntax, g: u32) -> R<Expr> {
+    pub(super) fn elab_without_new_mvars(&mut self, t: &Syntax, g: u32) -> R<Expr> {
         let mark = self.m.num_mvars() as u32;
         let e = self.elab_tactic_term(t, None, Postpone::No)?;
         let parent = self.m.mdecl(g).user_name;

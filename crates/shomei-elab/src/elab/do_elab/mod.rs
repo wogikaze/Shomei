@@ -20,16 +20,16 @@ use crate::meta::{Ctx, Ex, MKind, R, err, msg_data::MsgData};
 use crate::name::{Name, Part};
 use crate::syntax::{Node, Pre, Syntax};
 pub(super) use control_info::ControlInfo;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// An elaborator an `elabToSyntax%` node stands for (Lean's `FixedTermElab`).
-pub type FixedElab<C> = Rc<dyn Fn(&mut Elab<C>, Option<Expr>) -> R<Expr>>;
+pub type FixedElab<C> = Arc<dyn Fn(&mut Elab<C>, Option<Expr>) -> R<Expr>>;
 /// The reader's fixed term elaborators. Lean callbacks remain in their shared array. Rust
 /// continuations extend it in lexical order and use declaration-local storage for their bodies.
 #[derive(Clone, Default)]
 pub struct FixedScope {
     pub(super) interpreted: Option<crate::lean_rt::obj::Obj>,
-    native: Option<Rc<Vec<usize>>>,
+    native: Option<Arc<Vec<usize>>>,
 }
 
 impl FixedScope {
@@ -49,7 +49,7 @@ impl FixedScope {
     }
 
     fn push(&mut self, id: usize) {
-        Rc::make_mut(self.native.get_or_insert_with(Rc::default)).push(id);
+        Arc::make_mut(self.native.get_or_insert_with(Arc::default)).push(id);
     }
 
     fn len(&self) -> usize { self.interpreted_len() + self.native_ids().len() }
@@ -62,8 +62,8 @@ impl std::fmt::Debug for FixedScope {
 }
 
 /// A computation of the `do` elaborator (Lean's `DoElabM Expr`), run in the context it is given.
-pub(super) type DoK<C> = Rc<dyn Fn(&mut Elab<C>, &DoCtx<C>) -> R<Expr>>;
-pub(super) type DoAction<C> = Rc<dyn Fn(&mut Elab<C>, &DoCtx<C>, Option<Expr>) -> R<Expr>>;
+pub(super) type DoK<C> = Arc<dyn Fn(&mut Elab<C>, &DoCtx<C>) -> R<Expr>>;
+pub(super) type DoAction<C> = Arc<dyn Fn(&mut Elab<C>, &DoCtx<C>, Option<Expr>) -> R<Expr>>;
 
 /// Lean's `MonadInfo`: the monad `m : Type u → Type v`.
 #[derive(Clone, Copy)]
@@ -85,7 +85,7 @@ pub(super) struct MutVar {
 /// Lean's `ReturnCont`: the jump of `return e`, given `e`.
 pub(super) struct ReturnCont<C: Core> {
     pub(super) ty: Expr,
-    pub(super) k: Rc<dyn Fn(&mut Elab<C>, &DoCtx<C>, Expr) -> R<Expr>>,
+    pub(super) k: Arc<dyn Fn(&mut Elab<C>, &DoCtx<C>, Expr) -> R<Expr>>,
 }
 
 impl<C: Core> Clone for ReturnCont<C> {
@@ -119,10 +119,10 @@ pub(super) struct DoCtx<C: Core> {
     pub(super) mi: MonadInfo,
     pub(super) liveness: CodeLiveness,
     /// The `mut` variables in declaration order.
-    pub(super) muts: Rc<Vec<MutVar>>,
+    pub(super) muts: Arc<Vec<MutVar>>,
     /// The result type of the current block.
     pub(super) block_ty: Expr,
-    pub(super) ci: Rc<ContInfo<C>>,
+    pub(super) ci: Arc<ContInfo<C>>,
     pub(super) ops: Option<crate::lean_rt::obj::Obj>,
 }
 
@@ -157,12 +157,12 @@ impl<C: Core> Elab<C> {
         let (mi, ty) = self.extract_monad_info(expected)?;
         let ret = ReturnCont {
             ty,
-            k: Rc::new(|me: &mut Self, ctx: &DoCtx<C>, x: Expr| {
+            k: Arc::new(|me: &mut Self, ctx: &DoCtx<C>, x: Expr| {
                 let t = me.m.infer(x)?;
                 me.mk_pure_app(ctx, t, x)
             }),
         };
-        let ctx = DoCtx { mi, liveness: CodeLiveness::Alive, muts: Rc::new(Vec::new()), block_ty: ty, ci: Rc::new(ContInfo { ret, brk: None, cont: None }), ops: None };
+        let ctx = DoCtx { mi, liveness: CodeLiveness::Alive, muts: Arc::new(Vec::new()), block_ty: ty, ci: Arc::new(ContInfo { ret, brk: None, cont: None }), ops: None };
         let cont = self.pure_cont(ty);
         let res = self.elab_do_seq(&ctx, &stx.arg(1), cont, true)?;
         if self.m.opts().trace_elab_do {
@@ -207,7 +207,7 @@ impl<C: Core> Elab<C> {
         let ctx = ctx.clone();
         let i = self.term_reader.fixed.len();
         self.term_reader.fixed.push(self.fixed_elab_base + self.fixed_elabs.len());
-        self.fixed_elabs.push(Rc::new(move |me: &mut Self, ty: Option<Expr>| f(me, &ctx, ty)));
+        self.fixed_elabs.push(Arc::new(move |me: &mut Self, ty: Option<Expr>| f(me, &ctx, ty)));
         Syntax::node(self.k.native_fixed_term, vec![Syntax::atom("elabToSyntax%"), Syntax::node(self.k.num, vec![Syntax::atom(&i.to_string())])])
     }
 
@@ -490,7 +490,7 @@ impl<C: Core> Elab<C> {
     /// `DoElemCont.mkPure`.
     fn pure_cont(&mut self, ty: Expr) -> DoCont<C> {
         let r = self.fresh_user_name("r");
-        let k: DoK<C> = Rc::new(move |me: &mut Self, ctx: &DoCtx<C>| {
+        let k: DoK<C> = Arc::new(move |me: &mut Self, ctx: &DoCtx<C>| {
             let x = me.do_local(r)?;
             let t = me.m.fdecl(me.m.fvar_id(x)).ty;
             me.mk_pure_app(ctx, t, x)
@@ -520,7 +520,7 @@ impl<C: Core> Elab<C> {
         }
         self.log_at(reference, super::log::Severity::Error, msg)?;
         let dup = dec.dup;
-        let k = Rc::new(move |el: &mut Self, ctx: &DoCtx<C>| {
+        let k = Arc::new(move |el: &mut Self, ctx: &DoCtx<C>| {
             let sorry = el.mk_sorry(dec.ty, true)?;
             let saved = el.m.lctx();
             let local = el.m.push_impl_detail(dec.name, dec.ty, Some(sorry), true);
@@ -619,7 +619,7 @@ impl<C: Core> Elab<C> {
 
     /// `withLCtxKeepingMutVarDefs`: `k` in the local context `old`, to which the latest definitions of the `mut`
     /// variables `muts` and of `result` (and what their types mention) are added, with `muts` as the `mut` variables.
-    fn with_lctx_keeping_mut_var_defs(&mut self, cur: &DoCtx<C>, old: Ctx, muts: Rc<Vec<MutVar>>, result: Name, k: impl FnOnce(&mut Self, &DoCtx<C>) -> R<Expr>) -> R<Expr> {
+    fn with_lctx_keeping_mut_var_defs(&mut self, cur: &DoCtx<C>, old: Ctx, muts: Arc<Vec<MutVar>>, result: Name, k: impl FnOnce(&mut Self, &DoCtx<C>) -> R<Expr>) -> R<Expr> {
         let mut names: rustc_hash::FxHashSet<_> = muts.iter().map(|v| v.name).collect();
         names.insert(result);
         let child = self.m.lctx();
@@ -665,12 +665,12 @@ impl<C: Core> Elab<C> {
 
     /// `DoElemCont.withDuplicableCont`: `caller` given a duplicable continuation, a jump to a join point whose
     /// right-hand side is `nondup`'s continuation when it is not duplicable.
-    fn with_duplicable_cont(&mut self, ctx: &DoCtx<C>, nondup: DoCont<C>, info: &ControlInfo, caller: Rc<dyn Fn(&mut Self, &DoCtx<C>, DoCont<C>) -> R<Expr>>) -> R<Expr> {
+    fn with_duplicable_cont(&mut self, ctx: &DoCtx<C>, nondup: DoCont<C>, info: &ControlInfo, caller: Arc<dyn Fn(&mut Self, &DoCtx<C>, DoCont<C>) -> R<Expr>>) -> R<Expr> {
         if nondup.dup {
             return caller(self, ctx, nondup);
         }
         let mg = self.monad_app(ctx, ctx.block_ty)?;
-        let muts: Rc<Vec<MutVar>> = Rc::new(ctx.muts.iter().filter(|v| info.reassigns.contains(&v.name)).cloned().collect());
+        let muts: Arc<Vec<MutVar>> = Arc::new(ctx.muts.iter().filter(|v| info.reassigns.contains(&v.name)).cloned().collect());
         let jn = self.fresh_user_name("__do_jp");
         let mut tys = Vec::new();
         for v in muts.iter() {
@@ -687,7 +687,7 @@ impl<C: Core> Elab<C> {
         let r = (|| {
             let jp = self.m.push_impl_detail(jn, jty, Some(rhs_mv), true);
             let (result, muts2) = (nondup.name, muts.clone());
-            let jump: DoK<C> = Rc::new(move |me: &mut Self, _: &DoCtx<C>| {
+            let jump: DoK<C> = Arc::new(move |me: &mut Self, _: &DoCtx<C>| {
                 let j = me.do_local(jn)?;
                 let r = me.do_local(result)?;
                 let mut e = me.m.st().app(j, r);
@@ -857,7 +857,7 @@ impl<C: Core> Elab<C> {
             return err("Empty array of `do` elements passed to `elabDoElems1`.");
         }
         let s = self.save_elab();
-        match self.elab_do_elems(ctx, Rc::new(elems), dec.clone(), catch_postpone) {
+        match self.elab_do_elems(ctx, Arc::new(elems), dec.clone(), catch_postpone) {
             Err(ex) if ex.is_postpone() && catch_postpone => {
                 self.restore_elab(&s);
                 let seq = seq.clone();
@@ -880,18 +880,18 @@ impl<C: Core> Elab<C> {
     }
 
     /// `elabDoElems1`: each element continued by the next, the last by `dec`.
-    fn elab_do_elems(&mut self, ctx: &DoCtx<C>, elems: Rc<Vec<Syntax>>, dec: DoCont<C>, catch_postpone: bool) -> R<Expr> {
+    fn elab_do_elems(&mut self, ctx: &DoCtx<C>, elems: Arc<Vec<Syntax>>, dec: DoCont<C>, catch_postpone: bool) -> R<Expr> {
         let r = self.fresh_user_name("__r");
         let unit = self.punit(ctx);
         self.elab_do_elems_from(ctx, elems, 0, dec, (r, unit), catch_postpone)
     }
 
-    fn elab_do_elems_from(&mut self, ctx: &DoCtx<C>, elems: Rc<Vec<Syntax>>, i: usize, dec: DoCont<C>, unit: (Name, Expr), catch_postpone: bool) -> R<Expr> {
+    fn elab_do_elems_from(&mut self, ctx: &DoCtx<C>, elems: Arc<Vec<Syntax>>, i: usize, dec: DoCont<C>, unit: (Name, Expr), catch_postpone: bool) -> R<Expr> {
         let el = elems[i].clone();
         if i + 1 == elems.len() {
             return self.elab_do_elem(ctx, &el, dec, catch_postpone);
         }
-        let k: DoK<C> = Rc::new(move |me: &mut Self, ctx: &DoCtx<C>| me.elab_do_elems_from(ctx, elems.clone(), i + 1, dec.clone(), unit, catch_postpone));
+        let k: DoK<C> = Arc::new(move |me: &mut Self, ctx: &DoCtx<C>| me.elab_do_elems_from(ctx, elems.clone(), i + 1, dec.clone(), unit, catch_postpone));
         self.elab_do_elem(ctx, &el, DoCont { name: unit.0, ty: unit.1, k, dup: false }, catch_postpone)
     }
 
@@ -936,7 +936,7 @@ impl<C: Core> Elab<C> {
         let (mut lifted, stx) = self.expand_nested_actions(stx)?;
         if !lifted.is_empty() {
             lifted.push(stx);
-            return self.elab_do_elems(ctx, Rc::new(lifted), dec, true);
+            return self.elab_do_elems(ctx, Arc::new(lifted), dec, true);
         }
         let s = self.save_elab();
         let result = self.elab_do_elem_core(ctx, &stx, dec.clone(), catch_postpone);
@@ -1198,17 +1198,17 @@ mod tests {
         let ctx = DoCtx {
             mi: MonadInfo { m: monad, u: level, v: level },
             liveness: CodeLiveness::Alive,
-            muts: Rc::default(),
+            muts: Arc::default(),
             block_ty: prop,
             ops: None,
-            ci: Rc::new(ContInfo {
-                ret: ReturnCont { ty: prop, k: Rc::new(|_, _, value| Ok(value)) },
+            ci: Arc::new(ContInfo {
+                ret: ReturnCont { ty: prop, k: Arc::new(|_, _, value| Ok(value)) },
                 brk: None,
                 cont: None,
             }),
         };
-        let dec = DoCont { name: el.m.n("__r"), ty: prop, k: Rc::new(move |_, _| Ok(escaped)), dup: false };
-        let result = el.with_duplicable_cont(&ctx, dec, &ControlInfo::pure(), Rc::new(move |_, _, _| Ok(prop)));
+        let dec = DoCont { name: el.m.n("__r"), ty: prop, k: Arc::new(move |_, _| Ok(escaped)), dup: false };
+        let result = el.with_duplicable_cont(&ctx, dec, &ControlInfo::pure(), Arc::new(move |_, _, _| Ok(prop)));
         assert!(result.as_ref().err().and_then(Ex::error_msg).is_some_and(|msg| msg.native_text().contains("Failed to assign join point RHS")));
         assert_eq!(el.m.lctx(), lctx);
     }

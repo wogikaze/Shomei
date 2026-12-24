@@ -8,7 +8,7 @@ use crate::expr::{E, Expr};
 use crate::meta::whnf::Matcher;
 use crate::meta::{R, Transparency as T, catch};
 use crate::name::Name;
-use std::rc::Rc;
+use std::sync::Arc;
 
 impl<C: Core> Elab<C> {
     /// `isInterpreted`: `True`, `False` or a literal value.
@@ -256,7 +256,7 @@ impl<C: Core> Elab<C> {
     pub(super) fn gr_activate(&mut self, g: &mut Grind, thm: &Thm, gen_: u32) -> R<()> {
         let proof = self.gr_share(g, thm.proof)?;
         let patterns = thm.patterns.iter().map(|&p| self.gr_internalize_pattern(g, p, gen_, thm.origin)).collect::<R<_>>()?;
-        g.g.ematch.new_thms.push(Rc::new(Thm { proof, patterns, ..thm.clone() }));
+        g.g.ematch.new_thms.push(Arc::new(Thm { proof, patterns, ..thm.clone() }));
         Ok(())
     }
 
@@ -291,7 +291,7 @@ impl<C: Core> Elab<C> {
                 } else {
                     let first = symbols[0];
                     let t = InjThm { symbols: symbols[1..].to_vec(), ..(*thm).clone() };
-                    g.g.ematch.map.extra_inj.entry(first).or_default().push(Rc::new(t));
+                    g.g.ematch.map.extra_inj.entry(first).or_default().push(Arc::new(t));
                 }
             }
         }

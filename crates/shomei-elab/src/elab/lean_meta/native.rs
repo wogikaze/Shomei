@@ -6,13 +6,13 @@ use crate::elab::log::{Message, MessageLog, Severity};
 use crate::front::macros::MacroDef;
 use crate::meta::{Postponed, PostponedOrigin, R};
 use crate::syntax::Syntax as Stx;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// How much the elaborator kept at one point ([`Elab::kept_mark`]).
 #[derive(Clone, Copy)]
 pub struct KeptMark {
-    matchers: usize,
-    aux_lemmas: usize,
+    pub(in crate::elab) matchers: usize,
+    pub(in crate::elab) aux_lemmas: usize,
     aux_restore: usize,
     marked_meta: usize,
     entries: usize,
@@ -23,7 +23,7 @@ pub struct KeptMark {
 pub trait SyntaxView {
     /// The macros of `kind` in force, newest first.  `active` tells which namespaces are open where the elaborator
     /// is, the ones that the command itself opened included.
-    fn macros(&self, kind: Name, active: &dyn Fn(Name) -> bool) -> Vec<Rc<MacroDef>>;
+    fn macros(&self, kind: Name, active: &dyn Fn(Name) -> bool) -> Vec<Arc<MacroDef>>;
     /// Whether a macro of `kind` in force is declared outside Lean's own libraries (`Init`, `Std`, `Lean`).
     fn outside_toolchain(&self, kind: Name, active: &dyn Fn(Name) -> bool) -> bool;
     /// Whether an elaborator of `kind` is declared whose definition is code.
@@ -31,10 +31,10 @@ pub trait SyntaxView {
 }
 
 thread_local! {
-    static SYNTAX_VIEW: std::cell::RefCell<Option<Rc<dyn SyntaxView>>> = const { std::cell::RefCell::new(None) };
+    static SYNTAX_VIEW: std::cell::RefCell<Option<Arc<dyn SyntaxView>>> = const { std::cell::RefCell::new(None) };
     /// The macros of the file being elaborated as the elaborator finished them (`Elab::finish_macros`), by the
     /// declaration Lean makes for each.
-    static FINISHED: std::cell::RefCell<rustc_hash::FxHashMap<Name, Rc<MacroDef>>> = std::cell::RefCell::new(Default::default());
+    static FINISHED: std::cell::RefCell<rustc_hash::FxHashMap<Name, Arc<MacroDef>>> = std::cell::RefCell::new(Default::default());
 }
 
 /// Forget the macros finished for the file elaborated before.
@@ -42,16 +42,16 @@ pub fn begin_file_macros() {
     FINISHED.with(|f| f.borrow_mut().clear());
 }
 
-fn finished(def: &Rc<MacroDef>) -> Rc<MacroDef> {
+fn finished(def: &Arc<MacroDef>) -> Arc<MacroDef> {
     FINISHED.with(|f| f.borrow().get(&def.decl).cloned()).unwrap_or_else(|| def.clone())
 }
 
 /// Set the view of syntax for the commands this thread elaborates next.
-pub fn set_syntax_view(view: Option<Rc<dyn SyntaxView>>) {
+pub fn set_syntax_view(view: Option<Arc<dyn SyntaxView>>) {
     SYNTAX_VIEW.with(|v| *v.borrow_mut() = view);
 }
 
-pub(in crate::elab) fn syntax_view() -> Option<Rc<dyn SyntaxView>> {
+pub(in crate::elab) fn syntax_view() -> Option<Arc<dyn SyntaxView>> {
     SYNTAX_VIEW.with(|v| v.borrow().clone())
 }
 
@@ -293,7 +293,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// The text of the file being elaborated: the parser's when a view of it is set, the driver's otherwise.
-    pub(crate) fn source(&self) -> std::rc::Rc<str> {
+    pub(crate) fn source(&self) -> std::sync::Arc<str> {
         match &self.parser_view {
             Some(view) => view.src.clone(),
             None => self.file_text.clone(),
@@ -494,7 +494,7 @@ impl<C: Core> Elab<C> {
 
     /// The macros of this file for `k` that the elaborator itself registered.  The reader registers them
     /// ([`SyntaxView`]): the elaborator holds none.
-    pub(in crate::elab) fn module_macros_for(&self, _k: Name) -> Vec<Rc<crate::elab::syntax_cmds::native_macro::NativeMacro>> {
+    pub(in crate::elab) fn module_macros_for(&self, _k: Name) -> Vec<Arc<crate::elab::syntax_cmds::native_macro::NativeMacro>> {
         Vec::new()
     }
 
@@ -513,7 +513,7 @@ impl<C: Core> Elab<C> {
     /// the scope of the command and the environment before it, as Lean resolves the identifiers of a quotation
     /// where the quotation is written (`getPreresolved`).  The reader, which made `defs`, resolved them without the
     /// file's own declarations.  The macros as finished are the ones the commands after this one expand with.
-    pub fn finish_macros(&mut self, defs: &[Rc<MacroDef>]) -> Vec<MacroDef> {
+    pub fn finish_macros(&mut self, defs: &[Arc<MacroDef>]) -> Vec<MacroDef> {
         use crate::elab::syntax_cmds::native_macro::Tmpl;
         fn walk<C: Core>(e: &mut Elab<C>, t: &mut Tmpl) {
             match t {
@@ -536,7 +536,7 @@ impl<C: Core> Elab<C> {
                     walk(self, template);
                 }
             }
-            FINISHED.with(|f| f.borrow_mut().insert(def.decl, Rc::new(def.clone())));
+            FINISHED.with(|f| f.borrow_mut().insert(def.decl, Arc::new(def.clone())));
             out.push(def);
         }
         out
@@ -550,7 +550,7 @@ impl<C: Core> Elab<C> {
         let mut pre: Vec<Pre> = crate::elab::resolve::resolve_global_name(self, ns, val)
             .into_iter()
             .map(|(c, fields)| {
-                let fields: Vec<Rc<str>> = fields.iter().map(|f| Rc::from(self.m.st_ref().names.display(*f).to_string())).collect();
+                let fields: Vec<Arc<str>> = fields.iter().map(|f| Arc::from(self.m.st_ref().names.display(*f).to_string())).collect();
                 Pre::Decl(c, fields)
             })
             .collect();
@@ -716,6 +716,7 @@ impl<C: Core> Elab<C> {
                     "Mathlib.Tactic.convert" => self.tac_convert(stx, goals),
                     "Mathlib.Tactic.convertTo" => self.tac_convert_to(stx, goals),
                     "Lean.Parser.Tactic.symm" => self.tac_symm(stx, goals),
+                    _ if kind.ends_with("Mathlib.Tactic.Order.order_core") => self.tac_order_core(stx, goals),
                     // The local tactics that the macros of `contrapose!` and `by_cases!` run.
                     _ if kind.ends_with("Mathlib.Tactic.Contrapose.tacticTry_push_not_") => {
                         let here = Stx::node(self.k.null, vec![]);

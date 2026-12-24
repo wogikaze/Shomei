@@ -1,7 +1,7 @@
 //! Structured trace events retain the local and metavariable context of their message.
 use super::{Meta, R, msg_data::MsgData, projection::DiagnosticReader};
 use crate::elab::lean_meta::StructuredMessage;
-use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Class {
@@ -158,7 +158,7 @@ impl Meta {
 
     fn trace_message(&mut self, data: MsgData) -> StructuredMessage {
         let context = DiagnosticReader::capture(self);
-        StructuredMessage::native(context, super::Msg::Data { data: Rc::new(data), context: Vec::new() })
+        StructuredMessage::native(context, super::Msg::Data { data: Arc::new(data), context: Vec::new() })
     }
 
     #[inline]

@@ -10,7 +10,7 @@ use super::Elab;
 use crate::core::Core;
 use crate::name::{Name, Names, Part};
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// Lean's `firstFrontendMacroScope`: the scope of the frontend outside a command's elaboration (its linters).
 pub(crate) const FRONTEND_SCOPE: u64 = 1;
@@ -21,11 +21,11 @@ const FIRST_SCOPE: u64 = FRONTEND_SCOPE + 1;
 struct Quot {
     module: Option<Name>,
     /// The indices the module's contexts have taken (Lean's `usedQuotCtxts`).
-    used: std::rc::Rc<rustc_hash::FxHashSet<u32>>,
+    used: std::sync::Arc<rustc_hash::FxHashSet<u32>>,
     idx: Option<u32>,
     next: u64,
     /// The counter shared by deferred handlers of the current declaration.
-    handlers: Option<Rc<Cell<u64>>>,
+    handlers: Option<Arc<Cell<u64>>>,
     /// Inside a realization (`realizeConst`'s fresh `Core` run): no quotation context.
     realizing: bool,
 }
@@ -34,7 +34,7 @@ struct Quot {
 pub(crate) struct DeclQuotOuter {
     idx: Option<u32>,
     next: u64,
-    handlers: Option<Rc<Cell<u64>>>,
+    handlers: Option<Arc<Cell<u64>>>,
     scope: u64,
 }
 
@@ -42,7 +42,7 @@ pub(crate) struct DeclQuotOuter {
 #[derive(Clone)]
 pub(super) struct HandlerQuotation {
     index: Option<u32>,
-    next: Rc<Cell<u64>>,
+    next: Arc<Cell<u64>>,
     scope: u64,
 }
 
@@ -163,7 +163,7 @@ impl<C: Core> Elab<C> {
 
     /// Enter a quotation context of `module` with the hint `hint` (`withInitQuotContext`): its index past those the
     /// module has used, its current scope and fresh-scope counter starting afresh.
-    fn enter_quot_context(&mut self, hint: u64) -> (Option<u32>, u64, Option<Rc<Cell<u64>>>, u64) {
+    fn enter_quot_context(&mut self, hint: u64) -> (Option<u32>, u64, Option<Arc<Cell<u64>>>, u64) {
         let scope = std::mem::replace(&mut self.command_scope, FRONTEND_SCOPE);
         let module = self.module;
         QUOT.with(|q| {
@@ -175,7 +175,7 @@ impl<C: Core> Elab<C> {
             while q.used.contains(&idx) {
                 idx = idx.wrapping_add(1);
             }
-            std::rc::Rc::make_mut(&mut q.used).insert(idx);
+            std::sync::Arc::make_mut(&mut q.used).insert(idx);
             let outer = (q.idx.replace(idx), q.next, q.handlers.take(), scope);
             q.next = FIRST_SCOPE;
             outer
@@ -222,7 +222,7 @@ impl<C: Core> Elab<C> {
                 handler.set(handler.get().max(q.next));
             }
             // A counter of its own: the deriving handlers the declaration queued continue from where it ended.
-            let ended = HandlerQuotation { index: q.idx, next: Rc::new(Cell::new(q.next)), scope: inner_scope };
+            let ended = HandlerQuotation { index: q.idx, next: Arc::new(Cell::new(q.next)), scope: inner_scope };
             (q.idx, q.next, q.handlers) = (idx, next, handlers);
             ended
         }));
@@ -232,7 +232,7 @@ impl<C: Core> Elab<C> {
         QUOT.with(|q| {
             let mut q = q.borrow_mut();
             let next = q.next;
-            let counter = q.handlers.get_or_insert_with(|| Rc::new(Cell::new(next))).clone();
+            let counter = q.handlers.get_or_insert_with(|| Arc::new(Cell::new(next))).clone();
             HandlerQuotation { index: q.idx, next: counter, scope: self.command_scope }
         })
     }
@@ -240,7 +240,7 @@ impl<C: Core> Elab<C> {
     pub(super) fn with_handler_quotation<T>(&mut self, context: HandlerQuotation, f: impl FnOnce(&mut Self) -> T) -> T {
         let saved = QUOT.with(|q| {
             let mut q = q.borrow_mut();
-            let next = if q.handlers.as_ref().is_some_and(|counter| Rc::ptr_eq(counter, &context.next)) {
+            let next = if q.handlers.as_ref().is_some_and(|counter| Arc::ptr_eq(counter, &context.next)) {
                 q.next.max(context.next.get())
             } else {
                 context.next.get()
@@ -258,7 +258,7 @@ impl<C: Core> Elab<C> {
             counter.set(counter.get().max(q.next));
             let (idx, next, handlers) = saved;
             q.idx = idx;
-            q.next = handlers.as_ref().filter(|outer| Rc::ptr_eq(outer, &counter)).map_or(next, |outer| next.max(outer.get()));
+            q.next = handlers.as_ref().filter(|outer| Arc::ptr_eq(outer, &counter)).map_or(next, |outer| next.max(outer.get()));
             q.handlers = handlers;
         });
         result

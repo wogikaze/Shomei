@@ -310,9 +310,9 @@ pub trait Core: 'static {
     /// Bring into force what the environment of Lean code calling the engine has beyond the module's: the simp
     /// records `simp`, `defeq`/`backward_defeq` tags `defeq_tags`, the other records `other`, and the scoped extension
     /// views, until `exit_entries` brings the engine's back.
-    fn enter_entries(&mut self, simp: &std::rc::Rc<[crate::record::Record]>, defeq_tags: &std::rc::Rc<[(bool, Name)]>,
+    fn enter_entries(&mut self, simp: &std::sync::Arc<[crate::record::Record]>, defeq_tags: &std::sync::Arc<[(bool, Name)]>,
         other: &[crate::record::Record],
-        instances: Option<&std::rc::Rc<crate::info::InstanceViewChange>>,
+        instances: Option<&std::sync::Arc<crate::info::InstanceViewChange>>,
         hints: Option<&crate::info::UnificationHintView>, reducibility: &[(Name, crate::info::Red)],
     ) -> EntriesSaved;
     /// Bring the engine's entries back, with the records the native run added since `enter_entries`.
@@ -794,7 +794,7 @@ pub struct ImportRoot {
 pub enum EntriesSaved {
     Full {
         entries: crate::meta::localinst::EntriesSnapshot,
-        hints: Option<std::rc::Rc<crate::meta::unification_hint::Overlay>>,
+        hints: Option<std::sync::Arc<crate::meta::unification_hint::Overlay>>,
         xcache: Option<crate::meta::xcache::XCache>,
     },
     SimpOnly,
@@ -815,7 +815,7 @@ pub struct MetaConfigSaved {
 impl Core for Meta {
     type Saved = Saved;
     type Snap = Snap;
-    type Point = std::rc::Rc<crate::meta::Point>;
+    type Point = std::sync::Arc<crate::meta::Point>;
 
     fn realization_environment(&mut self, imported: bool) -> crate::meta::realize::Environment { Meta::realization_environment(self, imported) }
     fn fork_realization(&mut self, env: &crate::meta::realize::Environment) -> Self { Meta::fork_realization(self, env) }
@@ -1353,9 +1353,9 @@ impl Core for Meta {
         xcache.red_version = self.info.red.version();
         self.xcache = xcache;
     }
-    fn enter_entries(&mut self, simp: &std::rc::Rc<[crate::record::Record]>, defeq_tags: &std::rc::Rc<[(bool, Name)]>,
+    fn enter_entries(&mut self, simp: &std::sync::Arc<[crate::record::Record]>, defeq_tags: &std::sync::Arc<[(bool, Name)]>,
         other: &[crate::record::Record],
-        instances: Option<&std::rc::Rc<crate::info::InstanceViewChange>>,
+        instances: Option<&std::sync::Arc<crate::info::InstanceViewChange>>,
         hints: Option<&crate::info::UnificationHintView>, reducibility: &[(Name, crate::info::Red)],
     ) -> EntriesSaved {
         if self.overlay_entries.is_empty() && self.entry_journals.is_empty()
@@ -1828,22 +1828,22 @@ impl Core for Meta {
     fn restore(&mut self, s: Saved) {
         Meta::restore(self, s)
     }
-    fn restore_point(&mut self, p: std::rc::Rc<crate::meta::Point>) {
+    fn restore_point(&mut self, p: std::sync::Arc<crate::meta::Point>) {
         Meta::restore_point(self, p)
     }
-    fn restore_point_preserving_zeta(&mut self, p: std::rc::Rc<crate::meta::Point>) {
+    fn restore_point_preserving_zeta(&mut self, p: std::sync::Arc<crate::meta::Point>) {
         Meta::restore_point_preserving_zeta(self, p)
     }
-    fn point(&mut self) -> std::rc::Rc<crate::meta::Point> {
+    fn point(&mut self) -> std::sync::Arc<crate::meta::Point> {
         Meta::point(self)
     }
-    fn at_point(&self, p: &std::rc::Rc<crate::meta::Point>) -> bool {
+    fn at_point(&self, p: &std::sync::Arc<crate::meta::Point>) -> bool {
         Meta::at_point(self, p)
     }
-    fn goto_point(&mut self, p: &std::rc::Rc<crate::meta::Point>) -> bool {
+    fn goto_point(&mut self, p: &std::sync::Arc<crate::meta::Point>) -> bool {
         Meta::goto_point(self, p)
     }
-    fn point_saved(p: &std::rc::Rc<crate::meta::Point>) -> &Saved {
+    fn point_saved(p: &std::sync::Arc<crate::meta::Point>) -> &Saved {
         p.saved()
     }
     fn undone_mvar(&self, id: u32) -> bool {

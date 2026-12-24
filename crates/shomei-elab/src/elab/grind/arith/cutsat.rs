@@ -17,7 +17,7 @@ use num_bigint::{BigInt, BigUint};
 use num_traits::{One, Signed, Zero};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeSet;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// `EqCnstr`: `p = 0`.
 #[derive(Clone, Debug)]
@@ -34,19 +34,19 @@ pub(in crate::elab) enum EqH {
     CoreToInt(Expr, Expr, Expr, IExpr, IExpr),
     Defn(Expr, IExpr),
     DefnNat(Expr, Var, IExpr),
-    Norm(Rc<EqC>),
-    DivCoeffs(Rc<EqC>),
-    Subst(Var, Rc<EqC>, Rc<EqC>),
-    OfLeGe(Rc<LeC>, Rc<LeC>),
-    OfZeroDvd(Rc<DvdC>),
-    Reorder(Rc<EqC>),
-    CommRing(Rc<EqC>, Rc<(RE, Poly)>),
-    DefnCommRing(Expr, IExpr, IPoly, Rc<(RE, Poly)>, IPoly),
-    DefnNatCommRing(Expr, Var, IExpr, IPoly, Rc<(RE, Poly)>, IPoly),
-    Mul(Option<Expr>, Vec<(Expr, BigInt, Rc<EqC>)>),
-    Div(BigInt, Option<Var>, Rc<EqC>),
-    Mod(BigInt, Option<Var>, Rc<EqC>),
-    Pow(BigInt, Option<Rc<EqC>>, u32, Option<Rc<EqC>>),
+    Norm(Arc<EqC>),
+    DivCoeffs(Arc<EqC>),
+    Subst(Var, Arc<EqC>, Arc<EqC>),
+    OfLeGe(Arc<LeC>, Arc<LeC>),
+    OfZeroDvd(Arc<DvdC>),
+    Reorder(Arc<EqC>),
+    CommRing(Arc<EqC>, Arc<(RE, Poly)>),
+    DefnCommRing(Expr, IExpr, IPoly, Arc<(RE, Poly)>, IPoly),
+    DefnNatCommRing(Expr, Var, IExpr, IPoly, Arc<(RE, Poly)>, IPoly),
+    Mul(Option<Expr>, Vec<(Expr, BigInt, Arc<EqC>)>),
+    Div(BigInt, Option<Var>, Arc<EqC>),
+    Mod(BigInt, Option<Var>, Arc<EqC>),
+    Pow(BigInt, Option<Arc<EqC>>, u32, Option<Arc<EqC>>),
 }
 
 /// `DvdCnstr`: `d ∣ p`.
@@ -62,17 +62,17 @@ pub(in crate::elab) struct DvdC {
 pub(in crate::elab) enum DvdH {
     Core(Expr),
     CoreOfNat(Expr, Expr, IExpr),
-    Norm(Rc<DvdC>),
-    DivCoeffs(Rc<DvdC>),
-    SolveCombine(Rc<DvdC>, Rc<DvdC>),
-    SolveElim(Rc<DvdC>, Rc<DvdC>),
-    Elim(Rc<DvdC>),
-    OfEq(Var, Rc<EqC>),
-    Subst(Var, Rc<EqC>, Rc<DvdC>),
-    Cooper1(Rc<CooperSplit>),
-    Cooper2(Rc<CooperSplit>),
-    Reorder(Rc<DvdC>),
-    CommRing(Rc<DvdC>, Rc<(RE, Poly)>),
+    Norm(Arc<DvdC>),
+    DivCoeffs(Arc<DvdC>),
+    SolveCombine(Arc<DvdC>, Arc<DvdC>),
+    SolveElim(Arc<DvdC>, Arc<DvdC>),
+    Elim(Arc<DvdC>),
+    OfEq(Var, Arc<EqC>),
+    Subst(Var, Arc<EqC>, Arc<DvdC>),
+    Cooper1(Arc<CooperSplit>),
+    Cooper2(Arc<CooperSplit>),
+    Reorder(Arc<DvdC>),
+    CommRing(Arc<DvdC>, Arc<(RE, Poly)>),
 }
 
 /// `LeCnstr`: `p ≤ 0`.
@@ -91,18 +91,18 @@ pub(in crate::elab) enum LeH {
     OfNatNonneg(Expr),
     Bound(Expr),
     Dec(u32),
-    Norm(Rc<LeC>),
-    DivCoeffs(Rc<LeC>),
-    Combine(Rc<LeC>, Rc<LeC>),
-    CombineDivCoeffs(Rc<LeC>, Rc<LeC>, BigInt),
-    Subst(Var, Rc<EqC>, Rc<LeC>),
-    OfLeDiseq(Rc<LeC>, Rc<DiseqC>),
-    OfDiseqSplit(Rc<DiseqC>, u32, Unsat, Vec<u32>),
-    Cooper(Rc<CooperSplit>),
-    DvdTight(Rc<DvdC>, Rc<LeC>),
-    NegDvdTight(Rc<DvdC>, Rc<LeC>),
-    Reorder(Rc<LeC>),
-    CommRing(Rc<LeC>, Rc<(RE, Poly)>),
+    Norm(Arc<LeC>),
+    DivCoeffs(Arc<LeC>),
+    Combine(Arc<LeC>, Arc<LeC>),
+    CombineDivCoeffs(Arc<LeC>, Arc<LeC>, BigInt),
+    Subst(Var, Arc<EqC>, Arc<LeC>),
+    OfLeDiseq(Arc<LeC>, Arc<DiseqC>),
+    OfDiseqSplit(Arc<DiseqC>, u32, Unsat, Vec<u32>),
+    Cooper(Arc<CooperSplit>),
+    DvdTight(Arc<DvdC>, Arc<LeC>),
+    NegDvdTight(Arc<DvdC>, Arc<LeC>),
+    Reorder(Arc<LeC>),
+    CommRing(Arc<LeC>, Arc<(RE, Poly)>),
 }
 
 /// `DiseqCnstr`: `p ≠ 0`.
@@ -118,27 +118,27 @@ pub(in crate::elab) enum DiseqH {
     Core0(Expr, Expr),
     Core(Expr, Expr, IPoly, IPoly),
     CoreToInt(Expr, Expr, Expr, IExpr, IExpr),
-    Norm(Rc<DiseqC>),
-    DivCoeffs(Rc<DiseqC>),
-    Neg(Rc<DiseqC>),
-    Subst(Var, Rc<EqC>, Rc<DiseqC>),
-    Reorder(Rc<DiseqC>),
-    CommRing(Rc<DiseqC>, Rc<(RE, Poly)>),
+    Norm(Arc<DiseqC>),
+    DivCoeffs(Arc<DiseqC>),
+    Neg(Arc<DiseqC>),
+    Subst(Var, Arc<EqC>, Arc<DiseqC>),
+    Reorder(Arc<DiseqC>),
+    CommRing(Arc<DiseqC>, Arc<(RE, Poly)>),
 }
 
 /// `CooperSplitPred`.
 #[derive(Clone, Debug)]
 pub(in crate::elab) struct CooperPred {
     pub left: bool,
-    pub c1: Rc<LeC>,
-    pub c2: Rc<LeC>,
-    pub c3: Option<Rc<DvdC>>,
+    pub c1: Arc<LeC>,
+    pub c2: Arc<LeC>,
+    pub c3: Option<Arc<DvdC>>,
 }
 
 /// `CooperSplit`.
 #[derive(Clone, Debug)]
 pub(in crate::elab) struct CooperSplit {
-    pub pred: Rc<CooperPred>,
+    pub pred: Arc<CooperPred>,
     pub k: BigInt,
     pub h: CooperH,
 }
@@ -153,30 +153,30 @@ pub(in crate::elab) enum CooperH {
 /// `UnsatProof`.
 #[derive(Clone, Debug)]
 pub(in crate::elab) enum Unsat {
-    Dvd(Rc<DvdC>),
-    Le(Rc<LeC>),
-    Eq(Rc<EqC>),
-    Diseq(Rc<DiseqC>),
-    Cooper(Rc<LeC>, Rc<LeC>, Rc<DvdC>),
+    Dvd(Arc<DvdC>),
+    Le(Arc<LeC>),
+    Eq(Arc<EqC>),
+    Diseq(Arc<DiseqC>),
+    Cooper(Arc<LeC>, Arc<LeC>, Arc<DvdC>),
 }
 
 /// The variables in one order, and where each term is among them.
-pub(in crate::elab) type Order = (Rc<Vec<Expr>>, Rc<FxHashMap<Expr, Var>>);
+pub(in crate::elab) type Order = (Arc<Vec<Expr>>, Arc<FxHashMap<Expr, Var>>);
 
 /// `Cutsat.State`.
 #[derive(Clone, Debug, Default)]
 pub(in crate::elab) struct CutsatState {
-    pub vars: Rc<Vec<Expr>>,
-    pub var_map: Rc<FxHashMap<Expr, Var>>,
+    pub vars: Arc<Vec<Expr>>,
+    pub var_map: Arc<FxHashMap<Expr, Var>>,
     /// The orders `reorderVars` replaced, the oldest first.
     pub history: Vec<Order>,
     pub nat_to_int: FxHashMap<Expr, (Expr, Expr)>,
     pub nat_def: FxHashMap<Expr, Var>,
-    pub dvds: Vec<Option<Rc<DvdC>>>,
-    pub lowers: Vec<Vec<Rc<LeC>>>,
-    pub uppers: Vec<Vec<Rc<LeC>>>,
-    pub diseqs: Vec<Vec<Rc<DiseqC>>>,
-    pub elim_eqs: Vec<Option<Rc<EqC>>>,
+    pub dvds: Vec<Option<Arc<DvdC>>>,
+    pub lowers: Vec<Vec<Arc<LeC>>>,
+    pub uppers: Vec<Vec<Arc<LeC>>>,
+    pub diseqs: Vec<Vec<Arc<DiseqC>>>,
+    pub elim_eqs: Vec<Option<Arc<EqC>>>,
     /// The newest last (Lean's list has it first).
     pub elim_stack: Vec<Var>,
     pub occurs: Vec<BTreeSet<Var>>,
@@ -256,7 +256,7 @@ impl CutsatState {
         }
     }
     /// `isVarEqConst?`.
-    pub fn var_const(&self, y: Var) -> Option<(BigInt, Rc<EqC>)> {
+    pub fn var_const(&self, y: Var) -> Option<(BigInt, Arc<EqC>)> {
         let c = self.elim_eqs[y as usize].as_ref()?;
         let [(k, _)] = &c.p.mons[..] else { return None };
         if !crate::elab::simp_arith::emod(&c.p.k, k).is_zero() {
@@ -265,7 +265,7 @@ impl CutsatState {
         Some((crate::elab::simp_arith::ediv(&-&c.p.k, k), c.clone()))
     }
     /// `isExprEqConst?`.
-    pub fn expr_const(&self, e: Expr) -> Option<(BigInt, Rc<EqC>)> {
+    pub fn expr_const(&self, e: Expr) -> Option<(BigInt, Arc<EqC>)> {
         self.var_const(self.var(e)?)
     }
 }
@@ -420,8 +420,8 @@ impl<C: Core> Elab<C> {
             return Ok(x);
         }
         let x = s.vars.len() as Var;
-        Rc::make_mut(&mut s.vars).push(e);
-        Rc::make_mut(&mut s.var_map).insert(e, x);
+        Arc::make_mut(&mut s.vars).push(e);
+        Arc::make_mut(&mut s.var_map).insert(e, x);
         s.dvds.push(None);
         s.lowers.push(vec![]);
         s.uppers.push(vec![]);
@@ -500,7 +500,7 @@ impl<C: Core> Elab<C> {
     // `CommRing`.
 
     /// `Poly.normCommRing?`: `p` as the ring solver writes it, when that is something else.
-    pub(super) fn cut_norm_ring(&mut self, g: &mut Grind, p: &IPoly) -> R<Option<(Rc<(RE, Poly)>, IPoly)>> {
+    pub(super) fn cut_norm_ring(&mut self, g: &mut Grind, p: &IPoly) -> R<Option<(Arc<(RE, Poly)>, IPoly)>> {
         let n = g.n;
         let vars = g.g.cutsat.vars.clone();
         let nonlinear = p.mons.iter().any(|(_, x)| {
@@ -523,7 +523,7 @@ impl<C: Core> Elab<C> {
         let parent = self.ga_module_parent(g);
         self.gr_internalize(g, e, gen_, Some(parent))?;
         let q = self.cut_poly(g, e)?;
-        Ok((*p != q).then(|| (Rc::new((re, rp)), q)))
+        Ok((*p != q).then(|| (Arc::new((re, rp)), q)))
     }
 
     // `Nat`.
@@ -998,7 +998,7 @@ impl<C: Core> Elab<C> {
             return Ok(());
         };
         let c = match self.cut_norm_ring(g, &c.p)? {
-            Some((r, p)) => EqC { p, h: EqH::CommRing(Rc::new(c), r) },
+            Some((r, p)) => EqC { p, h: EqH::CommRing(Arc::new(c), r) },
             None => c,
         };
         self.cut_assert_eq(g, c)
@@ -1013,7 +1013,7 @@ impl<C: Core> Elab<C> {
             let (thm, l, r) = self.cut_lift(g, "of_diseq", a, b)?;
             let c = DiseqC { p: l.clone().sub(r.clone()).norm(), h: DiseqH::CoreToInt(a, b, thm, l, r) };
             let c = match self.cut_norm_ring(g, &c.p)? {
-                Some((r, p)) => DiseqC { p, h: DiseqH::CommRing(Rc::new(c), r) },
+                Some((r, p)) => DiseqC { p, h: DiseqH::CommRing(Arc::new(c), r) },
                 None => c,
             };
             return self.cut_assert_diseq(g, c);
@@ -1034,7 +1034,7 @@ impl<C: Core> Elab<C> {
     /// `LeCnstr.assertCore`.
     fn cut_le_core(&mut self, g: &mut Grind, c: LeC) -> R<()> {
         let c = match self.cut_norm_ring(g, &c.p)? {
-            Some((r, p)) => LeC { p, h: LeH::CommRing(Rc::new(c), r) },
+            Some((r, p)) => LeC { p, h: LeH::CommRing(Arc::new(c), r) },
             None => c,
         };
         self.cut_assert_le(g, c)
@@ -1108,7 +1108,7 @@ impl<C: Core> Elab<C> {
             DvdC { d, p: self.cut_poly(g, b)?, h: DvdH::Core(e) }
         };
         let c = match self.cut_norm_ring(g, &c.p)? {
-            Some((r, p)) => DvdC { d: c.d.clone(), p, h: DvdH::CommRing(Rc::new(c), r) },
+            Some((r, p)) => DvdC { d: c.d.clone(), p, h: DvdH::CommRing(Arc::new(c), r) },
             None => c,
         };
         self.cut_assert_dvd(g, c)

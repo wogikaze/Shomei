@@ -27,7 +27,7 @@ use num_integer::Integer;
 pub(in crate::elab) use extensions::Op;
 pub(in crate::elab) use result::{NRes, Rat, Ty};
 use std::hash::{Hash, Hasher};
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// The extension that `@[norm_num]` declares into, as the records name it.
 pub(crate) const NORM_NUM_EXT: &str = "Mathlib.Meta.NormNum.normNumExt";
@@ -62,7 +62,7 @@ pub(in crate::elab) struct How {
 
 impl<C: Core> Elab<C> {
     /// The state here of the extension `set`, `normNumExt` or `positivityExt`.
-    pub(in crate::elab) fn ext_table(&mut self, set: &'static str) -> Rc<NormNums> {
+    pub(in crate::elab) fn ext_table(&mut self, set: &'static str) -> Arc<NormNums> {
         let slot = usize::from(set == POSITIVITY_EXT);
         let set = self.m.n(set);
         let chosen: Vec<usize> = {
@@ -89,13 +89,13 @@ impl<C: Core> Elab<C> {
             table.tree.insert(&entry.keys, table.names.len() as u32);
             table.names.push(entry.name);
         }
-        let table = Rc::new(table);
+        let table = Arc::new(table);
         self.norm_nums[slot] = Some(table.clone());
         table
     }
 
     /// The entries here of the library extension `set`, indexed by their keys.
-    pub(in crate::elab) fn lib_table(&mut self, set: &str) -> Rc<LibTable> {
+    pub(in crate::elab) fn lib_table(&mut self, set: &str) -> Arc<LibTable> {
         let set = self.m.n(set);
         let entries: Vec<usize> = {
             let info = self.m.info();
@@ -119,7 +119,7 @@ impl<C: Core> Elab<C> {
         for (at, &i) in entries.iter().enumerate() {
             tree.insert(&self.m.info().lib_entries[i].keys, at as u32);
         }
-        let table = Rc::new(LibTable { key, entries, tree });
+        let table = Arc::new(LibTable { key, entries, tree });
         self.lib_tables.insert(set, table.clone());
         table
     }

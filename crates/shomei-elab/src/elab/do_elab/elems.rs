@@ -8,7 +8,7 @@ use crate::expr::{BI, Expr};
 use crate::meta::{R, err};
 use crate::name::Name;
 use crate::syntax::{Node, Syntax};
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// Lean's `LetOrReassign`.
 #[derive(Clone, Copy, PartialEq)]
@@ -225,7 +225,7 @@ impl<C: Core> Elab<C> {
             let local = self.do_local(name)?;
             muts.push(MutVar { name, ident: ident.clone(), base: self.m.fvar_id(local), erased });
         }
-        Ok(DoCtx { muts: Rc::new(muts), ..ctx.clone() })
+        Ok(DoCtx { muts: Arc::new(muts), ..ctx.clone() })
     }
 
     /// `elabWithReassignments` then `continueWithUnit`.
@@ -443,7 +443,7 @@ impl<C: Core> Elab<C> {
         let lctx = self.m.lctx();
         let muts = ctx.muts.clone();
         let reference = self.get_ref().clone();
-        let cont: DoK<C> = Rc::new(move |me, cur| me.with_ref(&reference, |me| {
+        let cont: DoK<C> = Arc::new(move |me, cur| me.with_ref(&reference, |me| {
             me.with_lctx_keeping_mut_var_defs(cur, lctx, muts.clone(), x, |me, ctx| {
                 let fvar = me.do_local(x)?;
                 me.add_local_var_info(&id, fvar);
@@ -462,7 +462,7 @@ impl<C: Core> Elab<C> {
             let dec = self.ensure_unit_at(ctx, dec, reference)?;
             let dup = dec.dup;
             let binding = id.clone();
-            let k: DoK<C> = Rc::new(move |me: &mut Self, ctx: &DoCtx<C>| {
+            let k: DoK<C> = Arc::new(move |me: &mut Self, ctx: &DoCtx<C>| {
                 let ctx = if mutable { me.declare_mut_vars(ctx, std::slice::from_ref(&binding), false)? } else { ctx.clone() };
                 me.continue_with_unit(&ctx, dec.clone())
             });
@@ -474,7 +474,7 @@ impl<C: Core> Elab<C> {
         if pat.kind() == self.k.hole {
             let dec = self.ensure_unit_at(ctx, dec, reference)?;
             let dup = dec.dup;
-            let k: DoK<C> = Rc::new(move |me: &mut Self, ctx: &DoCtx<C>| me.continue_with_unit(ctx, dec.clone()));
+            let k: DoK<C> = Arc::new(move |me: &mut Self, ctx: &DoCtx<C>| me.continue_with_unit(ctx, dec.clone()));
             return self.elab_do_id_decl(ctx, id, ty(decl), &decl.arg(3), k, dup);
         }
         // `let mut? pattern := x | otherwise rest?`, or without the alternative `let mut? pattern := x`.
@@ -496,7 +496,7 @@ impl<C: Core> Elab<C> {
             let d = Syntax::node(self.k.let_pat_decl, vec![pat, self.null(vec![]), self.null(vec![]), Syntax::atom(":="), Syntax::ident(x)]);
             Syntax::node(self.k.do_let, vec![Syntax::atom("let"), mut_tk, self.empty_let_config(), Syntax::node(self.k.let_decl, vec![d])])
         };
-        let k: DoK<C> = Rc::new(move |me: &mut Self, ctx: &DoCtx<C>| me.elab_do_elem(ctx, &el, dec.clone(), true));
+        let k: DoK<C> = Arc::new(move |me: &mut Self, ctx: &DoCtx<C>| me.elab_do_elem(ctx, &el, dec.clone(), true));
         self.elab_do_id_decl(ctx, id, ty(decl), &decl.arg(3), k, false)
     }
 
@@ -524,7 +524,7 @@ impl<C: Core> Elab<C> {
             (Syntax::node(self.k.let_pat_decl, vec![decl.arg(0), self.null(vec![]), self.null(vec![]), Syntax::atom(":="), Syntax::ident(y)]), ty)
         };
         let el = Syntax::node(self.k.do_reassign, vec![lhs]);
-        let k: DoK<C> = Rc::new(move |me: &mut Self, ctx: &DoCtx<C>| me.elab_do_elem(ctx, &el, dec.clone(), true));
+        let k: DoK<C> = Arc::new(move |me: &mut Self, ctx: &DoCtx<C>| me.elab_do_elem(ctx, &el, dec.clone(), true));
         self.elab_do_id_decl(ctx, Syntax::with_info(Node::Ident(y, Vec::new()), decl.arg(0).synth_info()), ty, &decl.arg(3), k, dup)
     }
 
@@ -585,7 +585,7 @@ impl<C: Core> Elab<C> {
         let ti = self.control_info_seq(&then)?;
         let ei = self.control_info_seq(&els)?;
         let info = ti.alternative(ei);
-        let caller = Rc::new(move |me: &mut Self, ctx: &DoCtx<C>, dec: DoCont<C>| {
+        let caller = Arc::new(move |me: &mut Self, ctx: &DoCtx<C>, dec: DoCont<C>| {
             let (dt, de) = (dec.clone(), dec);
             let (then2, els2) = (then.clone(), els.clone());
             me.with_fixed_scope(|me| {

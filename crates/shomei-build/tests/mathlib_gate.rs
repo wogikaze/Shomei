@@ -71,9 +71,16 @@ fn the_library_tactics_shomei_has_prove_the_fixture() {
     let options = ProjectOptions { kernel: KernelPolicy::EachDecl, reuse_modules: false, pack_roots: roots.clone(), timeout: TIMEOUT, ..ProjectOptions::default() };
     let checked = check_project(&host, &ws, &options).unwrap();
     let mut own = 0;
+    // What the kernel takes to check the proofs the procedures make, against what making them takes.
+    let (mut kernel, mut making, mut slowest) = (Duration::ZERO, Duration::ZERO, (Duration::ZERO, String::new()));
     for decl in checked.modules.iter().filter(|m| !m.dependency).flat_map(|m| &m.decls) {
         match decl.origin.name() {
-            "own" => own += 1,
+            "own" => {
+                own += 1;
+                kernel += decl.kernel_time;
+                making += decl.elab_time;
+                slowest = slowest.max((decl.kernel_time, decl.name.clone()));
+            }
             "proofBody" => println!("[mathlib] the host's proof stands for {}: {}", decl.name, decl.reason.as_deref().unwrap_or("")),
             origin => {
                 if let Some(reason) = &decl.reason {
@@ -86,6 +93,16 @@ fn the_library_tactics_shomei_has_prove_the_fixture() {
     assert!(checked.discrepancies.is_empty(), "{:?}", checked.discrepancies);
     assert_eq!(checked.totals().failed, 0, "{}", checked.summary());
     assert_eq!(own, written, "of the {written} theorems written, {own} are Shomei's own");
+
+    println!(
+        "[mathlib] the kernel checks Shomei's proofs in {:.2} s, {:.1} % of the {:.2} s they are made in; the slowest is {} ({:.0} ms)",
+        kernel.as_secs_f64(),
+        100.0 * kernel.as_secs_f64() / making.as_secs_f64(),
+        making.as_secs_f64(),
+        slowest.1,
+        slowest.0.as_secs_f64() * 1e3
+    );
+    assert!(kernel < making / 2, "checking the proofs weighs on what a declaration may take");
 
     let report = check_goals(&host, &ws, &StatementOptions { pack_roots: roots, timeout: TIMEOUT, ..StatementOptions::default() }, 2).unwrap();
     println!("[mathlib] {}", report.summary());

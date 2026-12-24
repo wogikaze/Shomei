@@ -13,7 +13,7 @@ use crate::meta::{R, Transparency, err};
 use crate::syntax::Syntax;
 use num_bigint::BigInt;
 use num_traits::{One, Zero};
-use std::rc::Rc;
+use std::sync::Arc;
 
 const NS: &str = "Mathlib.Tactic.Abel.";
 
@@ -31,7 +31,7 @@ struct Place {
 #[derive(Clone)]
 enum Nf {
     Zero(Expr),
-    Term { e: Expr, n: (Expr, BigInt), x: (usize, Expr), rest: Rc<Nf> },
+    Term { e: Expr, n: (Expr, BigInt), x: (usize, Expr), rest: Arc<Nf> },
 }
 
 impl Nf {
@@ -59,8 +59,8 @@ enum Shape {
 #[derive(Clone)]
 struct NfRun {
     atoms: Atoms,
-    main: Rc<SimpCtx>,
-    clean: Rc<SimpCtx>,
+    main: Arc<SimpCtx>,
+    clean: Arc<SimpCtx>,
 }
 
 /// The step of the traversal of `parent`; `root` when it is the expression the tactic was given.
@@ -95,7 +95,7 @@ impl<C: Core> Elab<C> {
 
     fn abel_term(&mut self, c: &Place, n: (Expr, BigInt), x: (usize, Expr), rest: Nf) -> Nf {
         let e = self.abel_iapp(c, "term", &[n.0, x.1, rest.e()]);
-        Nf::Term { e, n, x, rest: Rc::new(rest) }
+        Nf::Term { e, n, x, rest: Arc::new(rest) }
     }
 
     /// `NormNum.eval` of a term of numerals: the numeral, and its proof.
@@ -311,7 +311,7 @@ impl<C: Core> Elab<C> {
     /// `onSubexpressions`.
     fn abel_subexpressions(&mut self, run: &NfRun, parent: Expr, root: bool) -> R<SRes> {
         let mut ctx = (*run.main).clone();
-        ctx.tool = ToolStep::Abel(Rc::new(AbelStep { run: run.clone(), parent, root }));
+        ctx.tool = ToolStep::Abel(Arc::new(AbelStep { run: run.clone(), parent, root }));
         self.simp_main(&mut ctx, parent)
     }
 
@@ -362,8 +362,8 @@ impl<C: Core> Elab<C> {
         self.add_local_thms(&mut clean, &lemmas)?;
         let run = NfRun {
             atoms: self.atoms(if bang { Transparency::Default } else { Transparency::Reducible })?,
-            main: Rc::new(self.recurse_context(bang)?),
-            clean: Rc::new(clean),
+            main: Arc::new(self.recurse_context(bang)?),
+            clean: Arc::new(clean),
         };
         let how = How { what: "abel_nf", error_if_unchanged: true, close_from_hyp: false, nondep_props: false };
         self.transform_at_location(&how, &stx.arg(3), goals, &mut |me, _, e| {

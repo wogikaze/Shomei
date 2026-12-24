@@ -18,7 +18,7 @@ use super::{MKind, Meta, R};
 use crate::expr::Expr;
 use crate::name::Name;
 use rustc_hash::FxHashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// The most tokens a goal's key has. A larger goal's candidates are retrieved again, which costs what the instance
 /// tree reads of it, usually a short prefix; its key would cost its whole size to write and keep, at every subgoal of
@@ -27,7 +27,7 @@ const MAX_CANDIDATE_KEY_TOKENS: usize = 256;
 
 #[derive(Default)]
 pub struct XCands {
-    map: FxHashMap<Vec<u32>, (Rc<[u32]>, super::Found)>,
+    map: FxHashMap<Vec<u32>, (Arc<[u32]>, super::Found)>,
     pub hits: u64,
     pub stores: u64,
     /// Candidates not read because the declaration that found them looked up the hidden target.
@@ -57,7 +57,7 @@ mod tests {
         let ty = m.st.prop();
         m.env.push(crate::env::Const { name: instance, lparams: vec![class], ty, kind: crate::env::Kind::Axiom, unsafe_: false });
         m.info.instances.push(crate::info::InstEntry { name: instance, class, prio: 1000.into(),
-            synth_order: Rc::new(Vec::new()), scope: None, module: crate::info::ALWAYS });
+            synth_order: Arc::new(Vec::new()), scope: None, module: crate::info::ALWAYS });
         m.prepare_instance_indexes();
         let saved = m.xcands.environment(m.info.instances.len());
         m.prepare_instance_indexes();
@@ -69,13 +69,13 @@ mod tests {
 impl Meta {
     /// `dt_get_unify_inst` on the instance tree, by priority (a stable sort), from an earlier declaration when it
     /// retrieved the same.
-    pub(crate) fn inst_unify(&mut self, trie: &InstTrie, body: Expr) -> R<Rc<[u32]>> {
+    pub(crate) fn inst_unify(&mut self, trie: &InstTrie, body: Expr) -> R<Arc<[u32]>> {
         let mut scratch = std::mem::take(&mut self.xcands.scratch);
         let r = self.inst_unify_keyed(trie, body, &mut scratch);
         self.xcands.scratch = scratch;
         r
     }
-    fn inst_unify_keyed(&mut self, trie: &InstTrie, body: Expr, scratch: &mut (Vec<u32>, Vec<(bool, u32)>, Vec<u32>)) -> R<Rc<[u32]>> {
+    fn inst_unify_keyed(&mut self, trie: &InstTrie, body: Expr, scratch: &mut (Vec<u32>, Vec<(bool, u32)>, Vec<u32>)) -> R<Arc<[u32]>> {
         if self.xcands_key(body, scratch).is_none() {
             return self.inst_unify_go(trie, body);
         }
@@ -120,7 +120,7 @@ impl Meta {
         (n != u32::MAX).then_some(n as usize)
     }
 
-    fn inst_unify_go(&mut self, trie: &InstTrie, body: Expr) -> R<Rc<[u32]>> {
+    fn inst_unify_go(&mut self, trie: &InstTrie, body: Expr) -> R<Arc<[u32]>> {
         let mut c = self.dt_get_unify_inst(trie, body)?;
         c.sort_by_key(|&i| {
             let priority = self.info.instances.at(i as usize).prio;

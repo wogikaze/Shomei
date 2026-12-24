@@ -7,7 +7,7 @@ use crate::name::Name;
 use num_bigint::BigUint;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
-use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LB {
@@ -145,7 +145,7 @@ pub struct ParamInfo {
     pub dep_ho_out: bool,
 }
 
-pub type FunInfo = Rc<Vec<ParamInfo>>;
+pub type FunInfo = Arc<Vec<ParamInfo>>;
 
 /// A defeq cache key (Lean's `DefEqCacheKey`): the two terms in a fixed order and the configuration's key.
 pub type DefEqKey = (Expr, Expr, u64);
@@ -397,7 +397,7 @@ impl Meta {
             self.dq.fun_info.insert(key, fi.clone());
             return Ok(fi);
         }
-        let fi = Rc::new(self.compute_fun_info(f, nargs)?);
+        let fi = Arc::new(self.compute_fun_info(f, nargs)?);
         if cacheable {
             self.dq.fun_info.insert(key, fi.clone());
         }

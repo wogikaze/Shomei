@@ -10,7 +10,7 @@ use crate::elab::simp::Kind;
 use crate::expr::{BI, E, Expr};
 use crate::meta::{R, err};
 use rustc_hash::FxHashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// Lean's `Sym.Simp.Result`: no change, or a new term with a proof of `e = e'`. `done` stops further simplification
 /// of the result; `cd` says the result depends on the local context.
@@ -647,17 +647,17 @@ impl<C: Core> Elab<C> {
             if let Some(p) = fixed_prefix(&kinds) {
                 return Ok(CongrInfo::FixedPrefix(p, kinds.len() - p));
             }
-            return Ok(CongrInfo::Interlaced(Rc::new(kinds.iter().map(|&k| k == Kind::Eq).collect())));
+            return Ok(CongrInfo::Interlaced(Arc::new(kinds.iter().map(|&k| k == Kind::Eq).collect())));
         }
         if let Some((proof, ty)) = self.global_simp_congr(f, &kinds)? {
-            return Ok(CongrInfo::Theorem(proof, ty, Rc::new(kinds)));
+            return Ok(CongrInfo::Theorem(proof, ty, Arc::new(kinds)));
         }
         let backs: Vec<Vec<usize>> = infos.iter().map(|p| p.back.clone()).collect();
         let saved = self.m.lctx();
         let r = self.mk_congr_simp(f, &backs, &kinds, BI::Inst);
         self.m.set_lctx(saved);
         match r? {
-            Some((ty, proof)) => Ok(CongrInfo::Theorem(proof, ty, Rc::new(kinds))),
+            Some((ty, proof)) => Ok(CongrInfo::Theorem(proof, ty, Arc::new(kinds))),
             None => Ok(CongrInfo::None),
         }
     }

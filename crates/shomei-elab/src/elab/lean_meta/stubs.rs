@@ -12,7 +12,7 @@ use crate::syntax::Syntax as Stx;
 use crate::elab::do_elab::{ControlInfo, DoCont, DoCtx};
 use crate::elab::matcher::Problem;
 use crate::lean_rt::obj::Obj;
-use std::rc::Rc;
+use std::sync::Arc;
 
 impl<C: Core> Elab<C> {
     /// The active registrations in the second stage of Lean's custom eliminator map.
@@ -140,7 +140,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `deprecatedSyntaxExt`'s entry for syntax kind `kind`: `None` when `kind` is not deprecated, else its deprecation text; without the meta layer no syntax is depre.
-    pub(in crate::elab) fn deprecated_syntax_of(&mut self, _kind: Name) -> R<Option<Option<Rc<str>>>> {
+    pub(in crate::elab) fn deprecated_syntax_of(&mut self, _kind: Name) -> R<Option<Option<Arc<str>>>> {
         Ok(None)
     }
 

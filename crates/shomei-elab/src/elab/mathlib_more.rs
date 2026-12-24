@@ -320,7 +320,7 @@ impl<C: Core> Elab<C> {
                     if tag.is_some() {
                         self.m.set_mvar_user_name(g, Name::ANON);
                     }
-                    self.with_ref(tactic, |me| me.close_using_or_admit(&mut inner, |me, gs| me.with_tactic_info(stx, stx.kind(), gs, |me, gs| me.eval_tactic(tactic, gs))))?;
+                    self.with_ref(tactic, |me| me.close_using_or_admit(tactic, &mut inner, |me, gs| me.with_tactic_info(stx, stx.kind(), gs, |me, gs| me.eval_tactic(tactic, gs))))?;
                 }
                 (None, Some(tactic)) => {
                     let tag = self.m.mdecl(g).user_name;

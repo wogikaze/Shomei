@@ -14,7 +14,7 @@ use crate::name::Name;
 use num_bigint::BigUint;
 use num_traits::One;
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// `Init/Grind/Homo/BitVec.lean`.
 const BITVEC: [&str; 50] = [
@@ -95,7 +95,7 @@ pub(in crate::elab) struct HomoRules {
     by_head: FxHashMap<Name, Vec<Name>>,
     preds: FxHashMap<Name, Vec<&'static str>>,
     source_types: FxHashSet<Name>,
-    read: std::cell::RefCell<FxHashMap<Name, Rc<Theorems>>>,
+    read: std::cell::RefCell<FxHashMap<Name, Arc<Theorems>>>,
 }
 
 /// `mkRewriter` on one goal.
@@ -133,7 +133,7 @@ impl<C: Core> SymMethods<C> for Rewriter<'_> {
 
 impl<C: Core> Elab<C> {
     /// `getHomoTheorems`, `getHomoPredTheorems` and `getHomoSourceTypes`.
-    fn hom_rules(&mut self, g: &mut Grind) -> R<Rc<HomoRules>> {
+    fn hom_rules(&mut self, g: &mut Grind) -> R<Arc<HomoRules>> {
         if let Some(r) = &g.memo.hom {
             return Ok(r.clone());
         }
@@ -175,7 +175,7 @@ impl<C: Core> Elab<C> {
                 r.preds.insert(self.m.n(f), thms.to_vec());
             }
         }
-        let r = Rc::new(r);
+        let r = Arc::new(r);
         g.memo.hom = Some(r.clone());
         Ok(r)
     }
@@ -195,14 +195,14 @@ impl<C: Core> Elab<C> {
     }
 
     /// The rules whose left sides start as `e` does.
-    fn hom_rules_at(&mut self, cx: &mut SimpCx<'_, C>, rules: &HomoRules, e: Expr) -> R<Option<Rc<Theorems>>> {
+    fn hom_rules_at(&mut self, cx: &mut SimpCx<'_, C>, rules: &HomoRules, e: Expr) -> R<Option<Arc<Theorems>>> {
         let f = self.m.st_ref().app_fn(e);
         let Some(f) = self.m.st_ref().const_name(f) else { return Ok(None) };
         let Some(names) = rules.by_head.get(&f) else { return Ok(None) };
         if let Some(t) = rules.read.borrow().get(&f) {
             return Ok(Some(t.clone()));
         }
-        let t = Rc::new(self.sym_theorems_of(cx.sym, names)?);
+        let t = Arc::new(self.sym_theorems_of(cx.sym, names)?);
         rules.read.borrow_mut().insert(f, t.clone());
         Ok(Some(t))
     }

@@ -37,7 +37,6 @@ use shomei_store::env::ModuleAux;
 use shomei_store::name::NameId;
 use shomei_store::{Decl, pack};
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -99,6 +98,8 @@ pub struct TheoremRecord {
     /// What Shomei made of the theorem's proof, and the time that took.
     pub proof: Proof,
     pub proof_seconds: f64,
+    /// The parts its proof was taken into, when proofs are taken apart.
+    pub parts: Vec<crate::parts::PartRecord>,
 }
 
 /// What Shomei made of a theorem's proof.
@@ -155,6 +156,22 @@ pub struct Tally {
 }
 
 impl StatementReport {
+    /// What another report says besides, of other modules.
+    pub(crate) fn absorb(&mut self, other: StatementReport) {
+        self.theorems.extend(other.theorems);
+        self.modules += other.modules;
+        self.commands += other.commands;
+        self.scope_errors.extend(other.scope_errors);
+        self.unplaced_constants += other.unplaced_constants;
+        self.unplaced_records += other.unplaced_records;
+        self.adoption_errors.extend(other.adoption_errors);
+        self.taints.extend(other.taints);
+        self.tactic_attribute_errors += other.tactic_attribute_errors;
+        self.kept.extend(other.kept);
+        self.remade.extend(other.remade);
+        self.seconds += other.seconds;
+    }
+
     pub fn tally(&self) -> Tally {
         let mut t = Tally::default();
         for theorem in &self.theorems {
@@ -787,6 +804,7 @@ pub fn check_statements(host: &Host, workspace: &Workspace, options: &StatementO
                 optimistic: before.as_deref(),
                 proofs: false,
                 ahead: &[],
+                parts: None,
             };
             // A module whose statements are not asked for is elaborated all the same for its scopes: the macros it
             // defines are finished where they are defined.
@@ -835,6 +853,7 @@ pub(crate) fn elaborate_with_holes(
         optimistic: None,
                 proofs: false,
                 ahead: &[],
+                parts: None,
     };
     let mut aside = StatementReport::default();
     // The names the elaboration makes are the session's: a copy of the table would name them apart.
@@ -888,6 +907,8 @@ pub(crate) struct ModuleWork<'a> {
     /// is given the declarations in puts them in a module after this one): the file's elaborator is given the
     /// ones of the modules the file sees, as Lean has them when it elaborates the file.
     pub ahead: &'a [Ahead<'a>],
+    /// Whether and how the proofs are taken apart.
+    pub parts: Option<&'a crate::parts::PartsWork>,
 }
 
 /// A declaration given to a file's elaborator ahead of its place in the environment ([`ModuleWork::ahead`]).
@@ -1445,9 +1466,17 @@ impl<'a> Run<'a> {
     /// host's).
     fn own_proof(&mut self, k: usize, consts: &[shomei_elab::env::Const], name: String) -> Proof {
         let (module, store) = (self.work.module, &self.work.env.store);
-        let Some(made) = self.elab.declarations(consts).into_iter().collect::<Option<Vec<Decl>>>() else {
-            return Proof::Unsupported("a declaration of a kind the kernel is not given here".into());
+        let made = self.elab.declarations(consts);
+        // One whose kind the kernel is not given here (an inductive type, a term not closed): which, for the census.
+        let not_given = |made: &[Option<Decl>]| {
+            let at = made.iter().position(Option::is_none).unwrap_or_default();
+            let what = consts.get(at).map(|c| self.elab.names().display(c.name).to_string()).unwrap_or_default();
+            Proof::Unsupported(format!("a declaration the kernel is not given here, `{what}`"))
         };
+        if made.iter().any(Option::is_none) {
+            return not_given(&made);
+        }
+        let made: Vec<Decl> = made.into_iter().flatten().collect();
         let hosts: FxHashMap<NameId, &Decl> = self.placement.decls_of[k].iter().map(|&i| &module.elab_decls[i]).map(|d| (d.main_name(), d)).collect();
         let is_theorem = |_: NameId| false;
         let mut apart: Vec<NameId> = Vec::new();
@@ -1472,9 +1501,11 @@ impl<'a> Run<'a> {
             apart.push(this);
         }
         let Some(theorem) = theorem else { return Proof::Unsupported("the proof made no theorem of the name".into()) };
-        let Some(mut made) = self.elab.declarations_apart(consts, &apart, &name).into_iter().collect::<Option<Vec<Decl>>>() else {
-            return Proof::Unsupported("a declaration of a kind the kernel is not given here".into());
-        };
+        let made = self.elab.declarations_apart(consts, &apart, &name);
+        if made.iter().any(Option::is_none) {
+            return Proof::Unsupported("a declaration the kernel is not given here under a name of its own".into());
+        }
+        let mut made: Vec<Decl> = made.into_iter().flatten().collect();
         let theorem = made.remove(theorem);
         // What is left to the host's is not given to the kernel a second time.
         let apart: Vec<Decl> = made.into_iter().filter(|d| store.names.display(d.main_name()).ends_with("._shomei")).collect();
@@ -1509,7 +1540,7 @@ impl<'a> Run<'a> {
         let Some(stubbed) = stubbed.filter(|_| left_out.is_none()) else {
             let verdict = Verdict::Unsupported(left_out.unwrap_or_default());
             let name = host_name(self);
-            self.report.theorems.push(TheoremRecord { module: module.display.clone(), name, command: k, line, verdict, seconds: 0.0, proof: Proof::NotTried, proof_seconds: 0.0 });
+            self.report.theorems.push(TheoremRecord { module: module.display.clone(), name, command: k, line, verdict, seconds: 0.0, proof: Proof::NotTried, proof_seconds: 0.0, parts: Vec::new() });
             return;
         };
         // What the command came to with holes stands when nothing it read has arrived since.
@@ -1570,7 +1601,7 @@ impl<'a> Run<'a> {
             if matches!(verdict, Verdict::Agrees) {
                 agreeing.push(self.report.theorems.len());
             }
-            self.report.theorems.push(TheoremRecord { module: module.display.clone(), name, command: k, line, verdict, seconds, proof: Proof::NotTried, proof_seconds: 0.0 });
+            self.report.theorems.push(TheoremRecord { module: module.display.clone(), name, command: k, line, verdict, seconds, proof: Proof::NotTried, proof_seconds: 0.0, parts: Vec::new() });
         }
         // The proof, for a theorem whose statement is Shomei's: the command once more with its proof.  What it
         // adds to the environment is given up as the statement's was (the host's part of the command is taken up
@@ -1580,6 +1611,12 @@ impl<'a> Run<'a> {
             if let Some(with_proof) = with_proof {
                 let started = Instant::now();
                 let (_, outcome) = self.elab.proof(&with_proof, syntax.clone());
+                let parts: Vec<crate::parts::PartRecord> = self
+                    .elab
+                    .take_parts()
+                    .into_iter()
+                    .map(|p| crate::parts::PartRecord { name: self.elab.names().display(p.name).to_string(), outcome: p.outcome, range: p.range, has_let: p.has_let, seconds: p.seconds })
+                    .collect();
                 let proof = if !outcome.unsupported.is_empty() {
                     Proof::Unsupported(outcome.unsupported.join("; "))
                 } else if let Some(error) = outcome.errors.first() {
@@ -1599,6 +1636,7 @@ impl<'a> Run<'a> {
                 }
                 let record = &mut self.report.theorems[agreeing[0]];
                 record.proof = proof;
+                record.parts = parts;
                 record.proof_seconds = started.elapsed().as_secs_f64();
             }
         }
@@ -1609,7 +1647,7 @@ impl<'a> Run<'a> {
                 Verdict::Failed(outcome.errors.first().cloned().unwrap_or_else(|| "no theorem was made".into()))
             };
             let name = host_name(self);
-            self.report.theorems.push(TheoremRecord { module: module.display.clone(), name, command: k, line, verdict, seconds, proof: Proof::NotTried, proof_seconds: 0.0 });
+            self.report.theorems.push(TheoremRecord { module: module.display.clone(), name, command: k, line, verdict, seconds, proof: Proof::NotTried, proof_seconds: 0.0, parts: Vec::new() });
         }
     }
 }
@@ -1625,7 +1663,10 @@ pub(crate) fn elaborate_module(work: &ModuleWork, names: &mut Names, report: &mu
         .iter()
         .map(|i| ImportOf { module: store.names.display(i.module).to_string(), public: i.exported, all: i.all, meta: i.meta })
         .collect();
-    let elab = FileElab::new(env.clone(), work.info.clone(), &module.display, module.is_module, &imports, text, work.options).map_err(HostError)?;
+    let mut elab = FileElab::new(env.clone(), work.info.clone(), &module.display, module.is_module, &imports, text, work.options).map_err(HostError)?;
+    if let Some(parts) = work.parts {
+        elab.take_apart(parts.share.clone(), parts.least, parts.split);
+    }
     let placement = place(work, names)?;
     report.unplaced_constants += placement.early_decls.iter().map(|&i| module.elab_decls[i].consts().len()).sum::<usize>();
     report.unplaced_records += placement.early_records.len();
@@ -1685,7 +1726,7 @@ pub(crate) fn elaborate_module(work: &ModuleWork, names: &mut Names, report: &mu
             }
             run.adopt(&command.stx, None, line);
         }
-        let syntax: Syntax = Some(Rc::new(command.syntax.clone()));
+        let syntax: Syntax = Some(Arc::new(command.syntax.clone()));
         let was_tainted = run.tainted.is_some();
         // What the reader could not follow of the command.
         for note in &parsed.notes[command.notes.clone()] {

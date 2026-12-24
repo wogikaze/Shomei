@@ -11,13 +11,13 @@ use crate::expr::{E, Expr};
 use crate::name::{Name, Names, Part};
 use rustc_hash::FxHashMap;
 use std::cell::{OnceCell, RefCell};
-use std::rc::Rc;
+use std::sync::Arc;
 
-pub type Th = Rc<RefCell<Thunk>>;
+pub type Th = Arc<RefCell<Thunk>>;
 
 pub enum Thunk {
     Val(V),
-    Lazy(Rc<Vec<Th>>, Expr),
+    Lazy(Arc<Vec<Th>>, Expr),
     Busy,
 }
 
@@ -27,7 +27,7 @@ const OWN_FN: &str = "parser with its own function";
 #[derive(Clone)]
 pub enum V {
     Nat(u64),
-    Str(Rc<str>),
+    Str(Arc<str>),
     Name(Name),
     P(Pid),
     /// A `ParserFn` combinator applied to its arguments: the parser whose `fn` it is.
@@ -36,9 +36,9 @@ pub enum V {
     PInfo(Pid),
     /// A syntax tree, as the `Syntax` value it is.
     Stx(Stx),
-    Clo(Rc<Vec<Th>>, Expr),
+    Clo(Arc<Vec<Th>>, Expr),
     /// A constructor, recursor or primitive applied to (some of) its arguments.
-    App(Head, Rc<Vec<Th>>),
+    App(Head, Arc<Vec<Th>>),
     /// A type, proof or instance argument nothing inspects.
     Erased,
 }
@@ -346,7 +346,7 @@ pub struct Eval<'a, 'b> {
     kn: &'a Known,
     consts: &'a mut crate::shared::LaneMap<Name, V>,
     /// The file's text, for the substrings of syntax values.
-    pub text: Rc<str>,
+    pub text: Arc<str>,
     /// The parser declarations being evaluated, innermost last.
     stack: Vec<Name>,
     /// The other declarations being unfolded, innermost last.
@@ -356,7 +356,7 @@ pub struct Eval<'a, 'b> {
     partials: Vec<(Name, Vec<Th>, Pid)>,
     /// The parser declarations that could not be read, with the reason.
     pub failures: Vec<(Name, String)>,
-    empty_env: Rc<Vec<Th>>,
+    empty_env: Arc<Vec<Th>>,
 }
 
 /// Immutable builtin names shared by parser compilation and command predicates.
@@ -403,7 +403,7 @@ const ID_TOKENS: [(bool, &str); 6] = [
 #[derive(Default)]
 pub struct Memo {
     consts: crate::shared::LaneMap<Name, V>,
-    builtins: Rc<OnceCell<Builtins>>,
+    builtins: Arc<OnceCell<Builtins>>,
 }
 
 impl Memo {
@@ -422,14 +422,14 @@ impl Memo {
 impl<'a, 'b> Eval<'a, 'b> {
     pub fn new(src: &'a mut Src<'b>, g: &'a mut Graph, k: &'a Kinds, memo: &'a mut Memo) -> Eval<'a, 'b> {
         let builtins = memo.builtins.get_or_init(|| Builtins::new(src.names_mut()));
-        Eval { src, g, k, prims: &builtins.prims, kn: &builtins.known, consts: &mut memo.consts, stack: Vec::new(), trail: Vec::new(), partials: Vec::new(), failures: Vec::new(), text: "".into(), empty_env: Rc::new(Vec::new()) }
+        Eval { src, g, k, prims: &builtins.prims, kn: &builtins.known, consts: &mut memo.consts, stack: Vec::new(), trail: Vec::new(), partials: Vec::new(), failures: Vec::new(), text: "".into(), empty_env: Arc::new(Vec::new()) }
     }
 
     fn val(v: V) -> Th {
-        Rc::new(RefCell::new(Thunk::Val(v)))
+        Arc::new(RefCell::new(Thunk::Val(v)))
     }
-    fn lazy(env: &Rc<Vec<Th>>, e: Expr) -> Th {
-        Rc::new(RefCell::new(Thunk::Lazy(env.clone(), e)))
+    fn lazy(env: &Arc<Vec<Th>>, e: Expr) -> Th {
+        Arc::new(RefCell::new(Thunk::Lazy(env.clone(), e)))
     }
 
     fn force(&mut self, t: &Th) -> R<V> {
@@ -446,7 +446,7 @@ impl<'a, 'b> Eval<'a, 'b> {
         Ok(v)
     }
 
-    pub fn eval(&mut self, env: &Rc<Vec<Th>>, e: Expr) -> R<V> {
+    pub fn eval(&mut self, env: &Arc<Vec<Th>>, e: Expr) -> R<V> {
         match self.src.ex().get(e) {
             E::BVar(i) => {
                 let t = env.get(env.len().wrapping_sub(1 + i as usize)).ok_or("loose bound variable")?.clone();
@@ -485,7 +485,7 @@ impl<'a, 'b> Eval<'a, 'b> {
             E::Let(_, _, val, body, _) => {
                 let mut env2 = (**env).clone();
                 env2.push(Self::lazy(env, val));
-                self.eval(&Rc::new(env2), body)
+                self.eval(&Arc::new(env2), body)
             }
             E::Nat(k) => Ok(V::Nat(k)),
             E::BigNat(_) => Err("big literal".into()),
@@ -501,7 +501,7 @@ impl<'a, 'b> Eval<'a, 'b> {
         }
     }
 
-    fn apply_all(&mut self, env: &Rc<Vec<Th>>, f: Expr, args: &[Expr]) -> R<V> {
+    fn apply_all(&mut self, env: &Arc<Vec<Th>>, f: Expr, args: &[Expr]) -> R<V> {
         let v = self.eval(env, f)?;
         if args.is_empty() || matches!(v, V::Erased) {
             return Ok(v);
@@ -524,21 +524,21 @@ impl<'a, 'b> Eval<'a, 'b> {
                         lam = body;
                         pos += 1;
                     }
-                    Rc::make_mut(&mut env).extend_from_slice(&args[start..pos]);
+                    Arc::make_mut(&mut env).extend_from_slice(&args[start..pos]);
                     f = self.eval(&env, lam)?;
                 }
                 V::App(h, mut cur) => match h {
                     Head::Ctor(_) => {
-                        Rc::make_mut(&mut cur).extend_from_slice(&args[pos..]);
+                        Arc::make_mut(&mut cur).extend_from_slice(&args[pos..]);
                         return Ok(V::App(h, cur));
                     }
                     Head::Prim(p, arity) => {
                         let need = (arity as usize).saturating_sub(cur.len());
                         let take = need.min(args.len() - pos);
-                        Rc::make_mut(&mut cur).extend_from_slice(&args[pos..pos + take]);
+                        Arc::make_mut(&mut cur).extend_from_slice(&args[pos..pos + take]);
                         pos += take;
                         if cur.len() == arity as usize {
-                            let vec = Rc::try_unwrap(cur).unwrap_or_else(|r| (*r).clone());
+                            let vec = Arc::try_unwrap(cur).unwrap_or_else(|r| (*r).clone());
                             f = self.prim(p, vec)?;
                         } else {
                             return Ok(V::App(h, cur));
@@ -547,18 +547,18 @@ impl<'a, 'b> Eval<'a, 'b> {
                     Head::Partial(imp, k) => {
                         let need = (k as usize).saturating_sub(cur.len());
                         let take = need.min(args.len() - pos);
-                        Rc::make_mut(&mut cur).extend_from_slice(&args[pos..pos + take]);
+                        Arc::make_mut(&mut cur).extend_from_slice(&args[pos..pos + take]);
                         pos += take;
                         if cur.len() == k as usize {
                             let value = self.src.env_get(imp).and_then(|c| c.ready_value()).ok_or("partial def without a value")?;
-                            let vec = Rc::try_unwrap(cur).unwrap_or_else(|r| (*r).clone());
+                            let vec = Arc::try_unwrap(cur).unwrap_or_else(|r| (*r).clone());
                             f = self.partial_app(imp, value, vec)?;
                         } else {
                             return Ok(V::App(h, cur));
                         }
                     }
                     Head::Rec(r) => {
-                        let mut vec = Rc::try_unwrap(cur).unwrap_or_else(|r| (*r).clone());
+                        let mut vec = Arc::try_unwrap(cur).unwrap_or_else(|r| (*r).clone());
                         vec.extend_from_slice(&args[pos..]);
                         return self.recursor(r, vec);
                     }
@@ -571,7 +571,7 @@ impl<'a, 'b> Eval<'a, 'b> {
 
     /// The thunk of argument `a`: a variable's own, which keeps an argument the same value across calls
     /// (`partial_app`), or a new one.
-    fn arg(&self, env: &Rc<Vec<Th>>, a: Expr) -> R<Th> {
+    fn arg(&self, env: &Arc<Vec<Th>>, a: Expr) -> R<Th> {
         match self.src.ex().get(a) {
             E::BVar(i) => Ok(env.get(env.len().wrapping_sub(1 + i as usize)).ok_or("loose bound variable")?.clone()),
             _ => Ok(Self::lazy(env, a)),
@@ -605,7 +605,7 @@ impl<'a, 'b> Eval<'a, 'b> {
     }
 
     /// The parser written in Lean `c` applied to `args`, when they are all parsers.
-    fn lean_app(&mut self, env: &Rc<Vec<Th>>, c: Name, args: &[Expr]) -> R<Option<V>> {
+    fn lean_app(&mut self, env: &Arc<Vec<Th>>, c: Name, args: &[Expr]) -> R<Option<V>> {
         let mut ps = Vec::new();
         for &a in args {
             let v = self.eval(env, a)?;
@@ -629,7 +629,7 @@ impl<'a, 'b> Eval<'a, 'b> {
         }
         let (h, info) = self.src.lean_eval(parser, &key.1, self.g)
             .map_err(|e| format!("Lean parser {}: {e}", self.src.names().display(parser.name())))?;
-        let p = self.g.add(P::Lean(h, parser.name(), Rc::new(info)));
+        let p = self.g.add(P::Lean(h, parser.name(), Arc::new(info)));
         self.g.lean_app_insert(key, p);
         Ok(p)
     }
@@ -756,14 +756,14 @@ impl<'a, 'b> Eval<'a, 'b> {
                 let E::Lam(_, _, _, body) = self.src.ex().get(lam) else { unreachable!() };
                 let mut env2 = (*env).clone();
                 env2.push(a);
-                self.eval(&Rc::new(env2), body)
+                self.eval(&Arc::new(env2), body)
             }
             V::App(h, args) => {
                 let mut args = (*args).clone();
                 args.push(a);
                 match h {
                     Head::Prim(p, arity) => {
-                        if args.len() == arity as usize { self.prim(p, args) } else { Ok(V::App(h, Rc::new(args))) }
+                        if args.len() == arity as usize { self.prim(p, args) } else { Ok(V::App(h, Arc::new(args))) }
                     }
                     Head::Rec(r) => self.recursor(r, args),
                     Head::Partial(imp, k) => {
@@ -771,10 +771,10 @@ impl<'a, 'b> Eval<'a, 'b> {
                             let value = self.src.env_get(imp).and_then(|c| c.ready_value()).ok_or("partial def without a value")?;
                             self.partial_app(imp, value, args)
                         } else {
-                            Ok(V::App(h, Rc::new(args)))
+                            Ok(V::App(h, Arc::new(args)))
                         }
                     }
-                    Head::Ctor(_) => Ok(V::App(h, Rc::new(args))),
+                    Head::Ctor(_) => Ok(V::App(h, Arc::new(args))),
                 }
             }
             V::Erased => Ok(V::Erased),
@@ -797,7 +797,7 @@ impl<'a, 'b> Eval<'a, 'b> {
     /// itself through it (`Lake.Toml.recNodeFn`). Here the application under the same arguments while it is being
     /// evaluated is the node of the parser function it defines, as a parser declaration is to its own definition.
     fn partial_app(&mut self, imp: Name, value: Expr, args: Vec<Th>) -> R<V> {
-        let same = |a: &[Th]| a.len() == args.len() && a.iter().zip(&args).all(|(x, y)| Rc::ptr_eq(x, y));
+        let same = |a: &[Th]| a.len() == args.len() && a.iter().zip(&args).all(|(x, y)| Arc::ptr_eq(x, y));
         if let Some(&(_, _, hole)) = self.partials.iter().rev().find(|(n, a, _)| *n == imp && same(a)) {
             return Ok(V::Fn(hole));
         }
@@ -829,7 +829,7 @@ impl<'a, 'b> Eval<'a, 'b> {
         let (np, nmot, nmin) = (*nparams as usize, *nmotives as usize, *nminors as usize);
         let major = np + nmot + nmin + *nindices as usize;
         if args.len() <= major {
-            return Ok(V::App(Head::Rec(r), Rc::new(args)));
+            return Ok(V::App(Head::Rec(r), Arc::new(args)));
         }
         let (rules, k) = (rules.clone(), *k);
         let value = self.force(&args[major])?;
@@ -878,7 +878,7 @@ impl<'a, 'b> Eval<'a, 'b> {
     /// A syntax tree as a `Syntax` constructor application.
     fn stx_view(&mut self, x: &Stx) -> (Name, Vec<Th>) {
         let src = self.text.clone();
-        let ctor = |e: &mut Self, n: &str, args: Vec<V>| -> V { V::App(Head::Ctor(e.src.names_mut().of(n)), Rc::new(args.into_iter().map(Self::val).collect())) };
+        let ctor = |e: &mut Self, n: &str, args: Vec<V>| -> V { V::App(Head::Ctor(e.src.names_mut().of(n)), Arc::new(args.into_iter().map(Self::val).collect())) };
         let pos = |e: &mut Self, p: u32| ctor(e, "String.Pos.Raw.mk", vec![V::Nat(p as u64)]);
         let substr = |e: &mut Self, a: u32, b: u32| {
             let (pa, pb) = (pos(e, a), pos(e, b));
@@ -933,7 +933,7 @@ impl<'a, 'b> Eval<'a, 'b> {
             v => Err(format!("expected a natural number, got {}", self.show(&v))),
         }
     }
-    pub fn str(&mut self, t: &Th) -> R<Rc<str>> {
+    pub fn str(&mut self, t: &Th) -> R<Arc<str>> {
         match self.force(t)? {
             V::Str(s) => Ok(s),
             v => Err(format!("expected a string, got {} (under {:?})", self.show(&v), self.trail.iter().rev().take(4).map(|n| self.src.names().display(*n)).collect::<Vec<_>>())),
@@ -996,7 +996,7 @@ impl<'a, 'b> Eval<'a, 'b> {
                     V::PInfo(q) if q == f => return Ok(f),
                     V::PInfo(q) => (*self.g.info(q)).clone(),
                     V::App(Head::Ctor(_), ia) if ia.len() == 3 => {
-                        let nil = Self::val(V::App(Head::Ctor(self.kn.list_nil), Rc::new(vec![Self::val(V::Erased)])));
+                        let nil = Self::val(V::App(Head::Ctor(self.kn.list_nil), Arc::new(vec![Self::val(V::Erased)])));
                         let ct = self.force(&ia[0])?;
                         let toks = self.apply(ct, nil)?;
                         let toks = self.list(&Self::val(toks))?;
@@ -1020,24 +1020,24 @@ impl<'a, 'b> Eval<'a, 'b> {
                     }
                     _ => return Err("parser info".into()),
                 };
-                Ok(self.g.add(P::Mk(f, Rc::new(info))))
+                Ok(self.g.add(P::Mk(f, Arc::new(info))))
             }
             _ => Err("expected a parser".into()),
         }
     }
     fn of_bool(&self, b: bool) -> V {
-        V::App(Head::Ctor(if b { self.kn.bool_true } else { self.kn.bool_false }), Rc::new(Vec::new()))
+        V::App(Head::Ctor(if b { self.kn.bool_true } else { self.kn.bool_false }), Arc::new(Vec::new()))
     }
     /// A decision: `Decidable.intro` (`Decidable` is a structure of the Boolean and its reflection proof).
     fn decide(&self, b: bool) -> V {
-        V::App(Head::Ctor(self.kn.decidable_intro), Rc::new(vec![Self::val(V::Erased), Self::val(self.of_bool(b)), Self::val(V::Erased)]))
+        V::App(Head::Ctor(self.kn.decidable_intro), Arc::new(vec![Self::val(V::Erased), Self::val(self.of_bool(b)), Self::val(V::Erased)]))
     }
 
     /// The parser the definition of combinator `c` applied to `args` unfolds to.
     fn unfold(&mut self, c: &str, args: &[Th]) -> R<Pid> {
         let n = self.src.names_mut().of(c);
         let body = self.src.env_get(n).and_then(|c| c.ready_value()).ok_or_else(|| format!("the definition of {c}"))?;
-        let mut f = self.eval(&Rc::new(Vec::new()), body)?;
+        let mut f = self.eval(&Arc::new(Vec::new()), body)?;
         for x in args {
             f = self.apply(f, x.clone())?;
         }
@@ -1181,7 +1181,7 @@ impl<'a, 'b> Eval<'a, 'b> {
             }
             SetExpected => {
                 let ex = self.list(&a[0])?;
-                let ex: Vec<Rc<str>> = ex.iter().map(|t| self.str(t)).collect::<R<_>>()?;
+                let ex: Vec<Arc<str>> = ex.iter().map(|t| self.str(t)).collect::<R<_>>()?;
                 let x = self.parser(&a[1])?;
                 return self.add(P::SetExpected(ex.into(), x));
             }
@@ -1261,13 +1261,13 @@ impl<'a, 'b> Eval<'a, 'b> {
                     let inner = self.g.add(P::CommentBody);
                     self.g.add(P::Node(verso_name, inner))
                 };
-                return self.add(P::Mk(fn_id, Rc::new(info)));
+                return self.add(P::Mk(fn_id, Arc::new(info)));
             }
             Identity => return self.force(a.last().unwrap()),
             FieldIdxFn => V::Fn(self.g.add(P::FieldIdxFn)),
             WithForbiddens => {
                 let tks = self.array(&a[0])?;
-                let tks: Vec<Rc<str>> = tks.iter().map(|t| self.str(t)).collect::<R<_>>()?;
+                let tks: Vec<Arc<str>> = tks.iter().map(|t| self.str(t)).collect::<R<_>>()?;
                 let x = self.parser(&a[1])?;
                 return self.add(P::WithForbiddens(tks.into(), x));
             }
@@ -1310,7 +1310,7 @@ impl<'a, 'b> Eval<'a, 'b> {
                 let tokens: Vec<super::tokens::TokenStr> =
                     std::iter::once("$".to_string()).chain(characters).map(|t| super::tokens::TokenStr::new(&t)).collect();
                 let info = PInfo::new(First::Tokens(tokens.clone()), tokens);
-                let mk = self.g.add(P::Mk(with, Rc::new(info)));
+                let mk = self.g.add(P::Mk(with, Arc::new(info)));
                 return self.add(P::Node(kind, mk));
             }
             WithSetOption(value) => {
@@ -1469,7 +1469,7 @@ pub struct Rt<'a, 'b> {
     src: &'a mut Src<'b>,
     k: &'a Kinds,
     /// The file's text.
-    text: Rc<str>,
+    text: Arc<str>,
     preds: &'a mut Preds,
 }
 
@@ -1482,7 +1482,7 @@ pub trait NsScope {
 }
 
 impl<'a, 'b> Rt<'a, 'b> {
-    pub fn new(src: &'a mut Src<'b>, k: &'a Kinds, text: Rc<str>, preds: &'a mut Preds) -> Rt<'a, 'b> {
+    pub fn new(src: &'a mut Src<'b>, k: &'a Kinds, text: Arc<str>, preds: &'a mut Preds) -> Rt<'a, 'b> {
         Rt { src, k, text, preds }
     }
 }

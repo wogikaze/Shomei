@@ -295,10 +295,10 @@ fn a_discrimination_tree_match_ignores_invisible_entries_of_other_modules() {
     let vis_inst = m.n("vis_inst");
     let inv_inst = m.n("inv_inst");
     m.info.instances.push(crate::info::InstEntry {
-        name: vis_inst, class, prio: 1000.into(), synth_order: std::rc::Rc::new(Vec::new()), scope: None, module: 0,
+        name: vis_inst, class, prio: 1000.into(), synth_order: std::sync::Arc::new(Vec::new()), scope: None, module: 0,
     });
     m.info.instances.push(crate::info::InstEntry {
-        name: inv_inst, class, prio: 1000.into(), synth_order: std::rc::Rc::new(Vec::new()), scope: None, module: 1,
+        name: inv_inst, class, prio: 1000.into(), synth_order: std::sync::Arc::new(Vec::new()), scope: None, module: 1,
     });
     m.info.set_instance_view(&m.st.names, |module, _| module == 0);
     let mut alone = super::discr::InstTrie::new();

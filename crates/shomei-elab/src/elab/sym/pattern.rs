@@ -12,7 +12,7 @@ use crate::meta::{MKind, R, Transparency as T, err};
 use crate::name::Name;
 use num_traits::Zero;
 use rustc_hash::FxHashSet;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// Lean's `Pattern`.
 #[derive(Clone, Debug)]
@@ -23,7 +23,7 @@ pub struct Pattern {
     pub var_infos: Option<ProofInstInfo>,
     pub pattern: Expr,
     /// The proof and instance arguments of the functions the pattern mentions.
-    pub fn_infos: Rc<Vec<(Name, ProofInstInfo)>>,
+    pub fn_infos: Arc<Vec<(Name, ProofInstInfo)>>,
     /// The pattern variables whose type must be checked against their value's (`mkCheckTypeMask`).
     pub check_type_mask: Option<Vec<bool>>,
 }
@@ -164,7 +164,7 @@ impl<C: Core> Elab<C> {
         let (xs, _) = self.sym_forall_bounded(ty, var_types.len())?;
         let var_infos = self.proof_inst_arg_info(&xs)?;
         self.m.set_lctx(saved);
-        Ok(Pattern { level_params, var_types, var_infos, pattern, fn_infos: Rc::new(fn_infos), check_type_mask })
+        Ok(Pattern { level_params, var_types, var_infos, pattern, fn_infos: Arc::new(fn_infos), check_type_mask })
     }
 
     /// Lean's `forallBoundedTelescope` (with `whnf` when the type is not a binder): up to `n` binders opened.

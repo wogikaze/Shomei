@@ -38,7 +38,7 @@ pub(super) enum Ctors<'a> {
     Inductive(&'a Syntax),
     /// A `structure` command's constructor and fields (its optional `where` part), its `extends` clause, and
     /// whether it declares a class.
-    Structure { view: &'a std::rc::Rc<StructureView>, class: bool },
+    Structure { view: &'a std::sync::Arc<StructureView>, class: bool },
 }
 
 pub(super) struct StructureView {
@@ -153,7 +153,7 @@ pub(super) struct ConstructorField {
 
 /// A structure member's state through constructor elaboration, prefinalization and finalization.
 pub(super) struct StructureState {
-    pub view: std::rc::Rc<StructureView>,
+    pub view: std::sync::Arc<StructureView>,
     pub(super) class: bool,
     field_context: crate::meta::Ctx,
     fields: Vec<StructureField>,
@@ -256,7 +256,7 @@ impl<C: Core> Elab<C> {
     }
 
     pub(super) fn elab_inductives(&mut self, views: &[IndView], vars: &[Var], unsafe_: bool) -> R<InductiveBlock> {
-        std::rc::Rc::make_mut(&mut self.aux_rec_decls).clear();
+        std::sync::Arc::make_mut(&mut self.aux_rec_decls).clear();
         self.section_fvars.clear();
         // The universe names: the scope's, those the section variables auto-bind, then the declaration's own
         // (`expandDeclId` inside `runTermElabM`), the same for every type.
@@ -632,7 +632,7 @@ impl<C: Core> Elab<C> {
     fn structure_ctor(
         &mut self,
         struct_params: &[Expr],
-        view: &std::rc::Rc<StructureView>,
+        view: &std::sync::Arc<StructureView>,
         class: bool,
         name: Name,
         result: Expr,

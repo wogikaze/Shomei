@@ -21,7 +21,7 @@ use crate::meta::{R, Transparency as T, err};
 use crate::name::Name;
 use names::Ns;
 use rustc_hash::FxHashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// Lean's `Sym.Config`.
 #[derive(Clone, Copy, Debug)]
@@ -72,16 +72,16 @@ pub struct ArgInfo {
 }
 
 /// Lean's `ProofInstInfo`: which arguments of a function are proofs or instances.
-pub type ProofInstInfo = Rc<Vec<ArgInfo>>;
+pub type ProofInstInfo = Arc<Vec<ArgInfo>>;
 
 /// Lean's `CongrInfo`: how `Sym.Simp` builds congruence proofs for applications of a function.
 #[derive(Clone, Debug)]
 pub(in crate::elab) enum CongrInfo {
     None,
     FixedPrefix(usize, usize),
-    Interlaced(Rc<Vec<bool>>),
+    Interlaced(Arc<Vec<bool>>),
     /// A congruence theorem: its proof, its type and its argument kinds.
-    Theorem(Expr, Expr, Rc<Vec<crate::elab::simp::Kind>>),
+    Theorem(Expr, Expr, Arc<Vec<crate::elab::simp::Kind>>),
 }
 
 /// A sharing that met a term violating the checked `SymM` invariants.
@@ -506,7 +506,7 @@ impl<C: Core> Elab<C> {
             found |= is_instance || is_proof;
             v.push(ArgInfo { is_proof, is_instance });
         }
-        Ok(found.then(|| Rc::new(v)))
+        Ok(found.then(|| Arc::new(v)))
     }
 
     /// Lean's `isClass?` on a type's syntax, without unfolding (`Sym.isClass?`'s environment check): the head of

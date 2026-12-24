@@ -3,19 +3,19 @@ use crate::name::{Name, Names};
 pub use crate::parse::stx::Info;
 use rustc_hash::FxHashSet;
 use serde_json::Value;
-use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[derive(serde::Serialize, serde::Deserialize)]
 pub enum Pre {
     Namespace(Name),
-    Decl(Name, Vec<Rc<str>>),
+    Decl(Name, Vec<Arc<str>>),
 }
 
 #[derive(Debug)]
 pub enum Node {
     Missing,
-    Atom(Rc<str>),
+    Atom(Arc<str>),
     Ident(Name, Vec<Pre>),
     Node(Name, Vec<Syntax>),
 }
@@ -23,7 +23,7 @@ pub enum Node {
 /// A syntax tree, cheap to clone, with the source information of its root (Lean's `SourceInfo`; none for a tree
 /// the elaborator makes).
 #[derive(Clone, Debug)]
-pub struct Syntax(pub Rc<Node>, pub Info);
+pub struct Syntax(pub Arc<Node>, pub Info);
 
 impl Syntax {
     /// The parser's tree of this one (the inverse of `Stx::to_syntax`): an identifier's raw span is its source range.
@@ -43,10 +43,10 @@ impl Syntax {
         }
     }
     pub fn of_node(node: Node) -> Syntax {
-        Syntax(Rc::new(node), Info::None)
+        Syntax(Arc::new(node), Info::None)
     }
     pub fn with_info(node: Node, info: Info) -> Syntax {
-        Syntax(Rc::new(node), info)
+        Syntax(Arc::new(node), info)
     }
     /// The tree with `info` as the information of each atom, identifier and node that has none, as a quotation's
     /// syntax has `SourceInfo.fromRef` of its reference.
@@ -204,15 +204,15 @@ impl Syntax {
     /// A quotation's syntax at `info` (`SourceInfo.fromRef`): new tokens without source information take `info`;
     /// syntax returned from an antiquotation in `original` retains its own source information.
     pub fn with_quotation_info(&self, info: Info, original: &Syntax) -> Syntax {
-        if Rc::ptr_eq(&self.0, &original.0) || original.args().iter().any(|arg| Rc::ptr_eq(&self.0, &arg.0)) {
+        if Arc::ptr_eq(&self.0, &original.0) || original.args().iter().any(|arg| Arc::ptr_eq(&self.0, &arg.0)) {
             return self.clone();
         }
         fn collect(s: &Syntax, nodes: &mut FxHashSet<usize>) {
-            nodes.insert(Rc::as_ptr(&s.0) as usize);
+            nodes.insert(Arc::as_ptr(&s.0) as usize);
             for child in s.args() { collect(child, nodes); }
         }
         fn fill(s: &Syntax, info: Info, original: &FxHashSet<usize>, root: bool) -> Syntax {
-            if original.contains(&(Rc::as_ptr(&s.0) as usize)) { return s.clone(); }
+            if original.contains(&(Arc::as_ptr(&s.0) as usize)) { return s.clone(); }
             match &*s.0 {
                 Node::Node(k, args) => {
                     let args = args.iter().map(|a| fill(a, info, original, false)).collect();
@@ -288,7 +288,7 @@ impl Syntax {
     }
     /// Compare the represented syntax modulo source positions, as Lean does for macro alternatives.
     pub fn struct_eq(&self, other: &Self) -> bool {
-        if Rc::ptr_eq(&self.0, &other.0) { return true; }
+        if Arc::ptr_eq(&self.0, &other.0) { return true; }
         match (&*self.0, &*other.0) {
             (Node::Missing, Node::Missing) => true,
             (Node::Ident(a, p), Node::Ident(b, q)) => a == b && p == q,
@@ -425,7 +425,7 @@ mod trailing_tests {
         assert!(matches!(trimmed.arg(0).1, Info::Orig { end: 1, trail: 1, .. }));
         let generated = Syntax::node(Name::ANON, vec![token, Syntax::atom("generated")]);
         let unchanged = generated.unset_trailing();
-        assert!(Rc::ptr_eq(&generated.0, &unchanged.0));
+        assert!(Arc::ptr_eq(&generated.0, &unchanged.0));
         assert_eq!(generated.tail_end(), Some(1));
     }
 }

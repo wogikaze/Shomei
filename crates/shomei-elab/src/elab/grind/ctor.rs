@@ -229,7 +229,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `getExtTheorems`: the extensionality theorems of a type that `grind` uses.
-    pub(super) fn gr_ext_thms(&mut self, g: &mut Grind, ty: Expr) -> R<std::rc::Rc<Vec<Name>>> {
+    pub(super) fn gr_ext_thms(&mut self, g: &mut Grind, ty: Expr) -> R<std::sync::Arc<Vec<Name>>> {
         if !g.cfg.ext && !g.cfg.ext_all {
             return Ok(Default::default());
         }
@@ -240,7 +240,7 @@ impl<C: Core> Elab<C> {
         if !g.cfg.ext_all {
             r.retain(|c| g.exts.ext.contains(c));
         }
-        let r = std::rc::Rc::new(r);
+        let r = std::sync::Arc::new(r);
         g.g.ext_thms.insert(ty, r.clone());
         Ok(r)
     }

@@ -12,7 +12,7 @@ use crate::expr::Expr;
 use crate::meta::{Ex, R};
 use num_bigint::BigInt;
 use num_traits::{One, Pow, Signed, Zero};
-use std::rc::Rc;
+use std::sync::Arc;
 
 pub(super) fn unexpected(c: &str) -> Ex {
     Ex::error(format!("`grind` internal error, unexpected {c} constraint"))
@@ -20,63 +20,63 @@ pub(super) fn unexpected(c: &str) -> Ex {
 
 /// `DvdCnstr.norm`.
 fn norm_dvd(c: DvdC) -> DvdC {
-    let c = if c.p.is_sorted() { c } else { DvdC { d: c.d.clone(), p: c.p.sorted(), h: DvdH::Norm(Rc::new(c)) } };
+    let c = if c.p.is_sorted() { c } else { DvdC { d: c.d.clone(), p: c.p.sorted(), h: DvdH::Norm(Arc::new(c)) } };
     let g = c.p.gcd_coeffs(&c.d);
     let g = if c.d.is_negative() { -g } else { g };
     if !g.is_one() && emod(&c.p.k, &g).is_zero() {
-        DvdC { d: ediv(&c.d, &g), p: c.p.div(&g), h: DvdH::DivCoeffs(Rc::new(c)) }
+        DvdC { d: ediv(&c.d, &g), p: c.p.div(&g), h: DvdH::DivCoeffs(Arc::new(c)) }
     } else {
         c
     }
 }
 /// `LeCnstr.norm`.
 fn norm_le(c: LeC) -> LeC {
-    let c = if c.p.is_sorted() { c } else { LeC { p: c.p.sorted(), h: LeH::Norm(Rc::new(c)) } };
+    let c = if c.p.is_sorted() { c } else { LeC { p: c.p.sorted(), h: LeH::Norm(Arc::new(c)) } };
     let k = c.p.gcd_coeffs_nat();
-    if k.is_one() { c } else { LeC { p: c.p.div(&k), h: LeH::DivCoeffs(Rc::new(c)) } }
+    if k.is_one() { c } else { LeC { p: c.p.div(&k), h: LeH::DivCoeffs(Arc::new(c)) } }
 }
 /// `EqCnstr.norm`.
 fn norm_eq(c: EqC) -> EqC {
-    if c.p.is_sorted() { c } else { EqC { p: c.p.sorted(), h: EqH::Norm(Rc::new(c)) } }
+    if c.p.is_sorted() { c } else { EqC { p: c.p.sorted(), h: EqH::Norm(Arc::new(c)) } }
 }
 /// `DiseqCnstr.norm`.
 fn norm_diseq(c: DiseqC) -> DiseqC {
-    if c.p.is_sorted() { c } else { DiseqC { p: c.p.sorted(), h: DiseqH::Norm(Rc::new(c)) } }
+    if c.p.is_sorted() { c } else { DiseqC { p: c.p.sorted(), h: DiseqH::Norm(Arc::new(c)) } }
 }
 
 /// `DvdCnstr.reorder` and its kin.
-pub(super) fn reorder_dvd(c: &Rc<DvdC>, f: &dyn Fn(Var) -> Var) -> DvdC {
+pub(super) fn reorder_dvd(c: &Arc<DvdC>, f: &dyn Fn(Var) -> Var) -> DvdC {
     norm_dvd(DvdC { d: c.d.clone(), p: c.p.rename(f), h: DvdH::Reorder(c.clone()) })
 }
-pub(super) fn reorder_le(c: &Rc<LeC>, f: &dyn Fn(Var) -> Var) -> LeC {
+pub(super) fn reorder_le(c: &Arc<LeC>, f: &dyn Fn(Var) -> Var) -> LeC {
     norm_le(LeC { p: c.p.rename(f), h: LeH::Reorder(c.clone()) })
 }
-pub(super) fn reorder_eq(c: &Rc<EqC>, f: &dyn Fn(Var) -> Var) -> EqC {
+pub(super) fn reorder_eq(c: &Arc<EqC>, f: &dyn Fn(Var) -> Var) -> EqC {
     norm_eq(EqC { p: c.p.rename(f), h: EqH::Reorder(c.clone()) })
 }
-pub(super) fn reorder_diseq(c: &Rc<DiseqC>, f: &dyn Fn(Var) -> Var) -> DiseqC {
+pub(super) fn reorder_diseq(c: &Arc<DiseqC>, f: &dyn Fn(Var) -> Var) -> DiseqC {
     norm_diseq(DiseqC { p: c.p.rename(f), h: DiseqH::Reorder(c.clone()) })
 }
 
 /// `applyEq` of the four kinds: `x`, whose coefficient is `a` in `c1` and `b` in `c2`, replaced in `c2`.
-fn subst_dvd(a: &BigInt, x: Var, c1: &Rc<EqC>, b: &BigInt, c2: Rc<DvdC>) -> DvdC {
+fn subst_dvd(a: &BigInt, x: Var, c1: &Arc<EqC>, b: &BigInt, c2: Arc<DvdC>) -> DvdC {
     DvdC { d: (a * &c2.d).abs(), p: c2.p.mul(a).combine(&c1.p.mul(&-b)), h: DvdH::Subst(x, c1.clone(), c2) }
 }
-fn subst_le(a: &BigInt, x: Var, c1: &Rc<EqC>, b: &BigInt, c2: Rc<LeC>) -> LeC {
+fn subst_le(a: &BigInt, x: Var, c1: &Arc<EqC>, b: &BigInt, c2: Arc<LeC>) -> LeC {
     let p = if a.is_negative() { c1.p.mul(b).combine(&c2.p.mul(&-a)) } else { c2.p.mul(a).combine(&c1.p.mul(&-b)) };
     LeC { p, h: LeH::Subst(x, c1.clone(), c2) }
 }
-fn subst_diseq(a: &BigInt, x: Var, c1: &Rc<EqC>, b: &BigInt, c2: Rc<DiseqC>) -> DiseqC {
+fn subst_diseq(a: &BigInt, x: Var, c1: &Arc<EqC>, b: &BigInt, c2: Arc<DiseqC>) -> DiseqC {
     DiseqC { p: c1.p.mul(b).combine(&c2.p.mul(&-a)), h: DiseqH::Subst(x, c1.clone(), c2) }
 }
 
 impl CutsatState {
     /// `Poly.findVarToSubst`.
-    fn to_subst(&self, p: &IPoly) -> Option<(BigInt, Var, Rc<EqC>)> {
+    fn to_subst(&self, p: &IPoly) -> Option<(BigInt, Var, Arc<EqC>)> {
         p.mons.iter().find_map(|(k, x)| self.elim_eqs[*x as usize].as_ref().map(|c| (k.clone(), *x, c.clone())))
     }
     /// `Poly.substVar`.
-    fn subst_var(&self, p: &IPoly) -> Option<(Var, Rc<EqC>, IPoly)> {
+    fn subst_var(&self, p: &IPoly) -> Option<(Var, Arc<EqC>, IPoly)> {
         let (a, x, c) = self.to_subst(p)?;
         let b = c.p.coeff(x);
         let q = p.mul(&-b).combine(&c.p.mul(&a));
@@ -91,7 +91,7 @@ impl CutsatState {
 }
 
 /// The constraints in `cs` without `x`, and those with it and its coefficient (`split`).
-fn split<T>(cs: &mut Vec<Rc<T>>, x: Var, p: impl Fn(&T) -> &IPoly) -> Vec<(BigInt, Rc<T>)> {
+fn split<T>(cs: &mut Vec<Arc<T>>, x: Var, p: impl Fn(&T) -> &IPoly) -> Vec<(BigInt, Arc<T>)> {
     let mut todo = vec![];
     cs.retain(|c| {
         let b = p(c).coeff(x);
@@ -127,7 +127,7 @@ impl<C: Core> Elab<C> {
         self.with_inc_rec_depth(|me| {
             let Some((b, x, c1)) = g.g.cutsat.to_subst(&c.p) else { return Ok(c) };
             let a = c1.p.coeff(x);
-            me.cut_subst_dvd(g, subst_dvd(&a, x, &c1, &b, Rc::new(c)))
+            me.cut_subst_dvd(g, subst_dvd(&a, x, &c1, &b, Arc::new(c)))
         })
     }
 
@@ -139,7 +139,7 @@ impl<C: Core> Elab<C> {
         if self.cut_done(g) {
             return Ok(());
         }
-        let c = Rc::new(self.cut_subst_dvd(g, norm_dvd(c))?);
+        let c = Arc::new(self.cut_subst_dvd(g, norm_dvd(c))?);
         if c.p.is_unsat_dvd(&c.d) {
             return self.cut_conflict(g, Unsat::Dvd(c));
         }
@@ -177,7 +177,7 @@ impl<C: Core> Elab<C> {
         self.with_inc_rec_depth(|me| {
             let Some((b, x, c1)) = g.g.cutsat.to_subst(&c.p) else { return Ok(c) };
             let a = c1.p.coeff(x);
-            me.cut_subst_le(g, subst_le(&a, x, &c1, &b, Rc::new(c)))
+            me.cut_subst_le(g, subst_le(&a, x, &c1, &b, Arc::new(c)))
         })
     }
 
@@ -186,7 +186,7 @@ impl<C: Core> Elab<C> {
         if self.cut_done(g) {
             return Ok(());
         }
-        let mut c = Rc::new(self.cut_subst_le(g, norm_le(c))?);
+        let mut c = Arc::new(self.cut_subst_le(g, norm_le(c))?);
         if c.p.is_unsat_le() {
             return self.cut_conflict(g, Unsat::Le(c));
         }
@@ -201,7 +201,7 @@ impl<C: Core> Elab<C> {
         // `refineWithDiseq`.
         while let Some(d) = s.diseqs[x as usize].iter().find(|d| c.p == d.p || c.p.is_neg_eq(&d.p)).cloned() {
             s.diseqs[x as usize].retain(|e| e.p != d.p);
-            c = Rc::new(LeC { p: c.p.add_const(&BigInt::one()), h: LeH::OfLeDiseq(c, d) });
+            c = Arc::new(LeC { p: c.p.add_const(&BigInt::one()), h: LeH::OfLeDiseq(c, d) });
         }
         s.update_occs(&c.p);
         let l = if a.is_negative() { &mut s.lowers } else { &mut s.uppers };
@@ -218,7 +218,7 @@ impl<C: Core> Elab<C> {
     fn cut_subst_diseq(&mut self, g: &Grind, c: DiseqC) -> R<DiseqC> {
         self.with_inc_rec_depth(|me| {
             let Some((x, c1, p)) = g.g.cutsat.subst_var(&c.p) else { return Ok(c) };
-            me.cut_subst_diseq(g, DiseqC { p, h: DiseqH::Subst(x, c1, Rc::new(c)) })
+            me.cut_subst_diseq(g, DiseqC { p, h: DiseqH::Subst(x, c1, Arc::new(c)) })
         })
     }
 
@@ -227,7 +227,7 @@ impl<C: Core> Elab<C> {
         if self.cut_done(g) {
             return Ok(());
         }
-        let c = Rc::new(self.cut_subst_diseq(g, norm_diseq(c))?);
+        let c = Arc::new(self.cut_subst_diseq(g, norm_diseq(c))?);
         if c.p.is_num() {
             return if c.p.k.is_zero() { self.cut_conflict(g, Unsat::Diseq(c)) } else { Ok(()) };
         }
@@ -235,11 +235,11 @@ impl<C: Core> Elab<C> {
             return Ok(());
         }
         let k = c.p.gcd_coeffs(&c.p.k);
-        let c = if k.is_one() { c } else { Rc::new(DiseqC { p: c.p.div(&k), h: DiseqH::DivCoeffs(c) }) };
+        let c = if k.is_one() { c } else { Arc::new(DiseqC { p: c.p.div(&k), h: DiseqH::DivCoeffs(c) }) };
         let x = c.p.mons[0].1;
         let s = &mut g.g.cutsat;
         // `findLe`.
-        let found = |cs: &[Rc<LeC>]| cs.iter().find(|d| c.p == d.p || c.p.is_neg_eq(&d.p)).cloned();
+        let found = |cs: &[Arc<LeC>]| cs.iter().find(|d| c.p == d.p || c.p.is_neg_eq(&d.p)).cloned();
         if let Some(d) = found(&s.lowers[x as usize]).or_else(|| found(&s.uppers[x as usize])) {
             s.erase_le(&d);
             return self.cut_assert_le(g, LeC { p: d.p.add_const(&BigInt::one()), h: LeH::OfLeDiseq(d, c) });
@@ -258,12 +258,12 @@ impl<C: Core> Elab<C> {
     fn cut_subst_eq(&mut self, g: &Grind, c: EqC) -> R<EqC> {
         self.with_inc_rec_depth(|me| {
             let Some((x, c1, p)) = g.g.cutsat.subst_var(&c.p) else { return Ok(c) };
-            me.cut_subst_eq(g, EqC { p, h: EqH::Subst(x, c1, Rc::new(c)) })
+            me.cut_subst_eq(g, EqC { p, h: EqH::Subst(x, c1, Arc::new(c)) })
         })
     }
 
     /// `updateDvdCnstr`, `updateLowers`, `updateUppers` and `updateDiseqs`: `x` replaced in the constraints of `y`.
-    fn cut_update_at(&mut self, g: &mut Grind, a: &BigInt, x: Var, c: &Rc<EqC>, y: Var) -> R<()> {
+    fn cut_update_at(&mut self, g: &mut Grind, a: &BigInt, x: Var, c: &Arc<EqC>, y: Var) -> R<()> {
         let i = y as usize;
         if let Some(d) = g.g.cutsat.dvds[i].clone() {
             let b = d.p.coeff(x);
@@ -297,7 +297,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `updateElimEqs`.
-    fn cut_update_elim(&mut self, g: &mut Grind, a: &BigInt, x: Var, c: &Rc<EqC>, y: Var) -> R<()> {
+    fn cut_update_elim(&mut self, g: &mut Grind, a: &BigInt, x: Var, c: &Arc<EqC>, y: Var) -> R<()> {
         if self.cut_done(g) {
             return Ok(());
         }
@@ -307,7 +307,7 @@ impl<C: Core> Elab<C> {
             return Ok(());
         }
         let p = c2.p.mul(a).combine(&c.p.mul(&-b));
-        g.g.cutsat.elim_eqs[y as usize] = Some(Rc::new(EqC { p, h: EqH::Subst(x, c2, c.clone()) }));
+        g.g.cutsat.elim_eqs[y as usize] = Some(Arc::new(EqC { p, h: EqH::Subst(x, c2, c.clone()) }));
         self.cut_propagate_occs(g, y)
     }
 
@@ -316,7 +316,7 @@ impl<C: Core> Elab<C> {
         if self.cut_done(g) {
             return Ok(());
         }
-        let c = Rc::new(self.cut_subst_eq(g, norm_eq(c))?);
+        let c = Arc::new(self.cut_subst_eq(g, norm_eq(c))?);
         if c.p.is_num() {
             return if c.p.k.is_zero() { Ok(()) } else { self.cut_conflict(g, Unsat::Eq(c)) };
         }
@@ -324,7 +324,7 @@ impl<C: Core> Elab<C> {
         if emod(&c.p.k, &k).is_positive() {
             return self.cut_conflict(g, Unsat::Eq(c));
         }
-        let c = if k.is_one() { c } else { Rc::new(EqC { p: c.p.div(&k), h: EqH::DivCoeffs(c) }) };
+        let c = if k.is_one() { c } else { Arc::new(EqC { p: c.p.div(&k), h: EqH::DivCoeffs(c) }) };
         let Some((k, x)) = c.p.pick() else { return Err(unexpected("equality")) };
         let s = &mut g.g.cutsat;
         if c.p.eval(&s.assignment).is_some_and(|v| !v.num.is_zero()) {

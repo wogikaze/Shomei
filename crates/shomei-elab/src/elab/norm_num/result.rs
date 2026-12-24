@@ -142,7 +142,7 @@ impl<C: Core> Elab<C> {
         let path = match self.inst_paths.get(&(from, to)) {
             Some(path) => path.clone(),
             None => {
-                let path: std::rc::Rc<[Name]> = self.find_inst_path(from, to)?.into();
+                let path: std::sync::Arc<[Name]> = self.find_inst_path(from, to)?.into();
                 self.inst_paths.insert((from, to), path.clone());
                 path
             }

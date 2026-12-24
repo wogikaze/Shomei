@@ -1,7 +1,7 @@
 //! Command messages in emission order, shared by native and interpreted elaboration.
 use super::{Elab, lean_meta::{LeanMessage, LeanMessageLog, LeanSnapshotTasks}};
 use crate::{core::Core, meta::{Caught, Ex, R}, syntax::Syntax};
-use std::rc::Rc;
+use std::sync::Arc;
 
 pub(crate) use crate::meta::ErrMsg as MessageData;
 
@@ -190,7 +190,7 @@ impl ModuleMessagesDiff {
 /// its messages, as both are in Lean's `Core.State` and `SavedState.restore` restores both.
 #[derive(Default, Clone)]
 pub(crate) struct MessageLog {
-    entries: Option<Rc<Entries>>,
+    entries: Option<Arc<Entries>>,
     pub(super) lean: Option<LeanMessageLog>,
     /// The snapshot tasks logged so far; `None` when there are none or, in a native call from Lean code, when they
     /// are the caller's still.
@@ -209,7 +209,7 @@ pub(crate) struct MessageLog {
 
 #[derive(Default, Clone)]
 struct Entries {
-    items: im::Vector<Rc<Message>>,
+    items: im::Vector<Arc<Message>>,
     errors: usize,
 }
 
@@ -218,30 +218,30 @@ impl MessageLog {
     pub(crate) fn own_errors(&self) -> usize { self.entries.as_ref().map_or(0, |log| log.errors) }
     pub(super) fn has_errors(&self) -> bool { self.reported_errors || self.entries.as_ref().is_some_and(|log| log.errors != 0) }
 
-    pub fn push(&mut self, message: Message) { self.push_shared(Rc::new(message)); }
+    pub fn push(&mut self, message: Message) { self.push_shared(Arc::new(message)); }
 
     pub(crate) fn push_suppressed_kernel_refusal(&mut self, reason: String) {
         self.suppressed_kernel_refusals.push_back(reason);
     }
 
-    pub fn push_shared(&mut self, message: Rc<Message>) {
-        let log = Rc::make_mut(self.entries.get_or_insert_with(Default::default));
+    pub fn push_shared(&mut self, message: Arc<Message>) {
+        let log = Arc::make_mut(self.entries.get_or_insert_with(Default::default));
         log.errors += usize::from(message.severity == Severity::Error);
         log.items.push_back(message);
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &Rc<Message>> { self.entries.iter().flat_map(|log| &log.items) }
+    pub fn iter(&self) -> impl Iterator<Item = &Arc<Message>> { self.entries.iter().flat_map(|log| &log.items) }
 
     /// Whether this log begins with `before`'s messages, the same ones.
     pub(super) fn extends(&self, before: &MessageLog) -> bool {
-        self.len() >= before.len() && self.iter().zip(before.iter()).all(|(a, b)| Rc::ptr_eq(a, b))
+        self.len() >= before.len() && self.iter().zip(before.iter()).all(|(a, b)| Arc::ptr_eq(a, b))
     }
 
     /// Keep the first `n` messages.
     pub(super) fn truncate(&mut self, n: usize) {
         let Some(log) = &mut self.entries else { return };
         if n >= log.items.len() { return; }
-        let log = Rc::make_mut(log);
+        let log = Arc::make_mut(log);
         log.items.truncate(n);
         log.errors = log.items.iter().filter(|m| m.severity == Severity::Error).count();
     }
@@ -312,7 +312,7 @@ impl<C: Core> Elab<C> {
         let kept = data.has_tag(&mut |n| {
             matches!(names.display(n).to_string().as_str(), "Elab.synthPlaceholder" | "Tactic.unsolvedGoals" | "lean.inductionWithNoAlts._namedError" | "trace")
         });
-        self.structured_message(text, crate::meta::Msg::Data { data: Rc::new(data), context }).keep_on_partial_syntax(kept)
+        self.structured_message(text, crate::meta::Msg::Data { data: Arc::new(data), context }).keep_on_partial_syntax(kept)
     }
 
     /// `throwError data`.
@@ -473,18 +473,18 @@ impl<C: Core> Elab<C> {
         messages: MessageLog,
         extra_errors: Vec<String>,
         reference: &Syntax,
-    ) -> (Vec<Rc<Message>>, Vec<String>) {
-        let mut out: Vec<Rc<Message>> = messages.iter().filter(|m| !m.reported).cloned().collect();
+    ) -> (Vec<Arc<Message>>, Vec<String>) {
+        let mut out: Vec<Arc<Message>> = messages.iter().filter(|m| !m.reported).cloned().collect();
         if !out.iter().any(|m| m.severity == Severity::Error) {
             for reason in &messages.suppressed_kernel_refusals {
-                out.push(Rc::new(self.plain_error_message(reference, reason.clone())));
+                out.push(Arc::new(self.plain_error_message(reference, reason.clone())));
             }
         }
         (out, extra_errors)
     }
 
     /// Drain the command's rendered structured messages for LSP diagnostic streaming.
-    pub(crate) fn take_command_messages(&mut self) -> (Vec<Rc<Message>>, Vec<String>) {
+    pub(crate) fn take_command_messages(&mut self) -> (Vec<Arc<Message>>, Vec<String>) {
         let (messages, extra_errors) = self.finish_command_log();
         let reference = self.get_ref().clone();
         self.command_messages_from(messages, extra_errors, &reference)
@@ -525,7 +525,7 @@ impl<C: Core> Elab<C> {
         &mut self,
         refusals: Vec<crate::kernel::worker::Refusal>,
         consts: &mut Vec<crate::env::Const>,
-    ) -> Vec<Rc<Message>> {
+    ) -> Vec<Arc<Message>> {
         let mut out = Vec::new();
         for r in refusals {
             let name = r.name(self.m.st());
@@ -544,11 +544,11 @@ impl<C: Core> Elab<C> {
             };
             self.render_message_texts();
             let kernel_messages = std::mem::replace(&mut self.messages, outer);
-            let produced: Vec<Rc<Message>> = kernel_messages.iter().filter(|m| !m.reported).cloned().collect();
+            let produced: Vec<Arc<Message>> = kernel_messages.iter().filter(|m| !m.reported).cloned().collect();
             let has_error = logged.is_ok() && produced.iter().any(|m| m.severity == Severity::Error);
             out.extend(produced);
             if !has_error {
-                out.push(Rc::new(self.plain_error_message(&reference, format!("(kernel) {}", r.message))));
+                out.push(Arc::new(self.plain_error_message(&reference, format!("(kernel) {}", r.message))));
             }
             let Some(i) = consts.iter().position(|c| c.name == name) else { continue };
             self.refusal_fallback(&r, name, consts, i);

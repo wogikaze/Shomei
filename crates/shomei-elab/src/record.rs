@@ -79,7 +79,7 @@ pub const MODULE_LAYER: RecordLayer = 0;
 
 /// The layers hidden by the current environment. Saved native states share the mask.
 #[derive(Clone, Default)]
-pub(crate) struct RecordLayerMask(Option<std::rc::Rc<rustc_hash::FxHashSet<RecordLayer>>>);
+pub(crate) struct RecordLayerMask(Option<std::sync::Arc<rustc_hash::FxHashSet<RecordLayer>>>);
 
 impl RecordLayerMask {
     pub(crate) fn sees(&self, layer: RecordLayer) -> bool {
@@ -91,11 +91,11 @@ impl RecordLayerMask {
     pub(crate) fn set(&mut self, layer: RecordLayer, visible: bool) {
         if visible {
             if let Some(hidden) = &mut self.0 {
-                std::rc::Rc::make_mut(hidden).remove(&layer);
+                std::sync::Arc::make_mut(hidden).remove(&layer);
                 if hidden.is_empty() { self.0 = None; }
             }
         } else {
-            std::rc::Rc::make_mut(self.0.get_or_insert_default()).insert(layer);
+            std::sync::Arc::make_mut(self.0.get_or_insert_default()).insert(layer);
         }
     }
 }

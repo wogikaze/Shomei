@@ -5,7 +5,7 @@ use crate::level::{LNode, Level};
 use crate::name::Name;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
-use std::rc::Rc;
+use std::sync::Arc;
 
 
 #[derive(Clone)]
@@ -46,11 +46,11 @@ pub struct State {
 struct ScopeCaches {
     /// The global candidates of a class applied to unassigned metavariables only (every instance of the class, in
     /// trying order), by class and number of arguments.
-    star_insts: FxHashMap<((Name, usize), bool), Rc<(Vec<Cand>, bool)>>,
+    star_insts: FxHashMap<((Name, usize), bool), Arc<(Vec<Cand>, bool)>>,
     /// The global candidates of an instantiated goal, by the goal and the reduction settings retrieval reduces it
     /// under (`defeq_config_key`, smart unfolding): instance search treats metavariables as wildcards, and whether a
     /// let-bound free variable unfolds depends on `zetaDelta`.
-    goal_insts: FxHashMap<(Expr, bool, u64, bool), Rc<(Vec<Cand>, bool)>>,
+    goal_insts: FxHashMap<(Expr, bool, u64, bool), Arc<(Vec<Cand>, bool)>>,
 }
 
 impl State {
@@ -95,7 +95,7 @@ pub(crate) enum CandVal {
 }
 
 struct CandList {
-    globals: Rc<(Vec<Cand>, bool)>,
+    globals: Arc<(Vec<Cand>, bool)>,
     global_len: usize,
     locals: SmallVec<[Cand; 4]>,
 }
@@ -168,7 +168,7 @@ struct Answer {
 
 #[derive(Clone)]
 struct CachedSubgoal {
-    ans: Option<Rc<Answer>>,
+    ans: Option<Arc<Answer>>,
     /// Exact table keys touched strictly inside this goal's subtree, when at most 4 and safe for subgoal reuse.
     touched: Option<SmallVec<[Expr; 4]>>,
     /// Canonical class-head bitmask of table keys touched strictly inside this goal's subtree, or `u64::MAX` when
@@ -177,7 +177,7 @@ struct CachedSubgoal {
 }
 
 struct RootSummary {
-    ans: Option<Rc<Answer>>,
+    ans: Option<Arc<Answer>>,
     size: u32,
     touched: Option<SmallVec<[Expr; 4]>>,
     subtree_classes: u64,
@@ -191,7 +191,7 @@ impl RootSummary {
 
 struct Entry {
     waiters: Vec<Waiter>,
-    answers: Vec<Rc<Answer>>,
+    answers: Vec<Arc<Answer>>,
     subgoal_cache_key: Option<SynthKey>,
     subgoal_xkey: Option<super::xcache::XKey>,
     parent: Option<Expr>,
@@ -228,7 +228,7 @@ impl Entry {
 
     fn cached(
         waiter: Waiter,
-        ans: Option<Rc<Answer>>,
+        ans: Option<Arc<Answer>>,
         parent: Option<Expr>,
         gstack_base: usize,
         touched: Option<SmallVec<[Expr; 4]>>,
@@ -261,7 +261,7 @@ struct Search {
     gstack: Vec<GNode>,
     /// The generators with no instances left above the top of `gstack` (see [`GNode::pops_below`]).
     pops_top: u32,
-    rstack: Vec<(CNode, Rc<Answer>)>,
+    rstack: Vec<(CNode, Arc<Answer>)>,
     table: FxHashMap<Expr, Entry>,
     table_classes: u64,
 }
@@ -1143,7 +1143,7 @@ impl Meta {
                 Some(k) => match self.synth.scope(self.exporting).star_insts.get(&k) {
                     Some(c) => c.clone(),
                     None => {
-                        let c = Rc::new(self.global_candidates(body)?);
+                        let c = Arc::new(self.global_candidates(body)?);
                         self.synth.scope(self.exporting).star_insts.insert(k, c.clone());
                         c
                     }
@@ -1154,13 +1154,13 @@ impl Meta {
                     // Zeta tracking, a custom unfolding predicate or a `zetaDeltaSet` make retrieval's reductions
                     // the scope's own, so its candidates are not kept.
                     match self.cache_settings() {
-                        None => Rc::new(self.global_candidates(body)?),
+                        None => Arc::new(self.global_candidates(body)?),
                         Some(_) => {
                             let key = (body, reducible_class_field, self.defeq_config_key(), self.smart_unfolding);
                             match self.synth.scope(self.exporting).goal_insts.get(&key) {
                                 Some(c) => c.clone(),
                                 None => {
-                                    let c = Rc::new(self.global_candidates(body)?);
+                                    let c = Arc::new(self.global_candidates(body)?);
                                     self.synth.scope(self.exporting).goal_insts.insert(key, c.clone());
                                     c
                                 }
@@ -1602,7 +1602,7 @@ impl Meta {
                                 let ans = if expr == cached_ans.res.expr {
                                     cached_ans
                                 } else {
-                                    Rc::new(Answer {
+                                    Arc::new(Answer {
                                         res: Cached { expr, num_mvars: 0, lparams: Vec::new() },
                                         ty: cached_ans.ty,
                                         key: cached_ans.key,
@@ -1649,7 +1649,7 @@ impl Meta {
                                     if self.all_fvars_in_ctx(expr, self.lctx) && !self.instance_check_may_assign(expr) {
                                         let ty = self.infer(expr)?;
                                         let akey = self.synth_alpha_key(ty);
-                                        let ans = Rc::new(Answer {
+                                        let ans = Arc::new(Answer {
                                             res: Cached { expr, num_mvars: 0, lparams: Vec::new() },
                                             ty,
                                             key: akey,
@@ -1954,14 +1954,14 @@ impl Meta {
             let key2 = self.table_key(ty2);
             if s.table.contains_key(&key2) {
                 Self::on_existing_table_hit(s, cn.key, key2);
-                let answers: Vec<Rc<Answer>> = s.table.get(&key2).unwrap().answers.clone();
+                let answers: Vec<Arc<Answer>> = s.table.get(&key2).unwrap().answers.clone();
                 let mut transformed = Vec::new();
                 for a in answers {
                     let v = self.instantiate_mvars(a.res.expr);
                     let tr = self.st.beta(transformer, &[v]);
                     let ty = self.infer(tr)?;
                     let key = self.synth_alpha_key(ty);
-                    transformed.push(Rc::new(Answer { res: Cached { expr: tr, num_mvars: a.res.num_mvars, lparams: a.res.lparams.clone() }, ty, key, size: a.size }));
+                    transformed.push(Arc::new(Answer { res: Cached { expr: tr, num_mvars: a.res.num_mvars, lparams: a.res.lparams.clone() }, ty, key, size: a.size }));
                 }
                 for a in transformed {
                     s.rstack.push((cn.clone(), a));
@@ -2056,7 +2056,7 @@ impl Meta {
         let res = self.abstract_mvars(v)?;
         let ty = self.infer(res.expr)?;
         let key = self.synth_alpha_key(ty);
-        let ans = Rc::new(Answer { res, ty, key, size: cn.size + 1 });
+        let ans = Arc::new(Answer { res, ty, key, size: cn.size + 1 });
         let rstack_empty = s.rstack.is_empty();
         let (is_multi, root_hit, cache_keys, meta) = {
             let Some(entry) = s.table.get_mut(&cn.key) else { return Ok(()) };
@@ -2149,7 +2149,7 @@ impl Meta {
         Ok(())
     }
 
-    fn tc_resume(&mut self, s: &mut Search, cn: CNode, ans: Rc<Answer>) -> R<()> {
+    fn tc_resume(&mut self, s: &mut Search, cn: CNode, ans: Arc<Answer>) -> R<()> {
         let g = cn.subgoals[0];
         self.goto(&s.base, &cn.snap);
         let E::MVar(gm) = self.st.get(g) else { unreachable!() };

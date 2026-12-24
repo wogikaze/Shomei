@@ -42,7 +42,7 @@ impl<C: Core> Elab<C> {
         let name = |n| crate::record::name_json(names, n);
         let mut seen = rustc_hash::FxHashSet::default();
         let cliques = env.since(self.m.st_ref(), first).filter_map(|c| self.rec_eqn_infos.get(&c.name))
-            .filter(|info| seen.insert(std::rc::Rc::as_ptr(info)));
+            .filter(|info| seen.insert(std::sync::Arc::as_ptr(info)));
         let perms_json = |p: &FixedParamPerms| json!({"numFixed": p.num_fixed, "perms": p.perms, "revDeps": p.rev_deps});
         cliques.into_iter().map(|info| match &**info {
             RecEqnInfo::Structural { decl_names, rec_arg_pos, perms } => json!({
@@ -64,7 +64,7 @@ impl<C: Core> Elab<C> {
         wf: &[(Name, crate::env::WfEqnInfo)],
         wf_packers: &[(Name, Vec<Vec<Name>>)],
         structural: &[(Name, crate::env::StructuralEqnInfo)],
-    ) -> Vec<(Name, Option<std::rc::Rc<RecEqnInfo>>)> {
+    ) -> Vec<(Name, Option<std::sync::Arc<RecEqnInfo>>)> {
         let to_perms = |num_fixed: u32, perms: &[Vec<Option<u32>>], rev_deps: &[Vec<Vec<u32>>]| FixedParamPerms {
             num_fixed: num_fixed as usize,
             perms: perms.iter().map(|p| p.iter().map(|x| x.map(|k| k as usize)).collect()).collect(),
@@ -80,7 +80,7 @@ impl<C: Core> Elab<C> {
             let Some(&var_namess) = packer_map.get(n) else {
                 continue;
             };
-            let info = std::rc::Rc::new(RecEqnInfo::Wf {
+            let info = std::sync::Arc::new(RecEqnInfo::Wf {
                 decl_names: w.decl_names.clone(),
                 non_rec: w.non_rec,
                 ap: ArgsPacker { var_namess: var_namess.clone() },
@@ -98,7 +98,7 @@ impl<C: Core> Elab<C> {
                 continue;
             }
             let rec_arg_pos = s.decl_names.iter().map(|dn| struct_pos.get(dn).copied().unwrap_or(s.rec_arg_pos as usize)).collect();
-            let info = std::rc::Rc::new(RecEqnInfo::Structural {
+            let info = std::sync::Arc::new(RecEqnInfo::Structural {
                 decl_names: s.decl_names.clone(),
                 rec_arg_pos,
                 perms: to_perms(s.num_fixed, &s.perms, &s.rev_deps),
@@ -112,7 +112,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// Roll back [`Self::install_stand_in_recursion`] on a retryable stand-in failure.
-    pub fn rollback_stand_in_recursion(&mut self, prev: Vec<(Name, Option<std::rc::Rc<RecEqnInfo>>)>) {
+    pub fn rollback_stand_in_recursion(&mut self, prev: Vec<(Name, Option<std::sync::Arc<RecEqnInfo>>)>) {
         for (n, old) in prev.into_iter().rev() {
             match old {
                 Some(info) => { self.rec_eqn_infos.insert(n, info); }
@@ -137,7 +137,7 @@ impl<C: Core> Elab<C> {
                 let non_rec = crate::info::name(names, &clique["nonRec"]);
                 RecEqnInfo::Wf { decl_names, non_rec, ap: ArgsPacker { var_namess }, perms }
             };
-            let info = std::rc::Rc::new(info);
+            let info = std::sync::Arc::new(info);
             let (RecEqnInfo::Structural { decl_names, .. } | RecEqnInfo::Wf { decl_names, .. }) = &*info;
             for &n in decl_names {
                 self.rec_eqn_infos.insert(n, info.clone());
@@ -1997,7 +1997,7 @@ mod reserved_tests {
         let mut e = Elab::new(Meta::new(st, Env::from_consts(consts), Default::default()));
         let first = e.m.n("first");
         let second = e.m.n("second");
-        let info = std::rc::Rc::new(RecEqnInfo::Structural {
+        let info = std::sync::Arc::new(RecEqnInfo::Structural {
             decl_names: vec![first, second], rec_arg_pos: vec![0, 0],
             perms: FixedParamPerms { num_fixed: 0, perms: vec![], rev_deps: vec![] },
         });

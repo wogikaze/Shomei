@@ -70,10 +70,10 @@ pub(crate) struct CommandElabSnapshot {
     declaration_options: super::PersistentMap<Name, (crate::meta::Opts, super::lean_meta::ScopeOptions)>,
     extern_decls: super::PersistentSet<Name>,
     marked_meta: super::MarkedMeta,
-    module_macros: super::local_entries::LocalEntries<(u64, Option<Name>, std::rc::Rc<super::syntax_cmds::native_macro::NativeMacro>)>,
+    module_macros: super::local_entries::LocalEntries<(u64, Option<Name>, std::sync::Arc<super::syntax_cmds::native_macro::NativeMacro>)>,
     macro_seq: u64,
-    rec_eqn_infos: rustc_hash::FxHashMap<Name, std::rc::Rc<super::predef::fun_ind::RecEqnInfo>>,
-    pf_eqn_infos: rustc_hash::FxHashMap<Name, std::rc::Rc<super::predef::partial_fixpoint::EqnInfo>>,
+    rec_eqn_infos: rustc_hash::FxHashMap<Name, std::sync::Arc<super::predef::fun_ind::RecEqnInfo>>,
+    pf_eqn_infos: rustc_hash::FxHashMap<Name, std::sync::Arc<super::predef::partial_fixpoint::EqnInfo>>,
     fun_ind_infos: rustc_hash::FxHashMap<Name, super::predef::fun_ind::FunIndInfo>,
     height_overrides: rustc_hash::FxHashMap<Name, u32>,
     equation_views: super::predef::EquationViews,
@@ -89,7 +89,7 @@ pub(crate) struct CommandElabSnapshot {
     branch_only_realized: super::PersistentSet<Name>,
     private_realizations: super::PersistentSet<Name>,
     unsafe_cliques: rustc_hash::FxHashSet<Name>,
-    proof_branches: super::PersistentMap<Name, std::rc::Rc<[Name]>>,
+    proof_branches: super::PersistentMap<Name, std::sync::Arc<[Name]>>,
     dropped_realized: super::PersistentSet<Name>,
     method_specs: rustc_hash::FxHashMap<Name, super::method_specs::MethodSpecsAttr>,
 }
@@ -148,7 +148,7 @@ pub(super) struct ElabBranch<S> {
     next_param_idx: u32,
     messages: super::log::MessageLog,
     mvar_errors: super::mvar_errors::MVarErrors,
-    env: std::rc::Rc<EnvForward>,
+    env: std::sync::Arc<EnvForward>,
     info_assignment: super::info_tree::InfoAssignment,
     info_trees: Vec<super::info_tree::Tree>,
 }
@@ -894,7 +894,7 @@ impl<C: Core> Elab<C> {
     }
 
     pub(super) fn elab_branch(&self, base: &ElabSaved<C>) -> ElabBranch<C::Snap> {
-        let env = std::rc::Rc::new(self.env_forward(&base.env));
+        let env = std::sync::Arc::new(self.env_forward(&base.env));
         ElabBranch {
             env,
             meta: self.m.snapshot(&base.meta),

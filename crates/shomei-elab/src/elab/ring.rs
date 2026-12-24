@@ -18,7 +18,7 @@ use num_bigint::BigInt;
 use num_traits::{One, Signed, Zero};
 use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// `RatCoeff`: a coefficient, not zero, and that its denominator is not when it is no integer.  The term is a raw cast.
 #[derive(Clone, Debug)]
@@ -38,7 +38,7 @@ enum Base {
 #[derive(Clone, Debug)]
 struct Prod {
     e: Expr,
-    k: Rc<ProdKind>,
+    k: Arc<ProdKind>,
 }
 
 #[derive(Debug)]
@@ -52,7 +52,7 @@ enum ProdKind {
 #[derive(Clone, Debug)]
 struct Sum {
     e: Expr,
-    k: Rc<SumKind>,
+    k: Arc<SumKind>,
 }
 
 #[derive(Debug)]
@@ -160,7 +160,7 @@ pub(in crate::elab) struct Ring {
     inv: Option<Expr>,
     div: Option<Expr>,
     /// The ring of the exponents; none for `ℕ`, whose exponents are its own.
-    nat: Option<Rc<Ring>>,
+    nat: Option<Arc<Ring>>,
 }
 
 impl Ring {
@@ -174,10 +174,10 @@ impl Ring {
 pub(in crate::elab) struct Atoms {
     red: Transparency,
     /// Shared by the runs of one tactic, which orders the atoms the same way in all of them.
-    atoms: Rc<RefCell<Vec<Expr>>>,
+    atoms: Arc<RefCell<Vec<Expr>>>,
     /// The commutative semirings met, by type.
-    rings: Rc<RefCell<Vec<(Expr, Option<Rc<Ring>>)>>>,
-    nat: Rc<Ring>,
+    rings: Arc<RefCell<Vec<(Expr, Option<Arc<Ring>>)>>>,
+    nat: Arc<Ring>,
     /// `evalAtom`: `ring_nf` in the atoms.
     recurse: Option<nf::NfConfig>,
 }
@@ -204,7 +204,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `mkCache` and the operations, for `cs : CommSemiring α`.
-    fn mk_ring(&mut self, t: Ty, cs: Expr, nat: Option<Rc<Ring>>) -> R<Ring> {
+    fn mk_ring(&mut self, t: Ty, cs: Expr, nat: Option<Arc<Ring>>) -> R<Ring> {
         const CS: &str = "CommSemiring";
         let us = [t.u];
         let (ring, field, cz) = if nat.is_none() {
@@ -249,7 +249,7 @@ impl<C: Core> Elab<C> {
     pub(in crate::elab) fn atoms(&mut self, red: Transparency) -> R<Atoms> {
         let t = Ty { u: LevelStore::ZERO, ty: self.mk_const_app("Nat", &[], &[]) };
         let cs = self.mk_const_app("Nat.instCommSemiring", &[], &[]);
-        let nat = Rc::new(self.mk_ring(t, cs, None)?);
+        let nat = Arc::new(self.mk_ring(t, cs, None)?);
         Ok(Atoms { red, atoms: Default::default(), rings: Default::default(), nat, recurse: None })
     }
 
@@ -276,7 +276,7 @@ impl<C: Core> Elab<C> {
     // The forms.
 
     fn ex_const(e: Expr, c: Coeff) -> Prod {
-        Prod { e, k: Rc::new(ProdKind::Const(c)) }
+        Prod { e, k: Arc::new(ProdKind::Const(c)) }
     }
 
     /// `rc.one`.
@@ -288,7 +288,7 @@ impl<C: Core> Elab<C> {
     fn ex_mul(&mut self, r: &Ring, x: Base, e: Prod, b: Prod) -> Prod {
         let p = self.app2(r.pow, x.e(), e.e);
         let e2 = self.app2(r.mul, p, b.e);
-        Prod { e: e2, k: Rc::new(ProdKind::Mul(x, e, b)) }
+        Prod { e: e2, k: Arc::new(ProdKind::Mul(x, e, b)) }
     }
 
     /// `ExBase.toProd`; the two terms are the same.
@@ -297,12 +297,12 @@ impl<C: Core> Elab<C> {
     }
 
     fn ex_zero(r: &Ring) -> Sum {
-        Sum { e: r.zero, k: Rc::new(SumKind::Zero) }
+        Sum { e: r.zero, k: Arc::new(SumKind::Zero) }
     }
 
     fn ex_add(&mut self, r: &Ring, a: Prod, b: Sum) -> Sum {
         let e = self.app2(r.add, a.e, b.e);
-        Sum { e, k: Rc::new(SumKind::Add(a, b)) }
+        Sum { e, k: Arc::new(SumKind::Add(a, b)) }
     }
 
     /// `ExProd.toSum`.

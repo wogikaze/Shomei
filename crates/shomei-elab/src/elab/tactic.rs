@@ -80,7 +80,7 @@ impl<C: Core> Elab<C> {
         }
         let mv = self.m.new_mvar(ty, MKind::SyntheticOpaque);
         let id = self.mvar_id(mv);
-        self.register(id, SynthKind::Tactic { stx: stx.clone(), context: std::rc::Rc::new(self.save_term_context()), kind, delay_on_mvars });
+        self.register(id, SynthKind::Tactic { stx: stx.clone(), context: std::sync::Arc::new(self.save_term_context()), kind, delay_on_mvars });
         Ok(mv)
     }
 
@@ -103,9 +103,15 @@ impl<C: Core> Elab<C> {
     /// declaration.
     pub(super) fn run_tactic(&mut self, mvar: u32, by: &Syntax, kind: TacticKind, report: bool) -> R<()> {
         let auto_bound = self.auto_bound.take();
-        let incremental = self.incremental_by.as_ref().is_some_and(|b| std::rc::Rc::ptr_eq(&b.0, &by.0));
+        let incremental = self.incremental_by.as_ref().is_some_and(|b| std::sync::Arc::ptr_eq(&b.0, &by.0));
         let saved = std::mem::replace(&mut self.tac_incremental, incremental);
-        let r = self.run_tactic_core(mvar, by, kind, report);
+        let core = |me: &mut Self, g: u32| me.run_tactic_core(g, by, kind, report);
+        // Where a failure is logged and stood in for by `sorry`, the block can be a part of the proof on its own.
+        let apart = report && self.err_to_sorry && matches!(kind, TacticKind::Term);
+        let r = match if apart { self.sub_proof(&by.arg(1), mvar, core) } else { Err(core) } {
+            Ok(r) => r,
+            Err(core) => core(self, mvar),
+        };
         self.tac_incremental = saved;
         self.auto_bound = auto_bound;
         r
@@ -454,7 +460,7 @@ impl<C: Core> Elab<C> {
         if k == kk.tactic_seq_bracketed {
             // Lean's `evalTacticSeqBracketed`: `closeUsingOrAdmit` at the closing brace, the focus shown on `{`.
             self.focus_token_info(&stx.arg(0), k, goals)?;
-            return self.with_ref(&stx.arg(2), |me| me.close_using_or_admit(goals, |me, gs| me.with_reuse_context(&stx.arg(1), |me| me.eval_seq_items(&stx.arg(1), k, gs))));
+            return self.with_ref(&stx.arg(2), |me| me.close_using_or_admit(&stx.arg(1), goals, |me, gs| me.with_reuse_context(&stx.arg(1), |me| me.eval_seq_items(&stx.arg(1), k, gs))));
         }
         if stx.is_missing() {
             return Ok(());
@@ -980,7 +986,7 @@ impl<C: Core> Elab<C> {
                 let annotate = self.m.n("Lean.Parser.Tactic.withAnnotateState");
                 let case = self.k.tactic_case;
                 let mut gs = vec![g];
-                self.with_ref(&case_ref, |me| me.close_using_or_admit(&mut gs, |me, gs| {
+                self.with_ref(&case_ref, |me| me.close_using_or_admit(&tacs, &mut gs, |me, gs| {
                     me.with_tactic_info(&case_tokens, case, gs, |me, gs| me.with_tactic_info(&by_tk, annotate, gs, |me, gs| me.eval_tactic(&tacs, gs)))
                 }))?;
                 goals.splice(0..1, main);
@@ -2465,7 +2471,7 @@ impl<C: Core> Elab<C> {
     /// `· tacs`: run on the main goal alone, which must be solved.
     /// `closeUsingOrAdmit (evalTactic seq)`.
     fn tac_focus(&mut self, seq: &Syntax, goals: &mut Goals) -> R<()> {
-        self.close_using_or_admit(goals, |me, gs| me.eval_tactic(seq, gs))
+        self.close_using_or_admit(seq, goals, |me, gs| me.eval_tactic(seq, gs))
     }
 
     /// `with_annotate_state token (try (with_reducible rfl))`.

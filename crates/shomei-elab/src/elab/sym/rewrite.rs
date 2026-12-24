@@ -10,7 +10,7 @@ use crate::expr::{E, Expr};
 use crate::meta::discr::{Key, Trie, TrieRead};
 use crate::meta::{R, err};
 use crate::name::Name;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// Lean's `Sym.Simp.Theorem`.
 #[derive(Clone, Debug)]
@@ -28,13 +28,13 @@ pub struct Theorem {
 /// Lean's `Sym.Simp.Theorems`: theorems indexed by their patterns' keys.
 #[derive(Clone, Default)]
 pub struct Theorems {
-    pub thms: Vec<Rc<Theorem>>,
+    pub thms: Vec<Arc<Theorem>>,
     trie: Trie,
 }
 
 impl Theorems {
     /// Lean's `Theorems.insert` with the pattern's keys.
-    pub fn insert(&mut self, keys: &[Key], thm: Rc<Theorem>) {
+    pub fn insert(&mut self, keys: &[Key], thm: Arc<Theorem>) {
         let i = self.thms.len() as u32;
         self.thms.push(thm);
         self.trie.insert(keys, i);
@@ -107,7 +107,7 @@ impl<C: Core> Elab<C> {
                 if !root && (c == s.ns.nat_succ || c == s.ns.hadd) && (self.sym_is_offset_bool(s, e) || self.sym_is_quasi_offset(s, e)) {
                     return Key::Star;
                 }
-                let info: Option<Rc<Vec<ArgInfo>>> = p.fn_info(c).cloned();
+                let info: Option<Arc<Vec<ArgInfo>>> = p.fn_info(c).cloned();
                 for (i, &a) in args.iter().enumerate().rev() {
                     let ignore = info.as_ref().is_some_and(|inf| inf.get(i).is_some_and(|x| x.is_instance || x.is_proof));
                     if ignore {
@@ -294,7 +294,7 @@ impl<C: Core> Elab<C> {
         for &c in cs {
             let t = self.sym_theorem_from_decl(s, c)?;
             let keys = self.sym_pattern_keys(s, &t.pattern);
-            thms.insert(&keys, Rc::new(t));
+            thms.insert(&keys, Arc::new(t));
         }
         Ok(thms)
     }

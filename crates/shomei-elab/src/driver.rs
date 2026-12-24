@@ -13,7 +13,6 @@ use crate::modules::Modules;
 use crate::name::Name;
 use crate::parse::stx::Stx;
 use shomei_store::env::{Access, Env as StoreEnv, View};
-use std::rc::Rc;
 use std::sync::Arc;
 
 /// An import of a file: the module, whether it is `public`, `import all`, `meta`.
@@ -35,7 +34,7 @@ pub struct Stated {
 }
 
 /// The view of syntax a command is elaborated with: the reader's.
-pub type Syntax = Option<Rc<dyn crate::elab::lean_meta::SyntaxView>>;
+pub type Syntax = Option<Arc<dyn crate::elab::lean_meta::SyntaxView>>;
 
 /// The records of the host tool's `elab-meta` in `bytes` (one module's file).
 pub fn read_records(names: &mut crate::name::Names, bytes: &[u8]) -> Result<Vec<crate::record::Record>, String> {
@@ -80,7 +79,7 @@ pub struct Saved {
 /// The elaborator of one file.
 pub struct FileElab {
     e: Elab<Meta>,
-    src: Rc<str>,
+    src: Arc<str>,
     /// What the whole file is elaborated under that is not supported (an option of the project that the engine
     /// has no setting for): said of every command.
     always: Vec<String>,
@@ -167,7 +166,7 @@ impl FileElab {
         let mut e = Elab::new(m);
         e.project_options = options.to_vec();
         e.new_file(name, is_module);
-        let src: Rc<str> = src.into();
+        let src: Arc<str> = src.into();
         e.file_text = src.clone();
         e.file_lines = std::iter::once(0).chain(src.match_indices('\n').map(|(i, _)| i as u32 + 1)).collect();
         crate::elab::lean_meta::set_file_source(src.clone());
@@ -282,6 +281,17 @@ impl FileElab {
         (stated, Outcome { consts: made, errors, unsupported })
     }
 
+    /// Take the proofs of theorems apart from here on: the parts `share` gives this elaborator are theorems of their
+    /// own, the others are left as axioms of their names.
+    pub fn take_apart(&mut self, share: crate::elab::sub_proof::Share, least: usize, split: usize) {
+        self.e.sub_proofs = Some(Box::new(crate::elab::sub_proof::SubProofs::new(share, least, split)));
+    }
+
+    /// The parts met since the last call.
+    pub fn take_parts(&mut self) -> Vec<crate::elab::sub_proof::Part> {
+        self.e.sub_proofs.as_mut().map(|s| std::mem::take(&mut s.parts)).unwrap_or_default()
+    }
+
     /// Take up what the host made of the command `stx`: its constants, each shown to importers as given, and the
     /// records of what else the environment holds about them.
     pub fn adopt(&mut self, stx: &Stx, consts: Vec<(Const, crate::modules::Exported)>, records: &[crate::record::Record]) -> Result<(), String> {
@@ -328,7 +338,7 @@ impl FileElab {
     /// Finish the macros a command of the file defines ([`crate::front::Command::defined`]): the identifiers of
     /// their templates are resolved in the scope of the command, with the file's declarations so far.  The macros
     /// as finished, for the file's interface.
-    pub fn finish_macros(&mut self, defs: &[Rc<crate::front::macros::MacroDef>]) -> Vec<crate::front::macros::MacroDef> {
+    pub fn finish_macros(&mut self, defs: &[Arc<crate::front::macros::MacroDef>]) -> Vec<crate::front::macros::MacroDef> {
         self.e.finish_macros(defs)
     }
 
@@ -742,3 +752,11 @@ impl FileElab {
         &self.e.m.st.names
     }
 }
+
+/// What the elaborators of a file share, whatever thread they run on: what was read of it, and what the environment
+/// holds beside its constants.
+const _: () = {
+    const fn shared<T: Send + Sync>() {}
+    shared::<crate::front::ParsedFile>();
+    shared::<Info>();
+};

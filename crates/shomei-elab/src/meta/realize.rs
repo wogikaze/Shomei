@@ -107,7 +107,7 @@ pub struct Environment {
     opts: Opts,
     active: Vec<Name>,
     unification_hint_scope: UnificationHintScopes,
-    hint_overlay: Option<std::rc::Rc<super::unification_hint::Overlay>>,
+    hint_overlay: Option<std::sync::Arc<super::unification_hint::Overlay>>,
     local_instances: Vec<(Name, crate::record::InstancePriority)>,
     erased: Vec<Name>,
 }
@@ -119,10 +119,10 @@ pub struct Checkpoint {
     revision: usize,
     generation: u64,
     entries_version: u64,
-    tables: std::rc::Rc<Tables>,
+    tables: std::sync::Arc<Tables>,
     active: Vec<Name>,
     unification_hint_scope: UnificationHintScopes,
-    hint_overlay: Option<std::rc::Rc<super::unification_hint::Overlay>>,
+    hint_overlay: Option<std::sync::Arc<super::unification_hint::Overlay>>,
     instances: Vec<(Name, crate::record::InstancePriority)>,
     erased: Vec<Name>,
     pending: crate::shared::Shared<Vec<Name>>,
@@ -210,7 +210,7 @@ impl Meta {
         let tables = match &*memo {
             Some((k, tables)) if *k == key => tables.clone(),
             _ => {
-                let tables = std::rc::Rc::new(Tables {
+                let tables = std::sync::Arc::new(Tables {
                     info: self.info.clone(), modules: self.modules.clone(), wf: self.env.wf.clone(),
                     structural: self.env.structural.clone(), trie: self.inst_trie.clone(), local: self.local.environment(),
                     xcache: self.xcache.environment(), xcands: self.xcands.environment(self.info.instances.len()),
@@ -286,7 +286,7 @@ impl Meta {
             && self.info.red.version() == saved.tables.info.red.version()
             && self.info.unification_hints.version() == saved.tables.info.unification_hints.version()
             && self.unification_hint_scope == saved.unification_hint_scope
-            && self.hint_overlay.as_ref().map(std::rc::Rc::as_ptr) == saved.hint_overlay.as_ref().map(std::rc::Rc::as_ptr);
+            && self.hint_overlay.as_ref().map(std::sync::Arc::as_ptr) == saved.hint_overlay.as_ref().map(std::sync::Arc::as_ptr);
         self.env.select(saved.revision);
         self.exporting = saved.exporting;
         self.env.wf = saved.tables.wf.clone();
@@ -546,13 +546,13 @@ mod tests {
         let mut m = Meta::new(Store::empty(), Env::empty(), Info::default());
         let a = m.environment_checkpoint();
         let b = m.environment_checkpoint();
-        assert!(std::rc::Rc::ptr_eq(&a.tables, &b.tables));
+        assert!(std::sync::Arc::ptr_eq(&a.tables, &b.tables));
         m.entries_changed();
         let c = m.environment_checkpoint();
-        assert!(!std::rc::Rc::ptr_eq(&b.tables, &c.tables));
+        assert!(!std::sync::Arc::ptr_eq(&b.tables, &c.tables));
         crate::core::Core::info_mut(&mut m);
         let d = m.environment_checkpoint();
-        assert!(!std::rc::Rc::ptr_eq(&c.tables, &d.tables));
+        assert!(!std::sync::Arc::ptr_eq(&c.tables, &d.tables));
     }
 
     #[test]

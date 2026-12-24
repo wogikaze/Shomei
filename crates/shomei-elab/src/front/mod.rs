@@ -41,7 +41,6 @@ use crate::parse::stx::{Info, Stx};
 use macros::{MacroDef, Macros, Scopes};
 use rustc_hash::{FxHashMap, FxHashSet};
 use shomei_store::env::{Env as StoreEnv, ImportOf, View, fact};
-use std::rc::Rc;
 use std::sync::Arc;
 
 /// Why a command, or a file, is not Shomei's to elaborate.
@@ -82,10 +81,10 @@ pub struct Command {
     pub syntax: macros::Snapshot,
     /// The macros the command defines, as read: the identifiers of their templates are resolved against the
     /// environment the reader has, which holds none of the file's own declarations.
-    pub defined: Vec<Rc<macros::MacroDef>>,
+    pub defined: Vec<Arc<macros::MacroDef>>,
     /// What is open after the command, as the reader took the `open`s so far (from the text alone): the
     /// elaborator, which knows every namespace, says whether it took them the same way.
-    pub opens: Rc<Vec<OpenDecl>>,
+    pub opens: Arc<Vec<OpenDecl>>,
 }
 
 /// What a file gives its importers to parse with.
@@ -306,7 +305,7 @@ struct Frame {
     /// section's name, or nothing.
     header: Name,
     ns: Name,
-    opens: Rc<Vec<OpenDecl>>,
+    opens: Arc<Vec<OpenDecl>>,
     /// The `hygiene` option.
     hygiene: bool,
     /// Inside a `public section`.
@@ -329,7 +328,7 @@ pub struct FileState<'a> {
     /// The module's index, when the file is the source of a module of the
     /// environment (a dependency).
     own: Option<u32>,
-    text: Rc<str>,
+    text: Arc<str>,
     k: &'a Kinds,
     frames: Vec<Frame>,
     /// The namespaces the file has registered.
@@ -343,7 +342,7 @@ pub struct FileState<'a> {
     /// record, not from the command.
     suppress: bool,
     /// The macros the command being read has defined so far.
-    defined: Vec<Rc<MacroDef>>,
+    defined: Vec<Arc<MacroDef>>,
     notes: Vec<Note>,
     interface: Interface,
     /// The parser declarations the file made, to forget after it.
@@ -391,7 +390,7 @@ impl crate::parse::parsers::Host for FileState<'_> {
         // The name of a parser, as a quotation gives it (`` `(p| …) ``).
         let mut opens: Vec<OpenDecl> = self.frame().opens.to_vec();
         opens.extend(opened.iter().map(|&ns| OpenDecl::Simple(ns, Vec::new())));
-        self.resolve_parser_with(id, Rc::new(opens))
+        self.resolve_parser_with(id, Arc::new(opens))
     }
     fn runs_lean(&self) -> bool {
         false
@@ -425,7 +424,7 @@ impl crate::parse::parsers::Host for FileState<'_> {
 /// What name resolution reads, for a file being read.
 struct FileNames<'a, 'b> {
     fs: &'a mut FileState<'b>,
-    opens: Rc<Vec<OpenDecl>>,
+    opens: Arc<Vec<OpenDecl>>,
     /// Whether the declarations the environment holds of the file's own
     /// module count ([`FileState::own`]).
     with_own: bool,
@@ -461,7 +460,7 @@ impl crate::elab::resolve::GlobalNames for FileNames<'_, '_> {
     fn private_modules(&self) -> Vec<Name> {
         vec![self.fs.module]
     }
-    fn open_decls(&self) -> Rc<Vec<OpenDecl>> {
+    fn open_decls(&self) -> Arc<Vec<OpenDecl>> {
         self.opens.clone()
     }
 }
@@ -479,7 +478,7 @@ impl<'a> FileState<'a> {
         self.st.names.display(n)
     }
 
-    fn resolve_with(&mut self, id: Name, opens: Rc<Vec<OpenDecl>>) -> Vec<(Name, Vec<Name>)> {
+    fn resolve_with(&mut self, id: Name, opens: Arc<Vec<OpenDecl>>) -> Vec<(Name, Vec<Name>)> {
         let ns = self.frame().ns;
         crate::elab::resolve::resolve_global_name(&mut FileNames { fs: self, opens, with_own: false }, ns, id)
     }
@@ -487,7 +486,7 @@ impl<'a> FileState<'a> {
     /// What an identifier of a quotation resolves to where it is written.  In the source of a module of the
     /// environment, the module's own declarations are in scope like the imported ones: the environment has them
     /// (all of them: also the ones the module declares after this place).
-    fn resolve_quoted(&mut self, id: Name, opens: Rc<Vec<OpenDecl>>) -> Vec<(Name, Vec<Name>)> {
+    fn resolve_quoted(&mut self, id: Name, opens: Arc<Vec<OpenDecl>>) -> Vec<(Name, Vec<Name>)> {
         let ns = self.frame().ns;
         let with_own = self.own.is_some();
         crate::elab::resolve::resolve_global_name(&mut FileNames { fs: self, opens, with_own }, ns, id)
@@ -508,7 +507,7 @@ impl<'a> FileState<'a> {
         self.resolve_parser_with(id, opens)
     }
 
-    fn resolve_parser_with(&mut self, id: Name, opens: Rc<Vec<OpenDecl>>) -> Vec<(Name, Vec<Name>)> {
+    fn resolve_parser_with(&mut self, id: Name, opens: Arc<Vec<OpenDecl>>) -> Vec<(Name, Vec<Name>)> {
         let found = self.resolve_with(id, opens.clone());
         if !found.is_empty() || self.own.is_none() {
             return found;
@@ -616,7 +615,7 @@ pub struct Session {
     ps: Parsers,
     k: Kinds,
     /// What the modules read so far give their importers, by module.
-    interfaces: FxHashMap<String, Rc<Interface>>,
+    interfaces: FxHashMap<String, Arc<Interface>>,
     /// The parser declarations that could not be read, with why.
     failures: Vec<(String, String)>,
 }
@@ -697,7 +696,7 @@ impl Session {
             self.export
                 .add(name.to_string(), Module { imports: interface.imports.clone(), entries: interface.entries.clone() });
         }
-        self.interfaces.insert(name.to_string(), Rc::new(interface));
+        self.interfaces.insert(name.to_string(), Arc::new(interface));
     }
 
     /// The macros that the modules `modules`, read before and given in
@@ -784,7 +783,7 @@ impl Session {
     fn read_once(&mut self, module: &str, text: &str, plan: &Plan) -> ParsedFile {
         let Session { store, st, full, export, ps, k, interfaces, failures } = self;
         let module_name = st.names.of(module);
-        let text: Rc<str> = text.into();
+        let text: Arc<str> = text.into();
         // The header, read with the builtin state alone.
         let (fe, header) = {
             let mut tables = PlainStore { st, env: full, ns: &TopScope };
@@ -834,7 +833,7 @@ impl Session {
                 View::empty(store.module_count())
             }
         };
-        let root = Frame { header: Name::ANON, ns: Name::ANON, opens: Rc::new(Vec::new()), hygiene: true, public: false };
+        let root = Frame { header: Name::ANON, ns: Name::ANON, opens: Arc::new(Vec::new()), hygiene: true, public: false };
         let mut reading = Reading {
             fs: FileState {
                 st,
@@ -948,7 +947,7 @@ impl Reading<'_, '_> {
     fn import_interfaces(
         &mut self,
         export: &Export,
-        interfaces: &FxHashMap<String, Rc<Interface>>,
+        interfaces: &FxHashMap<String, Arc<Interface>>,
         imports: &[Import],
         is_module: bool,
     ) {
@@ -1250,7 +1249,7 @@ impl Reading<'_, '_> {
         if kind == k.open_simple {
             for id in Self::arg(o, 0).args() {
                 for ns in self.fs.namespaces_of(id) {
-                    Rc::make_mut(&mut self.fs.frame_mut().opens).push(OpenDecl::Simple(ns, Vec::new()));
+                    Arc::make_mut(&mut self.fs.frame_mut().opens).push(OpenDecl::Simple(ns, Vec::new()));
                     self.activate(ns);
                 }
             }
@@ -1271,13 +1270,13 @@ impl Reading<'_, '_> {
                     .find(|&c| self.fs.env.contains(c))
                     .or_else(|| nss.first().map(|&ns| self.fs.st.names.append(ns, x)));
                 if let Some(full) = full {
-                    Rc::make_mut(&mut self.fs.frame_mut().opens).push(OpenDecl::Explicit(x, full));
+                    Arc::make_mut(&mut self.fs.frame_mut().opens).push(OpenDecl::Explicit(x, full));
                 }
             }
         } else if kind == k.open_hiding {
             let Some(&ns) = self.fs.namespaces_of(&Self::arg(o, 0)).first() else { return };
             let hidden: Vec<Name> = Self::arg(o, 2).args().iter().filter_map(Self::ident).collect();
-            Rc::make_mut(&mut self.fs.frame_mut().opens).push(OpenDecl::Simple(ns, hidden));
+            Arc::make_mut(&mut self.fs.frame_mut().opens).push(OpenDecl::Simple(ns, hidden));
             self.activate(ns);
         } else if kind == k.open_renaming {
             let Some(&ns) = self.fs.namespaces_of(&Self::arg(o, 0)).first() else { return };
@@ -1287,7 +1286,7 @@ impl Reading<'_, '_> {
                 }
                 let (Some(from), Some(to)) = (Self::ident(&Self::arg(item, 0)), Self::ident(&Self::arg(item, 2))) else { continue };
                 let full = self.fs.st.names.append(ns, from);
-                Rc::make_mut(&mut self.fs.frame_mut().opens).push(OpenDecl::Explicit(to, full));
+                Arc::make_mut(&mut self.fs.frame_mut().opens).push(OpenDecl::Explicit(to, full));
             }
         }
     }

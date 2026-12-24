@@ -262,7 +262,7 @@ struct ConstantRevision {
 pub(crate) struct Walk {
     from: usize,
     to: usize,
-    steps: std::rc::Rc<[(Name, u32, u32)]>,
+    steps: std::sync::Arc<[(Name, u32, u32)]>,
 }
 
 fn constant_depth(revisions: &[ConstantRevision], revision: usize) -> usize {

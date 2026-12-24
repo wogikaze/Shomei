@@ -140,7 +140,7 @@ pub struct RedScopeEvent {
     pub change: RedScopeChange,
 }
 
-pub type RedScope = std::rc::Rc<Vec<RedScopeEvent>>;
+pub type RedScope = std::sync::Arc<Vec<RedScopeEvent>>;
 
 /// A persistent entry in `reducibilityExtraExt`.
 #[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
@@ -162,7 +162,7 @@ pub struct Reducibility {
     #[serde(skip)]
     overrides: SharedMap<Name, Red>,
     #[serde(skip, default = "red_memo")]
-    memo: std::cell::OnceCell<Box<[std::cell::Cell<Option<(Name, Red)>>; 1024]>>,
+    memo: RedMemo,
     /// Equal versions are the same statuses: every change, and every copy read back, takes a version never used
     /// before, and a clone keeps it. What was computed from the statuses holds while the version is unchanged.
     #[serde(skip, default = "red_version")]
@@ -174,8 +174,22 @@ fn red_version() -> u64 {
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
-fn red_memo() -> std::cell::OnceCell<Box<[std::cell::Cell<Option<(Name, Red)>>; 1024]>> {
-    std::cell::OnceCell::new()
+/// The statuses looked up last, by slot: a name with its status after it ([`RedMemo`]'s words), zero for none.
+type RedMemo = std::sync::OnceLock<Box<[std::sync::atomic::AtomicU64; 1024]>>;
+
+fn red_memo() -> RedMemo {
+    RedMemo::new()
+}
+
+/// A name and its status as a word of the memo.
+fn red_word(n: Name, r: Red) -> u64 {
+    u64::from(n.0) << 32 | r as u64 + 1
+}
+
+/// The status of a word of the memo when it is of the name `n`.
+fn red_of_word(word: u64, n: Name) -> Option<Red> {
+    const ALL: [Red; 5] = [Red::Reducible, Red::Semireducible, Red::Irreducible, Red::ImplicitReducible, Red::InstanceReducible];
+    ((word >> 32) as u32 == n.0).then(|| ALL.get((word as u32).wrapping_sub(1) as usize).copied()).flatten()
 }
 
 impl Default for Reducibility {
@@ -224,7 +238,7 @@ impl Reducibility {
 
     /// Install the local state of `reducibilityExtraExt` in the current lexical scope.
     pub(crate) fn set_scope(&mut self, scope: &RedScope) -> bool {
-        if std::rc::Rc::ptr_eq(&self.scope, scope) {
+        if std::sync::Arc::ptr_eq(&self.scope, scope) {
             return false;
         }
         self.scope.clone_from(scope);
@@ -288,14 +302,15 @@ impl Reducibility {
     #[inline(always)]
     fn slot(n: Name) -> usize { (n.0.wrapping_mul(0x9e37_79b9) >> 22) as usize }
     fn lookup(&self, n: Name) -> Red {
-        let table = self.memo.get_or_init(|| vec![std::cell::Cell::new(None); 1024].into_boxed_slice().try_into().unwrap());
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        let table = self.memo.get_or_init(|| Box::new([const { AtomicU64::new(0) }; 1024]));
         let memo = &table[Self::slot(n)];
-        if let Some((key, value)) = memo.get() && key == n { return value; }
+        if let Some(value) = red_of_word(memo.load(Relaxed), n) { return value; }
         let value = if !self.overrides.is_empty() { self.overrides.get(&n) } else { None }
             .or_else(|| self.get(&n))
             .copied()
             .unwrap_or(Red::Semireducible);
-        memo.set(Some((n, value)));
+        memo.store(red_word(n, value), Relaxed);
         value
     }
     #[inline]
@@ -304,14 +319,14 @@ impl Reducibility {
         self.imported.lookup_visible(n, &self.sources)
     }
     pub fn insert(&mut self, n: Name, value: Red) -> Option<Red> {
-        if let Some(m) = self.memo.get() { m[Self::slot(n)].set(None); }
+        if let Some(m) = self.memo.get() { m[Self::slot(n)].store(0, std::sync::atomic::Ordering::Relaxed); }
         let old = self.get(&n).copied();
         self.entries.insert(n, Some(value));
         if old != Some(value) { self.changed(); }
         old
     }
     pub fn remove(&mut self, n: &Name) -> Option<Red> {
-        if let Some(m) = self.memo.get() { m[Self::slot(*n)].set(None); }
+        if let Some(m) = self.memo.get() { m[Self::slot(*n)].store(0, std::sync::atomic::Ordering::Relaxed); }
         let old = self.get(n).copied();
         if self.imported.contains_key(n) { self.entries.insert(*n, None); }
         else { self.entries.remove(n); }
@@ -365,7 +380,7 @@ pub struct InstEntry {
     pub name: Name,
     pub class: Name,
     pub prio: crate::record::InstancePriority,
-    pub synth_order: std::rc::Rc<Vec<u32>>,
+    pub synth_order: std::sync::Arc<Vec<u32>>,
     pub scope: Option<Name>,
     /// The module that added it ([`ALWAYS`] for none).
     pub module: u32,
@@ -376,14 +391,14 @@ pub struct InstEntry {
 pub(crate) struct InstanceView {
     id: u64,
     len: usize,
-    bits: std::rc::Rc<Vec<u64>>,
+    bits: std::sync::Arc<Vec<u64>>,
 }
 
 impl InstanceView {
     fn new(len: usize, bits: Vec<u64>) -> Self {
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Self { id, len, bits: std::rc::Rc::new(bits) }
+        Self { id, len, bits: std::sync::Arc::new(bits) }
     }
     fn contains(&self, index: u32) -> bool {
         let i = index as usize;
@@ -396,7 +411,7 @@ pub enum InstanceScopeAction {
     Open(Name),
     Local(Name, crate::record::InstancePriority),
     Erase(Name),
-    View(std::rc::Rc<InstanceViewChange>),
+    View(std::sync::Arc<InstanceViewChange>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -421,7 +436,7 @@ pub struct InstanceScopeEvent {
     pub action: InstanceScopeAction,
 }
 
-pub type InstanceScope = std::rc::Rc<Vec<InstanceScopeEvent>>;
+pub type InstanceScope = std::sync::Arc<Vec<InstanceScopeEvent>>;
 
 /// The module of entries every declaration sees (Lean's builtin ones).
 pub const ALWAYS: u32 = u32::MAX;
@@ -841,8 +856,8 @@ struct SimpEntry {
     from: (crate::shared::Identity<FxHashMap<Name, crate::shared::Shared<SimpSet>>>,
         crate::shared::Identity<FxHashMap<num_bigint::BigUint, u32>>, crate::shared::Identity<SimpSets>,
         InfoNameSetIdentity, InfoNameSetIdentity),
-    records: std::rc::Rc<[crate::record::Record]>,
-    defeq_tags: std::rc::Rc<[(bool, Name)]>,
+    records: std::sync::Arc<[crate::record::Record]>,
+    defeq_tags: std::sync::Arc<[(bool, Name)]>,
     to: (crate::shared::Shared<FxHashMap<Name, crate::shared::Shared<SimpSet>>>,
         crate::shared::Shared<FxHashMap<num_bigint::BigUint, u32>>,
         InfoNameSet, InfoNameSet),
@@ -1907,10 +1922,10 @@ pub struct UnificationHintScope {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UnificationHintAction {
     Open(Name),
-    View(std::rc::Rc<UnificationHintView>),
+    View(std::sync::Arc<UnificationHintView>),
 }
 
-pub type UnificationHintScopes = std::rc::Rc<Vec<UnificationHintScope>>;
+pub type UnificationHintScopes = std::sync::Arc<Vec<UnificationHintScope>>;
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct UnificationHints {
@@ -1978,7 +1993,7 @@ pub struct Info {
     /// an entry adding the same theorems to the same sets takes the sets the first one made. The kept entries keep
     /// the sets they made alive, and the module's own change to its sets drops them: they share the sets the entry
     /// left alone, which the change would copy.
-    simp_entries: std::rc::Rc<std::cell::RefCell<SimpEntries>>,
+    simp_entries: std::sync::Arc<std::sync::Mutex<SimpEntries>>,
     /// Simp entries added in the zygote while an asynchronous `simp-restage` helper child is writing `simp-N.bin`.
     pub(crate) simp_restage_delta: Option<Vec<SimpDelta>>,
     /// Unscoped instance entries added in the zygote while an asynchronous `inst-restage` helper child is writing `inst-N.bin`.
@@ -2017,7 +2032,7 @@ pub struct Info {
     /// The instances the current view sees.
     pub(crate) inst_view: InstanceView,
     /// Which of the first `inst_private.0` instances have a private name.
-    inst_private: (usize, std::rc::Rc<Vec<u64>>),
+    inst_private: (usize, std::sync::Arc<Vec<u64>>),
     /// Visible registrations in each namespace, in the order the import view added them.
     pub(crate) scoped_instances: SharedMap<Name, im::Vector<u32>>,
     /// Lean's `defaultInstanceExtension`: each class's default instances with their priorities and modules, in load
@@ -2528,7 +2543,7 @@ impl Info {
         let n = self.instances.len();
         let (known, private) = &mut self.inst_private;
         if *known < n {
-            let bits = std::rc::Rc::make_mut(private);
+            let bits = std::sync::Arc::make_mut(private);
             bits.resize(n.div_ceil(64), 0);
             for i in *known..n {
                 if names.is_private(self.instances.at(i).name) { bits[i / 64] |= 1 << (i % 64); }
@@ -2897,7 +2912,7 @@ impl Info {
         let n = self.instances.len();
         let (known, private) = &mut self.inst_private;
         if *known < n {
-            let bits = std::rc::Rc::make_mut(private);
+            let bits = std::sync::Arc::make_mut(private);
             bits.resize(n.div_ceil(64), 0);
             for i in *known..n {
                 if names.is_private(self.instances.at(i).name) { bits[i / 64] |= 1 << (i % 64); }
@@ -3124,7 +3139,7 @@ impl Info {
         let n = self.instances.len();
         let (known, private) = &mut self.inst_private;
         if *known < n {
-            let bits = std::rc::Rc::make_mut(private);
+            let bits = std::sync::Arc::make_mut(private);
             bits.resize(n.div_ceil(64), 0);
             for (i, e) in self.instances.iter().enumerate().skip(*known) {
                 if names.is_private(e.name) { bits[i / 64] |= 1 << (i % 64); }
@@ -3167,13 +3182,13 @@ mod tests {
         let (n, ns) = (Name(1), Name(2));
         red.insert(n, Red::Irreducible);
         let open = RedScopeEvent { after: 0, change: RedScopeChange::Open(ns) };
-        red.set_scope(&std::rc::Rc::new(vec![open.clone()]));
+        red.set_scope(&std::sync::Arc::new(vec![open.clone()]));
         assert_eq!(red.lookup(n), Red::Irreducible);
         red.add_extra(Some(ns), n, Red::Semireducible);
         assert_eq!(red.lookup(n), Red::Semireducible);
 
         let local = RedScopeEvent { after: 1, change: RedScopeChange::Local(n, Red::Reducible) };
-        let section = std::rc::Rc::new(vec![open, local]);
+        let section = std::sync::Arc::new(vec![open, local]);
         red.set_scope(&section);
         assert_eq!(red.lookup(n), Red::Reducible);
         red.insert(n, Red::ImplicitReducible);
@@ -3183,7 +3198,7 @@ mod tests {
         red.set_scope(&Default::default());
         assert_eq!(red.lookup(n), Red::ImplicitReducible);
         let open_again = RedScopeEvent { after: 2, change: RedScopeChange::Open(ns) };
-        red.set_scope(&std::rc::Rc::new(vec![open_again]));
+        red.set_scope(&std::sync::Arc::new(vec![open_again]));
         assert_eq!(red.lookup(n), Red::Semireducible);
         red.set_scope(&Default::default());
         assert_eq!(red.lookup(n), Red::ImplicitReducible);

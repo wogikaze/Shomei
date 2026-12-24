@@ -135,7 +135,7 @@ pub enum KVal {
     Nat(BigUint),
     Int(num_bigint::BigInt),
     /// Syntax: only terms the elaborator makes for itself carry it (a pattern's reference), never a declaration's.
-    Syntax(std::rc::Rc<syntax_value::SyntaxValue>),
+    Syntax(std::sync::Arc<syntax_value::SyntaxValue>),
 }
 
 /// The view of a term.

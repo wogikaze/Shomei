@@ -446,7 +446,7 @@ impl super::Meta {
         let data = super::msg_data::MsgData::Compose(parts);
         let mut text = String::new();
         data.render(&mut |e| crate::pp::pp(&*self, e, 8), &self.st, &mut text);
-        let msg = super::Msg::Data { data: std::rc::Rc::new(data), context: Vec::new() };
+        let msg = super::Msg::Data { data: std::sync::Arc::new(data), context: Vec::new() };
         let ctx = DiagnosticReader::capture(self);
         let data = crate::elab::lean_meta::StructuredMessage::native(ctx, msg);
         super::ErrMsg::from(text).with_structure(data)

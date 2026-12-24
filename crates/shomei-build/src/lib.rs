@@ -10,6 +10,7 @@ pub mod mutation;
 pub mod kernel;
 pub mod measure;
 pub mod pack_build;
+pub mod parts;
 pub mod project;
 pub mod elab_data;
 pub mod read;

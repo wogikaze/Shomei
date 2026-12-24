@@ -6,7 +6,7 @@ use num_bigint::BigInt;
 use num_integer::Integer;
 use num_traits::{One, Signed, Zero};
 use std::cmp::Ordering;
-use std::rc::Rc;
+use std::sync::Arc;
 
 pub(in crate::elab) type Var = u32;
 
@@ -17,11 +17,11 @@ pub(in crate::elab) enum RE {
     NatCast(BigInt),
     IntCast(BigInt),
     Var(Var),
-    Neg(Rc<RE>),
-    Add(Rc<RE>, Rc<RE>),
-    Sub(Rc<RE>, Rc<RE>),
-    Mul(Rc<RE>, Rc<RE>),
-    Pow(Rc<RE>, u32),
+    Neg(Arc<RE>),
+    Add(Arc<RE>, Arc<RE>),
+    Sub(Arc<RE>, Arc<RE>),
+    Mul(Arc<RE>, Arc<RE>),
+    Pow(Arc<RE>, u32),
 }
 
 /// `Mon`: the powers (a variable, its exponent), by variable when multiplication commutes.
@@ -50,10 +50,10 @@ impl RE {
         RE::Num(k.into())
     }
     pub fn sub(a: &RE, b: &RE) -> RE {
-        RE::Sub(Rc::new(a.clone()), Rc::new(b.clone()))
+        RE::Sub(Arc::new(a.clone()), Arc::new(b.clone()))
     }
     pub fn add(a: RE, b: RE) -> RE {
-        RE::Add(Rc::new(a), Rc::new(b))
+        RE::Add(Arc::new(a), Arc::new(b))
     }
     pub fn vars(&self, f: &mut dyn FnMut(Var)) {
         match self {
@@ -220,9 +220,9 @@ impl Mon {
     }
     /// `Mon.toExpr`.
     pub fn to_re(&self) -> RE {
-        let pw = |p: &(Var, u32)| if p.1 == 1 { RE::Var(p.0) } else { RE::Pow(Rc::new(RE::Var(p.0)), p.1) };
+        let pw = |p: &(Var, u32)| if p.1 == 1 { RE::Var(p.0) } else { RE::Pow(Arc::new(RE::Var(p.0)), p.1) };
         let Some((p, rest)) = self.0.split_first() else { return RE::num(1) };
-        rest.iter().fold(pw(p), |acc, p| RE::Mul(Rc::new(acc), Rc::new(pw(p))))
+        rest.iter().fold(pw(p), |acc, p| RE::Mul(Arc::new(acc), Arc::new(pw(p))))
     }
 }
 
@@ -449,7 +449,7 @@ impl Poly {
     }
     /// `Poly.toExpr`.
     pub fn to_re(&self) -> RE {
-        let term = |t: &(BigInt, Mon)| if t.0.is_one() { t.1.to_re() } else { RE::Mul(Rc::new(RE::Num(t.0.clone())), Rc::new(t.1.to_re())) };
+        let term = |t: &(BigInt, Mon)| if t.0.is_one() { t.1.to_re() } else { RE::Mul(Arc::new(RE::Num(t.0.clone())), Arc::new(t.1.to_re())) };
         let Some((t, rest)) = self.terms.split_first() else { return RE::Num(self.k.clone()) };
         let r = rest.iter().fold(term(t), |acc, t| RE::add(acc, term(t)));
         if self.k.is_zero() { r } else { RE::add(r, RE::Num(self.k.clone())) }
@@ -598,7 +598,7 @@ mod tests {
     fn a_square_is_expanded() {
         let cx = PolyCx { char_: None, semiring: false, commutative: true, exp: 8 };
         let (x, y) = (RE::Var(0), RE::Var(1));
-        let e = RE::Pow(Rc::new(RE::add(x.clone(), y.clone())), 2);
+        let e = RE::Pow(Arc::new(RE::add(x.clone(), y.clone())), 2);
         let p = cx.of_re(&e).unwrap();
         let ks: Vec<BigInt> = p.terms.iter().map(|t| t.0.clone()).collect();
         assert_eq!(ks, [1, 2, 1].map(BigInt::from));

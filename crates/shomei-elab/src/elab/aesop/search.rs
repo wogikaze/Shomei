@@ -15,7 +15,7 @@ use crate::meta::{R, err};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Ordering;
 use std::collections::VecDeque;
-use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq)]
 enum State {
@@ -44,7 +44,7 @@ struct Goal<P> {
     normal: Normal<P>,
     mvars: Vec<u32>,
     forward: ForwardState,
-    matches: Vec<Rc<FMatch>>,
+    matches: Vec<Arc<FMatch>>,
     prob: f64,
     added: usize,
     /// 0 when it was not expanded yet.
@@ -85,14 +85,14 @@ struct Cluster {
 /// A rule selected for a goal, with the hypotheses it was found by.
 #[derive(Clone)]
 struct Selected {
-    rule: Rc<Rule>,
+    rule: Arc<Rule>,
     hyps: Vec<u32>,
 }
 
 /// `UnsafeQueueEntry`.
 enum Queued<P> {
     Rule(Selected),
-    Postponed(Rc<Rule>, Vec<Application<P>>),
+    Postponed(Arc<Rule>, Vec<Application<P>>),
 }
 
 /// `postponedSafeRuleSuccessProbability`.
@@ -398,7 +398,7 @@ enum Step {
 /// The state of `NormM`.
 struct NormState {
     forward: ForwardState,
-    matches: Vec<Rc<FMatch>>,
+    matches: Vec<Arc<FMatch>>,
 }
 
 /// What `copyExprMVar` takes over.
@@ -633,7 +633,7 @@ impl<C: Core> Elab<C> {
     fn first_safe_rule(&mut self, call: &Call, t: &mut Tree<C::Point>, g: usize) -> R<Option<Vec<Queued<C::Point>>>> {
         self.update_forward(call, t, g, Phase::Safe)?;
         let rules = if g == 0 {
-            vec![Selected { rule: Rc::new(self.preprocess_rule()), hyps: Vec::new() }]
+            vec![Selected { rule: Arc::new(self.preprocess_rule()), hyps: Vec::new() }]
         } else {
             let goal = self.go_normal(t, g)?;
             self.applicable(call.set, &t.goals[g].matches, goal, Phase::Safe)?
@@ -699,7 +699,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `applicable…Rules` of the rule set, by priority and name.
-    fn applicable(&mut self, set: &RuleSet, matches: &[Rc<FMatch>], g: u32, phase: Phase) -> R<Vec<Selected>> {
+    fn applicable(&mut self, set: &RuleSet, matches: &[Arc<FMatch>], g: u32, phase: Phase) -> R<Vec<Selected>> {
         self.enter_goal(g);
         let index = &set.index[phase as usize];
         let mut found: Vec<(usize, Vec<u32>)> = Vec::new();
@@ -736,7 +736,7 @@ impl<C: Core> Elab<C> {
             add(i, None);
         }
         let mut out: Vec<Selected> = found.into_iter().map(|(i, hyps)| Selected { rule: set.rules[i].clone(), hyps }).collect();
-        let mut groups: Vec<Vec<Rc<FMatch>>> = Vec::new();
+        let mut groups: Vec<Vec<Arc<FMatch>>> = Vec::new();
         for m in matches.iter().filter(|m| m.rule.name.phase == phase) {
             match groups.iter_mut().find(|g| g[0].rule.name == m.rule.name) {
                 Some(group) => group.push(m.clone()),
@@ -746,7 +746,7 @@ impl<C: Core> Elab<C> {
         for group in groups {
             let of = &group[0].rule;
             let rule = Rule { name: of.name.clone(), prio: of.prio, tac: Tac::Matches(group) };
-            out.push(Selected { rule: Rc::new(rule), hyps: Vec::new() });
+            out.push(Selected { rule: Arc::new(rule), hyps: Vec::new() });
         }
         out.sort_by(|a, b| self.compare_rules((&a.rule.prio, &a.rule.name), (&b.rule.prio, &b.rule.name)));
         Ok(out)
@@ -782,7 +782,7 @@ impl<C: Core> Elab<C> {
         let r = t.rapps.len();
         let depth = t.goals[parent].depth + 1;
         let old = t.goals[parent].current();
-        let consumed: &[Rc<FMatch>] = if let Tac::Matches(ms) = &rule.tac { ms } else { &[] };
+        let consumed: &[Arc<FMatch>] = if let Tac::Matches(ms) = &rule.tac { ms } else { &[] };
         let mut subgoal_mvars = FxHashSet::default();
         for s in &app.goals {
             subgoal_mvars.extend(self.goal_mvars(s.g));
@@ -857,7 +857,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `diffGoals` and `applyGoalDiff`: the forward state and the matches in the goal `s` that comes of `old`.
-    fn forward_diff(&mut self, set: &RuleSet, state: &ForwardState, matches: &[Rc<FMatch>], old: u32, s: &Subgoal, consumed: &[Rc<FMatch>]) -> R<(ForwardState, Vec<Rc<FMatch>>)> {
+    fn forward_diff(&mut self, set: &RuleSet, state: &ForwardState, matches: &[Arc<FMatch>], old: u32, s: &Subgoal, consumed: &[Arc<FMatch>]) -> R<(ForwardState, Vec<Arc<FMatch>>)> {
         if set.forward.is_empty() {
             return Ok((ForwardState::default(), Vec::new()));
         }
@@ -1236,7 +1236,7 @@ impl<C: Core> Elab<C> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn new_goal<P>(id: usize, original: Option<usize>, parent: usize, depth: u32, pre: u32, mvars: Vec<u32>, forward: (ForwardState, Vec<Rc<FMatch>>), prob: f64, added: usize) -> Goal<P> {
+fn new_goal<P>(id: usize, original: Option<usize>, parent: usize, depth: u32, pre: u32, mvars: Vec<u32>, forward: (ForwardState, Vec<Arc<FMatch>>), prob: f64, added: usize) -> Goal<P> {
     Goal {
         id,
         original: original.unwrap_or(id),

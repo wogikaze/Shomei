@@ -13,9 +13,10 @@ use shomei_store::pack::PackInfo;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// Where the data of the pack at `pack` is kept.
+/// Where the data of the pack at `pack` is kept: by the layout it has, so that two versions of Shomei on one machine
+/// do not take it from each other.
 pub fn dir_of(pack: &Path) -> PathBuf {
-    pack.with_extension("elab")
+    pack.with_extension(format!("{:016x}.elab", shomei_elab::info::schema()))
 }
 
 /// The stamp of the data: of the records it was made from and of the layout it has.

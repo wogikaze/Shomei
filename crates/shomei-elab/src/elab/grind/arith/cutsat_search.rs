@@ -21,12 +21,12 @@ use num_bigint::{BigInt, BigUint};
 use num_traits::{One, Signed, Zero};
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// `CaseKind`.
 enum CaseKind {
-    Diseq(Rc<DiseqC>),
-    Cooper(Rc<CooperPred>, Vec<(u32, Unsat)>, BTreeSet<u32>),
+    Diseq(Arc<DiseqC>),
+    Cooper(Arc<CooperPred>, Vec<(u32, Unsat)>, BTreeSet<u32>),
 }
 
 /// `Case`.
@@ -58,9 +58,9 @@ struct Sol {
     b: BigInt,
 }
 
-type Avoid = [(Rat, Rc<DiseqC>)];
+type Avoid = [(Rat, Arc<DiseqC>)];
 
-fn find_diseq(v: &BigInt, d: &Avoid) -> Option<Rc<DiseqC>> {
+fn find_diseq(v: &BigInt, d: &Avoid) -> Option<Arc<DiseqC>> {
     d.iter().find(|t| t.0.is_int() && t.0.num == *v).map(|t| t.1.clone())
 }
 fn rat_div(a: &Rat, k: &BigInt) -> Rat {
@@ -93,7 +93,7 @@ impl Sol {
 /// `FindIntValResult`.
 enum Found {
     Val(BigInt),
-    Diseq(Rc<DiseqC>),
+    Diseq(Arc<DiseqC>),
     Dvd,
 }
 
@@ -123,7 +123,7 @@ fn find_rat(lower: &Rat, upper: &Rat, d: &Avoid) -> Rat {
 }
 
 /// `tightUsingDvd`.
-fn tight(c: &Rc<LeC>, dvd: Option<&Rc<DvdC>>) -> Rc<LeC> {
+fn tight(c: &Arc<LeC>, dvd: Option<&Arc<DvdC>>) -> Arc<LeC> {
     let Some(e) = dvd else { return c.clone() };
     for neg in [false, true] {
         if !e.p.eq_coeffs(&c.p, neg) {
@@ -135,7 +135,7 @@ fn tight(c: &Rc<LeC>, dvd: Option<&Rc<DvdC>>) -> Rc<LeC> {
             let b = &b1 - &e.d * ediv(&(&b1 - b2), &e.d);
             let p = IPoly { mons: c.p.mons.clone(), k: b };
             let h = if neg { LeH::NegDvdTight(e.clone(), c.clone()) } else { LeH::DvdTight(e.clone(), c.clone()) };
-            return Rc::new(LeC { p, h });
+            return Arc::new(LeC { p, h });
         }
     }
     c.clone()
@@ -162,8 +162,8 @@ impl VarInfo {
 
 impl CutsatState {
     /// `getBestLower?` and `getBestUpper?`.
-    fn best(&self, x: Var, dvd: Option<&Rc<DvdC>>, lower: bool) -> R<Option<(Rat, Rc<LeC>)>> {
-        let mut best: Option<(Rat, Rc<LeC>)> = None;
+    fn best(&self, x: Var, dvd: Option<&Arc<DvdC>>, lower: bool) -> R<Option<(Rat, Arc<LeC>)>> {
+        let mut best: Option<(Rat, Arc<LeC>)> = None;
         for c in if lower { &self.lowers } else { &self.uppers }[x as usize].iter() {
             let c = tight(c, dvd);
             let Some(v) = c.p.tail().eval(&self.assignment) else { return Err(unexpected("inequality")) };
@@ -179,7 +179,7 @@ impl CutsatState {
         Ok(best)
     }
     /// `getDiseqValues`.
-    fn diseq_values(&self, x: Var, approx: bool) -> R<Vec<(Rat, Rc<DiseqC>)>> {
+    fn diseq_values(&self, x: Var, approx: bool) -> R<Vec<(Rat, Arc<DiseqC>)>> {
         let mut r = vec![];
         for c in &self.diseqs[x as usize] {
             let Some(v) = c.p.tail().eval(&self.assignment) else { return Err(unexpected("disequality")) };
@@ -226,7 +226,7 @@ impl<C: Core> Elab<C> {
 
     /// `CooperSplit.assert`.
     fn cut_assert_split(&mut self, g: &mut Grind, s: CooperSplit) -> R<()> {
-        let s = Rc::new(s);
+        let s = Arc::new(s);
         let CooperPred { left, c1, c2, c3 } = &*s.pred;
         let k = &s.k;
         let (p, q, a, b) = (c1.p.tail(), c2.p.tail(), c1.p.lead(), c2.p.lead());
@@ -272,7 +272,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `resolveRealLowerUpperConflict`.
-    fn cut_resolve_real(&mut self, g: &mut Grind, c1: &Rc<LeC>, c2: &Rc<LeC>) -> R<bool> {
+    fn cut_resolve_real(&mut self, g: &mut Grind, c1: &Arc<LeC>, c2: &Arc<LeC>) -> R<bool> {
         let p = c1.p.tail().mul(&c2.p.lead().abs()).combine(&c2.p.tail().mul(&c1.p.lead().abs()));
         if p.satisfied_le(&g.g.cutsat.assignment) != Some(false) {
             return Ok(false);
@@ -288,7 +288,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `resolveCooperPred`, with `resolveCooperUnary` before it.
-    fn cut_resolve_cooper(&mut self, g: &mut Grind, s: &mut Search, c1: Rc<LeC>, c2: Rc<LeC>, c3: Option<Rc<DvdC>>) -> R<()> {
+    fn cut_resolve_cooper(&mut self, g: &mut Grind, s: &mut Search, c1: Arc<LeC>, c2: Arc<LeC>, c3: Option<Arc<DvdC>>) -> R<()> {
         if let Some(c3) = &c3
             && let ([(ka, _)], [(kb, _)], [(c, _)]) = (&c1.p.mons[..], &c2.p.mons[..], &c3.p.mons[..])
             && *ka == BigInt::from(-1)
@@ -301,14 +301,14 @@ impl<C: Core> Elab<C> {
             }
         }
         let left = c1.p.lead().magnitude() < c2.p.lead().magnitude();
-        let pred = Rc::new(CooperPred { left, c1, c2, c3 });
+        let pred = Arc::new(CooperPred { left, c1, c2, c3 });
         let n = num_cases(&pred);
         let x = self.cut_case(g, s, CaseKind::Cooper(pred.clone(), vec![], BTreeSet::new()));
         self.cut_assert_split(g, CooperSplit { pred, k: n - 1, h: CooperH::Dec(x) })
     }
 
     /// `DiseqCnstr.split`.
-    fn cut_split_diseq(&mut self, g: &mut Grind, s: &mut Search, c: Rc<DiseqC>) -> Rc<LeC> {
+    fn cut_split_diseq(&mut self, g: &mut Grind, s: &mut Search, c: Arc<DiseqC>) -> Arc<LeC> {
         let x = match g.g.cutsat.diseq_splits.get(&c.p) {
             Some(&x) => x,
             None => {
@@ -317,7 +317,7 @@ impl<C: Core> Elab<C> {
                 x
             }
         };
-        Rc::new(LeC { p: c.p.add_const(&BigInt::one()), h: LeH::Dec(x) })
+        Arc::new(LeC { p: c.p.add_const(&BigInt::one()), h: LeH::Dec(x) })
     }
 
     /// `processVar`.
@@ -484,8 +484,8 @@ impl<C: Core> Elab<C> {
         let les: Vec<LeC> = st.lowers.iter().chain(&st.uppers).flatten().map(|c| reorder_le(c, &f)).collect();
         let diseqs: Vec<DiseqC> = st.diseqs.iter().flatten().map(|c| reorder_diseq(c, &f)).collect();
         st.history.push((st.vars.clone(), st.var_map.clone()));
-        st.vars = Rc::new(old.iter().map(|&x| st.vars[x]).collect());
-        st.var_map = Rc::new(st.var_map.iter().map(|(&e, &x)| (e, f(x))).collect());
+        st.vars = Arc::new(old.iter().map(|&x| st.vars[x]).collect());
+        st.var_map = Arc::new(st.var_map.iter().map(|(&e, &x)| (e, f(x))).collect());
         for x in st.nat_def.values_mut() {
             *x = f(*x);
         }
@@ -494,7 +494,7 @@ impl<C: Core> Elab<C> {
         st.uppers.iter_mut().for_each(Vec::clear);
         st.diseqs.iter_mut().for_each(Vec::clear);
         st.occurs.iter_mut().for_each(BTreeSet::clear);
-        st.elim_eqs = old.iter().map(|&x| st.elim_eqs[x].as_ref().map(|c| Rc::new(reorder_eq(c, &f)))).collect();
+        st.elim_eqs = old.iter().map(|&x| st.elim_eqs[x].as_ref().map(|c| Arc::new(reorder_eq(c, &f)))).collect();
         debug_assert!(st.elim_eqs.iter().flatten().all(|c| matches!(c.h, EqH::Reorder(_) | EqH::Norm(_))));
         for x in &mut st.elim_stack {
             *x = f(*x);
@@ -563,6 +563,6 @@ impl<C: Core> Elab<C> {
 }
 
 /// The disequality with its signs changed.
-fn cut_neg(c: &Rc<DiseqC>) -> Rc<DiseqC> {
-    Rc::new(DiseqC { p: c.p.mul(&BigInt::from(-1)), h: DiseqH::Neg(c.clone()) })
+fn cut_neg(c: &Arc<DiseqC>) -> Arc<DiseqC> {
+    Arc::new(DiseqC { p: c.p.mul(&BigInt::from(-1)), h: DiseqH::Neg(c.clone()) })
 }

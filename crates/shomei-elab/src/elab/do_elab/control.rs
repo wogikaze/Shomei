@@ -8,7 +8,7 @@ use crate::core::Core;
 use crate::expr::{BI, E, Expr};
 use crate::meta::{R, err};
 use crate::syntax::Syntax;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// A layer of Lean's `ControlStack`, over the ones below it.
 #[derive(Clone)]
@@ -16,7 +16,7 @@ enum Layer {
     /// `EarlyReturnT ρ`.
     EarlyReturn(Expr),
     /// `StateT σ` of these variables' values.
-    State(Rc<Vec<MutVar>>),
+    State(Arc<Vec<MutVar>>),
     Break,
     Continue,
 }
@@ -25,7 +25,7 @@ enum Layer {
 /// layers below them).
 struct Forwarder<C: Core> {
     orig: DoCont<C>,
-    layers: Rc<Vec<Layer>>,
+    layers: Arc<Vec<Layer>>,
     return_base: Option<usize>,
     break_base: Option<usize>,
     continue_base: Option<usize>,
@@ -123,7 +123,7 @@ impl<C: Core> Elab<C> {
                 let name = self.fresh_user_name("p");
                 let mut names = vec![dec.name];
                 names.extend(muts.iter().map(|m| m.name));
-                let k: DoK<C> = Rc::new(move |me: &mut Self, ctx: &DoCtx<C>| {
+                let k: DoK<C> = Arc::new(move |me: &mut Self, ctx: &DoCtx<C>| {
                     let p = me.do_local(name)?;
                     me.bind_mut_vars_from_tuple(ctx, &names, p, |me| (dec.k)(me, ctx))
                 });
@@ -132,7 +132,7 @@ impl<C: Core> Elab<C> {
             Layer::Break | Layer::Continue => {
                 let name = self.fresh_user_name("e");
                 let brk = matches!(top, Layer::Break);
-                let k: DoK<C> = Rc::new(move |me: &mut Self, ctx: &DoCtx<C>| {
+                let k: DoK<C> = Arc::new(move |me: &mut Self, ctx: &DoCtx<C>| {
                     let e = me.do_local(name)?;
                     let outer = if brk { ctx.ci.brk.clone() } else { ctx.ci.cont.clone() };
                     let Some(outer) = outer else { return err(if brk { "`break` must be nested inside a loop" } else { "`continue` must be nested inside a loop" }) };
@@ -149,7 +149,7 @@ impl<C: Core> Elab<C> {
             Layer::EarlyReturn(eps) => {
                 let name = self.fresh_user_name("e");
                 let eps = *eps;
-                let k: DoK<C> = Rc::new(move |me: &mut Self, ctx: &DoCtx<C>| {
+                let k: DoK<C> = Arc::new(move |me: &mut Self, ctx: &DoCtx<C>| {
                     let e = me.do_local(name)?;
                     let outer = ctx.ci.ret.clone();
                     let rn = me.fresh_user_name("r");
@@ -246,7 +246,7 @@ impl<C: Core> Elab<C> {
             layers.push(Layer::EarlyReturn(ctx.ci.ret.ty));
         }
         if !reassigned.is_empty() {
-            layers.push(Layer::State(Rc::new(reassigned)));
+            layers.push(Layer::State(Arc::new(reassigned)));
         }
         if info.breaks && ctx.ci.brk.is_some() {
             break_base = Some(layers.len());
@@ -257,7 +257,7 @@ impl<C: Core> Elab<C> {
             layers.push(Layer::Continue);
         }
         let lifted_ty = self.stack_st_m(ctx, &layers, dec.ty)?;
-        Ok(Forwarder { orig: dec, layers: Rc::new(layers), return_base, break_base, continue_base, lifted_ty })
+        Ok(Forwarder { orig: dec, layers: Arc::new(layers), return_base, break_base, continue_base, lifted_ty })
     }
 
     /// `EffectForwarder.lift`: `elab_elem` in the lifted stack, its jumps and its result through the stack's layers.
@@ -265,28 +265,28 @@ impl<C: Core> Elab<C> {
         let brk: Option<DoK<C>> = match (&ctx.ci.brk, fw.break_base) {
             (Some(_), Some(b)) => {
                 let (ls, hc) = (fw.layers.clone(), fw.continue_base.is_some());
-                Some(Rc::new(move |me: &mut Self, ctx: &DoCtx<C>| me.stack_jump(ctx, &ls[..b], true, hc)))
+                Some(Arc::new(move |me: &mut Self, ctx: &DoCtx<C>| me.stack_jump(ctx, &ls[..b], true, hc)))
             }
             _ => ctx.ci.brk.clone(),
         };
         let cont: Option<DoK<C>> = match (&ctx.ci.cont, fw.continue_base) {
             (Some(_), Some(b)) => {
                 let ls = fw.layers.clone();
-                Some(Rc::new(move |me: &mut Self, ctx: &DoCtx<C>| me.stack_jump(ctx, &ls[..b], false, false)))
+                Some(Arc::new(move |me: &mut Self, ctx: &DoCtx<C>| me.stack_jump(ctx, &ls[..b], false, false)))
             }
             _ => ctx.ci.cont.clone(),
         };
         let ret = match fw.return_base {
             Some(b) => {
                 let ls = fw.layers.clone();
-                ReturnCont { ty: ctx.ci.ret.ty, k: Rc::new(move |me: &mut Self, ctx: &DoCtx<C>, r: Expr| me.stack_return(ctx, &ls[..b], r)) }
+                ReturnCont { ty: ctx.ci.ret.ty, k: Arc::new(move |me: &mut Self, ctx: &DoCtx<C>, r: Expr| me.stack_return(ctx, &ls[..b], r)) }
             }
             None => ctx.ci.ret.clone(),
         };
         let (ls, name) = (fw.layers.clone(), fw.orig.name);
-        let pure: DoK<C> = Rc::new(move |me: &mut Self, ctx: &DoCtx<C>| me.stack_pure(ctx, &ls, name));
+        let pure: DoK<C> = Arc::new(move |me: &mut Self, ctx: &DoCtx<C>| me.stack_pure(ctx, &ls, name));
         let pure_cont = DoCont { k: pure, dup: true, ..fw.orig.clone() };
-        let ctx2 = DoCtx { ci: Rc::new(ContInfo { ret, brk, cont }), block_ty: fw.lifted_ty, ..ctx.clone() };
+        let ctx2 = DoCtx { ci: Arc::new(ContInfo { ret, brk, cont }), block_ty: fw.lifted_ty, ..ctx.clone() };
         elab_elem(self, &ctx2, pure_cont)
     }
 
@@ -442,10 +442,10 @@ impl<C: Core> Elab<C> {
         if let Some(fin) = fin {
             let beta = self.fresh_result_type(ctx, "β");
             self.register_hole_error(beta, &fin);
-            let fail: DoK<C> = Rc::new(|_: &mut Self, _: &DoCtx<C>| err("This `do` block does not support `break`, `continue` or `return`."));
+            let fail: DoK<C> = Arc::new(|_: &mut Self, _: &DoCtx<C>| err("This `do` block does not support `break`, `continue` or `return`."));
             let fail2 = fail.clone();
-            let ret = ReturnCont { ty: ctx.ci.ret.ty, k: Rc::new(move |me: &mut Self, ctx: &DoCtx<C>, _: Expr| fail2(me, ctx)) };
-            let fctx = DoCtx { ci: Rc::new(ContInfo { ret, brk: Some(fail.clone()), cont: Some(fail) }), block_ty: beta, ..ctx.clone() };
+            let ret = ReturnCont { ty: ctx.ci.ret.ty, k: Arc::new(move |me: &mut Self, ctx: &DoCtx<C>, _: Expr| fail2(me, ctx)) };
+            let fctx = DoCtx { ci: Arc::new(ContInfo { ret, brk: Some(fail.clone()), cont: Some(fail) }), block_ty: beta, ..ctx.clone() };
             let pc = self.pure_cont(beta);
             let f = self.elab_do_seq(&fctx, &fin, pc, true)?;
             let c1 = self.mk_const_app("MonadFinally", &[mi.u, mi.v], &[mi.m]);
@@ -456,7 +456,7 @@ impl<C: Core> Elab<C> {
         }
         let mut rc = self.stack_restore_cont(ctx, &fw.layers, fw.orig.clone())?;
         let k = rc.k;
-        rc.k = Rc::new(move |me, ctx| me.continue_after_region(ctx, &k, info.no_fallthrough));
+        rc.k = Arc::new(move |me, ctx| me.continue_after_region(ctx, &k, info.no_fallthrough));
         self.mk_bind_unless_pure(ctx, rc, body)
     }
 

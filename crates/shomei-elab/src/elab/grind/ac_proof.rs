@@ -10,7 +10,7 @@ use crate::expr::Expr;
 use crate::meta::{R, err};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeSet;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// The variables a proof speaks of.
 #[derive(Default)]
@@ -34,10 +34,10 @@ impl Used {
             }
         }
     }
-    fn walk(&mut self, c: &Rc<Cn>) {
+    fn walk(&mut self, c: &Arc<Cn>) {
         let mut todo = vec![c.clone()];
         while let Some(c) = todo.pop() {
-            if !self.seen.insert(Rc::as_ptr(&c)) {
+            if !self.seen.insert(Arc::as_ptr(&c)) {
                 continue;
             }
             self.seq(&c.lhs);
@@ -67,7 +67,7 @@ impl Used {
 
 /// `ProofM`.
 struct Cx {
-    i: Rc<OpInfo>,
+    i: Arc<OpInfo>,
     ren: Ren,
     ctx: Expr,
     memo: FxHashMap<*const Cn, Expr>,
@@ -164,8 +164,8 @@ impl<C: Core> Elab<C> {
     }
 
     /// `EqCnstr.toExprProof` and `DiseqCnstr.toExprProof`.
-    fn ap_proof(&mut self, g: &mut Grind, cx: &mut Cx, c: &Rc<Cn>) -> R<Expr> {
-        let key = Rc::as_ptr(c);
+    fn ap_proof(&mut self, g: &mut Grind, cx: &mut Cx, c: &Arc<Cn>) -> R<Expr> {
+        let key = Arc::as_ptr(c);
         if let Some(&h) = cx.memo.get(&key) {
             return Ok(h);
         }
@@ -174,7 +174,7 @@ impl<C: Core> Elab<C> {
         Ok(h)
     }
 
-    fn ap_proof_go(&mut self, g: &mut Grind, cx: &mut Cx, c: &Rc<Cn>) -> R<Expr> {
+    fn ap_proof_go(&mut self, g: &mut Grind, cx: &mut Cx, c: &Arc<Cn>) -> R<Expr> {
         let rfl = self.gr_eager_true();
         let kind = if c.ne { "diseq" } else { "eq" };
         let (l, r) = (self.ap_seq(cx, &c.lhs), self.ap_seq(cx, &c.rhs));
@@ -264,7 +264,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `DiseqCnstr.setUnsat`.
-    pub(super) fn ac_unsat(&mut self, g: &mut Grind, o: usize, c: &Rc<Cn>) -> R<()> {
+    pub(super) fn ac_unsat(&mut self, g: &mut Grind, o: usize, c: &Arc<Cn>) -> R<()> {
         let mut used = Used::default();
         used.walk(c);
         let cx = &mut self.ap_cx(g, o, used);
@@ -275,7 +275,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `mkExprEqSeqProof`.
-    fn ap_expr_eq(&mut self, g: &mut Grind, cx: &mut Cx, e: &AE, c: &Rc<Cn>) -> R<Expr> {
+    fn ap_expr_eq(&mut self, g: &mut Grind, cx: &mut Cx, e: &AE, c: &Arc<Cn>) -> R<Expr> {
         let (e, l, r, rfl) = (self.ap_expr(cx, e), self.ap_seq(cx, &c.lhs), self.ap_seq(cx, &c.rhs), self.gr_eager_true());
         let h1 = self.ap_norm(cx, "norm", &[e, l, rfl])?;
         let h2 = self.ap_proof(g, cx, c)?;
@@ -283,7 +283,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `propagateEq`: two terms, how they are read, and what each is by the rules.
-    pub(super) fn ac_propagate_eq(&mut self, g: &mut Grind, o: usize, a: (Expr, &AE, &Rc<Cn>), b: (Expr, &AE, &Rc<Cn>)) -> R<()> {
+    pub(super) fn ac_propagate_eq(&mut self, g: &mut Grind, o: usize, a: (Expr, &AE, &Arc<Cn>), b: (Expr, &AE, &Arc<Cn>)) -> R<()> {
         let mut used = Used::default();
         for (_, e, c) in [a, b] {
             used.expr(e);

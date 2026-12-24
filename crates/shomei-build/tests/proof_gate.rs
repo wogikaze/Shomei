@@ -65,10 +65,15 @@ fn kind_of(reason: &str) -> String {
 /// The theorems of a project by where their proofs come from, and why the ones that are not Shomei's are not.
 fn census(what: &str, report: &ProjectReport) -> (usize, usize) {
     let (mut own, mut host) = (0, 0);
+    let (mut kernel, mut making) = (Duration::ZERO, Duration::ZERO);
     let mut reasons: BTreeMap<String, (usize, String)> = BTreeMap::new();
     for decl in report.modules.iter().filter(|m| !m.dependency).flat_map(|m| &m.decls) {
         match decl.origin.name() {
-            "own" => own += 1,
+            "own" => {
+                own += 1;
+                kernel += decl.kernel_time;
+                making += decl.elab_time;
+            }
             "proofBody" => {
                 host += 1;
                 let reason = decl.reason.as_deref().unwrap_or("the proof was not elaborated");
@@ -82,6 +87,11 @@ fn census(what: &str, report: &ProjectReport) -> (usize, usize) {
         "[proofs] {what}: of {} theorems whose statements are Shomei's, {own} are its own ({:.1} %), {host} take the host's proof",
         own + host,
         100.0 * own as f64 / (own + host).max(1) as f64
+    );
+    println!(
+        "[proofs] {what}: the kernel checks its own theorems in {:.1} s of processor time; making them takes {:.1} s",
+        kernel.as_secs_f64(),
+        making.as_secs_f64()
     );
     let mut reasons: Vec<(String, (usize, String))> = reasons.into_iter().collect();
     reasons.sort_by(|a, b| b.1.0.cmp(&a.1.0));

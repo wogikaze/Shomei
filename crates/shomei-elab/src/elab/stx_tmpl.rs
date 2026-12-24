@@ -5,13 +5,13 @@
 use super::Elab;
 use crate::core::Core;
 use crate::syntax::{Info, Node, Syntax};
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// A template's tree.
 #[derive(Debug)]
 enum T {
     Node(String, Vec<T>),
-    Atom(Rc<str>),
+    Atom(Arc<str>),
     Ident(String),
     Hole(String),
     Splice(String),
@@ -24,7 +24,7 @@ pub enum Bind {
 }
 
 thread_local! {
-    static PARSED: std::cell::RefCell<rustc_hash::FxHashMap<usize, Rc<T>>> = Default::default();
+    static PARSED: std::cell::RefCell<rustc_hash::FxHashMap<usize, Arc<T>>> = Default::default();
 }
 
 fn parse(src: &str) -> T {
@@ -111,7 +111,7 @@ impl<C: Core> Elab<C> {
 
     /// Source information on quoted syntax; antiquotations keep their own information.
     pub(super) fn stx_with_info(&mut self, info: Info, src: &'static str, binds: &[(&str, Bind)]) -> Syntax {
-        let t = PARSED.with(|p| p.borrow_mut().entry(src.as_ptr() as usize).or_insert_with(|| Rc::new(parse(src))).clone());
+        let t = PARSED.with(|p| p.borrow_mut().entry(src.as_ptr() as usize).or_insert_with(|| Arc::new(parse(src))).clone());
         let mut out = self.stx_go(&t, binds, info);
         assert!(out.len() == 1, "template: a splice at the root");
         out.pop().unwrap()

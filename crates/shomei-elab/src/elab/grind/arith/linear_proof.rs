@@ -11,15 +11,15 @@ use crate::level::{Level, LevelStore};
 use crate::meta::{R, err};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeSet;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// The parts of a derivation.
 #[derive(Clone)]
 enum Node {
-    I(Rc<Ineq>),
-    D(Rc<Diseq>),
-    E(Rc<LEq>),
-    R(Rc<RingC>),
+    I(Arc<Ineq>),
+    D(Arc<Diseq>),
+    E(Arc<LEq>),
+    R(Arc<RingC>),
 }
 
 impl Node {
@@ -31,10 +31,10 @@ impl Node {
     }
     fn ptr(&self) -> *const () {
         match self {
-            Node::I(c) => Rc::as_ptr(c).cast(),
-            Node::D(c) => Rc::as_ptr(c).cast(),
-            Node::E(c) => Rc::as_ptr(c).cast(),
-            Node::R(c) => Rc::as_ptr(c).cast(),
+            Node::I(c) => Arc::as_ptr(c).cast(),
+            Node::D(c) => Arc::as_ptr(c).cast(),
+            Node::E(c) => Arc::as_ptr(c).cast(),
+            Node::R(c) => Arc::as_ptr(c).cast(),
         }
     }
 }
@@ -140,7 +140,7 @@ impl Used {
 
 struct Cx {
     s: usize,
-    i: Rc<SInfo>,
+    i: Arc<SInfo>,
     ren: Ren,
     ctx: Expr,
     rren: Ren,
@@ -237,7 +237,7 @@ impl<C: Core> Elab<C> {
     }
     fn lp_le(&mut self, cx: &Cx, e: &LE) -> Expr {
         fn go(r: &Ren, e: &LE) -> LE {
-            let f = |a: &LE| Rc::new(go(r, a));
+            let f = |a: &LE| Arc::new(go(r, a));
             match e {
                 LE::Zero => LE::Zero,
                 LE::Var(x) => LE::Var(r.var(*x)),
@@ -270,8 +270,8 @@ impl<C: Core> Elab<C> {
     }
 
     /// `RingIneqCnstr.toExprProof` and its kin.
-    fn lp_ring_c(&mut self, g: &mut Grind, cx: &mut Cx, c: &Rc<RingC>) -> R<Expr> {
-        let key = Rc::as_ptr(c).cast();
+    fn lp_ring_c(&mut self, g: &mut Grind, cx: &mut Cx, c: &Arc<RingC>) -> R<Expr> {
+        let key = Arc::as_ptr(c).cast();
         if let Some(&h) = cx.memo.get(&key) {
             return Ok(h);
         }
@@ -345,8 +345,8 @@ impl<C: Core> Elab<C> {
     }
 
     /// `IneqCnstr.toExprProof`.
-    fn lp_ineq(&mut self, g: &mut Grind, cx: &mut Cx, c: &Rc<Ineq>) -> R<Expr> {
-        let key = Rc::as_ptr(c).cast();
+    fn lp_ineq(&mut self, g: &mut Grind, cx: &mut Cx, c: &Arc<Ineq>) -> R<Expr> {
+        let key = Arc::as_ptr(c).cast();
         if let Some(&h) = cx.memo.get(&key) {
             return Ok(h);
         }
@@ -354,7 +354,7 @@ impl<C: Core> Elab<C> {
         cx.memo.insert(key, h);
         Ok(h)
     }
-    fn lp_ineq_go(&mut self, g: &mut Grind, cx: &mut Cx, c: &Rc<Ineq>) -> R<Expr> {
+    fn lp_ineq_go(&mut self, g: &mut Grind, cx: &mut Cx, c: &Arc<Ineq>) -> R<Expr> {
         let rfl = self.gr_eager_true();
         let p = self.lp_poly(cx, &c.p);
         let norm = if c.strict { ("lt_norm", Pre::LawfulOrd) } else { ("le_norm", Pre::Ord) };
@@ -460,8 +460,8 @@ impl<C: Core> Elab<C> {
     }
 
     /// `DiseqCnstr.toExprProof`.
-    fn lp_dis(&mut self, g: &mut Grind, cx: &mut Cx, c: &Rc<Diseq>) -> R<Expr> {
-        let key = Rc::as_ptr(c).cast();
+    fn lp_dis(&mut self, g: &mut Grind, cx: &mut Cx, c: &Arc<Diseq>) -> R<Expr> {
+        let key = Arc::as_ptr(c).cast();
         if let Some(&h) = cx.memo.get(&key) {
             return Ok(h);
         }
@@ -511,8 +511,8 @@ impl<C: Core> Elab<C> {
     }
 
     /// `EqCnstr.toExprProof`.
-    fn lp_eq(&mut self, g: &mut Grind, cx: &mut Cx, c: &Rc<LEq>) -> R<Expr> {
-        let key = Rc::as_ptr(c).cast();
+    fn lp_eq(&mut self, g: &mut Grind, cx: &mut Cx, c: &Arc<LEq>) -> R<Expr> {
+        let key = Arc::as_ptr(c).cast();
         if let Some(&h) = cx.memo.get(&key) {
             return Ok(h);
         }
@@ -575,7 +575,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `propagateImpEq`.
-    pub(in crate::elab) fn lin_imp_eq(&mut self, g: &mut Grind, s: usize, c: &Rc<LEq>, a: Expr, b: Expr) -> R<()> {
+    pub(in crate::elab) fn lin_imp_eq(&mut self, g: &mut Grind, s: usize, c: &Arc<LEq>, a: Expr, b: Expr) -> R<()> {
         let mut used = Used::default();
         used.walk(Node::E(c.clone()));
         let mut cx = self.lp_cx(g, s, used)?;

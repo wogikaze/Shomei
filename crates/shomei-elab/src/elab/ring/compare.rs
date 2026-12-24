@@ -7,7 +7,7 @@ use crate::elab::Elab;
 use crate::elab::norm_num::{NRes, Ty};
 use crate::expr::Expr;
 use crate::meta::{R, Transparency, err};
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// The constant a polynomial starts with, its term, and the rest.
 fn constant(s: &Sum) -> Option<(Expr, &Coeff, &Sum)> {
@@ -38,7 +38,7 @@ impl<C: Core> Elab<C> {
         let Some(ordered) = self.nn_synth_ty(goal)? else { return self.nn_fail() };
         let mut s = self.atoms(Transparency::Instances)?;
         let nat = s.nat.clone();
-        let r = Rc::new(self.mk_ring(t, cs, Some(nat))?);
+        let r = Arc::new(self.mk_ring(t, cs, Some(nat))?);
         let (va, pa) = self.ring_eval(&mut s, &r, a)?;
         let (vb, pb) = self.ring_eval(&mut s, &r, b)?;
         let p = self.ring_order(&r, [po, ordered], strict, &va, &vb)?;

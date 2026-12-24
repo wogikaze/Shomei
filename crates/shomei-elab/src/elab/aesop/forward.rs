@@ -9,7 +9,7 @@ use crate::level::Level;
 use crate::meta::discr::Key;
 use crate::meta::{R, Transparency, err};
 use smallvec::SmallVec;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// `Slot`: a premise that a hypothesis is to match.  Its index is its place in the cluster.
 struct Slot {
@@ -78,8 +78,8 @@ struct Hyp {
 #[derive(Clone)]
 struct Inst {
     e: Expr,
-    matches: Vec<Rc<Match>>,
-    hyps: Vec<Rc<Hyp>>,
+    matches: Vec<Arc<Match>>,
+    hyps: Vec<Arc<Hyp>>,
 }
 
 /// `ClusterState`.
@@ -87,7 +87,7 @@ struct Inst {
 struct ClusterState {
     /// `VariableMap`, by premise and slot.
     vars: Vec<((usize, usize), Vec<Inst>)>,
-    complete: Vec<Rc<Match>>,
+    complete: Vec<Arc<Match>>,
     all: bool,
     queues: Vec<Vec<u32>>,
 }
@@ -99,19 +99,19 @@ struct RuleState {
     clusters: Vec<ClusterState>,
 }
 
-type Uses = Rc<Vec<(usize, usize)>>;
+type Uses = Arc<Vec<(usize, usize)>>;
 
 /// `ForwardState`.
 #[derive(Clone, Default)]
 pub(super) struct ForwardState {
-    rules: Vec<Rc<RuleState>>,
+    rules: Vec<Arc<RuleState>>,
     hyps: Vec<(u32, Uses)>,
 }
 
 /// `ForwardRuleMatch`.
 pub(super) struct FMatch {
-    pub rule: Rc<ForwardRule>,
-    clusters: Vec<Rc<Match>>,
+    pub rule: Arc<ForwardRule>,
+    clusters: Vec<Arc<Match>>,
 }
 
 /// `Match.equiv`: matches that the slots to come and the conclusion cannot tell apart.
@@ -133,7 +133,7 @@ impl FMatch {
 }
 
 /// `insert` of `ForwardRuleMatches`.
-pub(super) fn add_matches(ms: &mut Vec<Rc<FMatch>>, new: Vec<Rc<FMatch>>) {
+pub(super) fn add_matches(ms: &mut Vec<Arc<FMatch>>, new: Vec<Arc<FMatch>>) {
     for m in new {
         if !ms.iter().any(|o| o.same(&m)) {
             ms.push(m);
@@ -238,7 +238,7 @@ impl ForwardState {
         let (_, uses) = self.hyps.remove(at);
         for &(r, premise) in uses.iter() {
             let Some(state) = self.rules.iter_mut().find(|s| s.rule == r) else { continue };
-            let state = Rc::make_mut(state);
+            let state = Arc::make_mut(state);
             let rule = &set.forward[r];
             for (cluster, slots) in state.clusters.iter_mut().zip(&rule.clusters) {
                 let Some(at) = slots.iter().position(|s| s.premise == premise) else { continue };
@@ -249,7 +249,7 @@ impl ForwardState {
                     continue;
                 }
                 let st = el.m.st();
-                let mut keep = |m: &Rc<Match>| !m.subst.premises.iter().flatten().any(|&e| st.contains_fvar(e, x));
+                let mut keep = |m: &Arc<Match>| !m.subst.premises.iter().flatten().any(|&e| st.contains_fvar(e, x));
                 for ((_, slot), insts) in &mut cluster.vars {
                     if *slot >= at {
                         for inst in insts.iter_mut() {
@@ -278,11 +278,11 @@ impl ForwardState {
                         .iter()
                         .map(|s| ClusterState { vars: Vec::new(), complete: Vec::new(), all: false, queues: vec![Vec::new(); s.len()] })
                         .collect();
-                    self.rules.push(Rc::new(RuleState { rule: r, clusters }));
+                    self.rules.push(Arc::new(RuleState { rule: r, clusters }));
                     self.rules.len() - 1
                 }
             };
-            let state = Rc::make_mut(&mut self.rules[at]);
+            let state = Arc::make_mut(&mut self.rules[at]);
             for (cluster, slots) in state.clusters.iter_mut().zip(&rule.clusters) {
                 if let Some(at) = slots.iter().position(|s| s.premise == premise) {
                     cluster.queues[at].push(x);
@@ -290,7 +290,7 @@ impl ForwardState {
                 }
             }
         }
-        self.hyps.push((x, Rc::new(uses)));
+        self.hyps.push((x, Arc::new(uses)));
     }
 
     /// The hypotheses `renamed` have new variables here, which Lean keeps.
@@ -300,7 +300,7 @@ impl ForwardState {
             h.0 = to(h.0);
         }
         for state in &mut self.rules {
-            for cluster in &mut Rc::make_mut(state).clusters {
+            for cluster in &mut Arc::make_mut(state).clusters {
                 for q in &mut cluster.queues {
                     q.iter_mut().for_each(|x| *x = to(*x));
                 }
@@ -309,7 +309,7 @@ impl ForwardState {
                         inst.e = el.rename_fvars(inst.e, renamed);
                         inst.matches.iter_mut().for_each(|m| *m = el.rename_match(m, renamed));
                         for h in &mut inst.hyps {
-                            *h = Rc::new(Hyp { x: to(h.x), subst: el.rename_subst(&h.subst, renamed) });
+                            *h = Arc::new(Hyp { x: to(h.x), subst: el.rename_subst(&h.subst, renamed) });
                         }
                     }
                 }
@@ -343,13 +343,13 @@ impl<C: Core> Elab<C> {
         Subst { premises, levels: s.levels.clone() }
     }
 
-    fn rename_match(&mut self, m: &Match, renamed: &[(u32, u32)]) -> Rc<Match> {
-        Rc::new(Match { subst: self.rename_subst(&m.subst, renamed), level: m.level })
+    fn rename_match(&mut self, m: &Match, renamed: &[(u32, u32)]) -> Arc<Match> {
+        Arc::new(Match { subst: self.rename_subst(&m.subst, renamed), level: m.level })
     }
 
-    pub(super) fn rename_fmatch(&mut self, m: &FMatch, renamed: &[(u32, u32)]) -> Rc<FMatch> {
+    pub(super) fn rename_fmatch(&mut self, m: &FMatch, renamed: &[(u32, u32)]) -> Arc<FMatch> {
         let clusters = m.clusters.iter().map(|m| self.rename_match(m, renamed)).collect();
-        Rc::new(FMatch { rule: m.rule.clone(), clusters })
+        Arc::new(FMatch { rule: m.rule.clone(), clusters })
     }
 
     /// `anyHyp`: whether one of `xs` is a hypothesis of the match.
@@ -499,7 +499,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `mkInitialForwardState`.
-    pub(super) fn initial_forward_state(&mut self, set: &RuleSet, g: u32) -> R<(ForwardState, Vec<Rc<FMatch>>)> {
+    pub(super) fn initial_forward_state(&mut self, set: &RuleSet, g: u32) -> R<(ForwardState, Vec<Arc<FMatch>>)> {
         self.enter_goal(g);
         let mut state = ForwardState::default();
         for x in self.local_hyps() {
@@ -507,14 +507,14 @@ impl<C: Core> Elab<C> {
             let uses = self.forward_uses(set, ty)?;
             state.enqueue(x, uses, set);
         }
-        let constant = |(i, r): (usize, &Rc<ForwardRule>)| {
-            (r.is_constant() && !set.forward_erased[i]).then(|| Rc::new(FMatch { rule: r.clone(), clusters: Vec::new() }))
+        let constant = |(i, r): (usize, &Arc<ForwardRule>)| {
+            (r.is_constant() && !set.forward_erased[i]).then(|| Arc::new(FMatch { rule: r.clone(), clusters: Vec::new() }))
         };
         Ok((state, set.forward.iter().enumerate().filter_map(constant).collect()))
     }
 
     /// `ForwardState.update`: the matches that the hypotheses added since the last time complete.
-    pub(super) fn forward_update(&mut self, set: &RuleSet, state: &mut ForwardState, g: u32, phase: super::Phase) -> R<Vec<Rc<FMatch>>> {
+    pub(super) fn forward_update(&mut self, set: &RuleSet, state: &mut ForwardState, g: u32, phase: super::Phase) -> R<Vec<Arc<FMatch>>> {
         let mut out = Vec::new();
         for s in &mut state.rules {
             let rule = &set.forward[s.rule];
@@ -522,7 +522,7 @@ impl<C: Core> Elab<C> {
                 continue;
             }
             self.enter_goal(g);
-            let s = Rc::make_mut(s);
+            let s = Arc::make_mut(s);
             self.with_new_mctx_depth(|me| -> R<()> {
                 let Some((e, levels)) = me.observing(|me| me.forward_term(g, &rule.term))? else { return Ok(()) };
                 if levels.len() != rule.levels {
@@ -546,7 +546,7 @@ impl<C: Core> Elab<C> {
                     if new.is_empty() || s.clusters.iter().any(|c| c.complete.is_empty()) {
                         continue;
                     }
-                    let mut products: Vec<Vec<Rc<Match>>> = vec![Vec::new()];
+                    let mut products: Vec<Vec<Arc<Match>>> = vec![Vec::new()];
                     for (j, c) in s.clusters.iter().enumerate() {
                         let options = if i == j { &new } else { &c.complete };
                         products = products
@@ -554,7 +554,7 @@ impl<C: Core> Elab<C> {
                             .flat_map(|p| options.iter().map(move |m| p.iter().cloned().chain([m.clone()]).collect()))
                             .collect();
                     }
-                    out.extend(products.into_iter().map(|clusters| Rc::new(FMatch { rule: rule.clone(), clusters })));
+                    out.extend(products.into_iter().map(|clusters| Arc::new(FMatch { rule: rule.clone(), clusters })));
                 }
                 Ok(())
             })?;
@@ -563,7 +563,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `addQueuedRawHyps`.
-    fn add_queued(&mut self, run: &Opened, cs: &mut ClusterState, slot: usize, new: &mut Vec<Rc<Match>>) -> R<()> {
+    fn add_queued(&mut self, run: &Opened, cs: &mut ClusterState, slot: usize, new: &mut Vec<Arc<Match>>) -> R<()> {
         for x in std::mem::take(&mut cs.queues[slot]) {
             if let Some(subst) = self.match_premise(run, slot, x)? {
                 self.add_hyp_to(run, cs, slot, Hyp { x, subst }, new)?;
@@ -642,11 +642,11 @@ impl<C: Core> Elab<C> {
     }
 
     /// `ClusterState.addHyp`.
-    fn add_hyp_to(&mut self, run: &Opened, cs: &mut ClusterState, slot: usize, h: Hyp, new: &mut Vec<Rc<Match>>) -> R<()> {
+    fn add_hyp_to(&mut self, run: &Opened, cs: &mut ClusterState, slot: usize, h: Hyp, new: &mut Vec<Arc<Match>>) -> R<()> {
         if slot == 0 {
             return self.add_match(run, cs, Match { subst: h.subst, level: 0 }, new);
         }
-        let h = Rc::new(h);
+        let h = Arc::new(h);
         let common = &run.rule.clusters[run.cluster][slot].common;
         let mut changed = false;
         for &var in common {
@@ -660,7 +660,7 @@ impl<C: Core> Elab<C> {
             return Ok(());
         }
         // `findMatches`: those for the slot before that agree with it on each variable they share.
-        let mut found: Option<Vec<Rc<Match>>> = None;
+        let mut found: Option<Vec<Arc<Match>>> = None;
         for &var in common {
             let there = self.inst_entry(cs, var, slot - 1, &h.subst)?.matches.clone();
             found = Some(match found {
@@ -675,9 +675,9 @@ impl<C: Core> Elab<C> {
     }
 
     /// `ClusterState.addMatch`.
-    fn add_match(&mut self, run: &Opened, cs: &mut ClusterState, m: Match, new: &mut Vec<Rc<Match>>) -> R<()> {
+    fn add_match(&mut self, run: &Opened, cs: &mut ClusterState, m: Match, new: &mut Vec<Arc<Match>>) -> R<()> {
         let slots = &run.rule.clusters[run.cluster];
-        let m = Rc::new(m);
+        let m = Arc::new(m);
         if m.level + 1 == slots.len() {
             if !cs.complete.iter().any(|o| equiv(run.rule, run.cluster, o, &m)) {
                 cs.complete.push(m.clone());
@@ -700,7 +700,7 @@ impl<C: Core> Elab<C> {
         }
         self.add_queued(run, cs, next, new)?;
         // `findHyps`.
-        let mut found: Option<Vec<Rc<Hyp>>> = None;
+        let mut found: Option<Vec<Arc<Hyp>>> = None;
         for &var in common {
             let there = self.inst_entry(cs, var, next, &m.subst)?.hyps.clone();
             found = Some(match found {

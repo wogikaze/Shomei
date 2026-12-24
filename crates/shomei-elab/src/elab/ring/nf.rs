@@ -12,13 +12,13 @@ use crate::elab::tactic::Goals;
 use crate::expr::{E, Expr};
 use crate::meta::{R, Transparency};
 use crate::syntax::Syntax;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// The runs of `simp` of one `ring_nf`: the traversal, and the one that makes the results readable.
 #[derive(Clone)]
 pub(super) struct NfConfig {
-    main: Rc<SimpCtx>,
-    clean: Rc<SimpCtx>,
+    main: Arc<SimpCtx>,
+    clean: Arc<SimpCtx>,
 }
 
 /// The step of the traversal of `parent`; `root` when it is the expression the tactic was given.
@@ -58,7 +58,7 @@ impl<C: Core> Elab<C> {
             lemmas.push((self.m.n(&format!("{NF}{n}")), false, false, prio));
         }
         self.add_local_thms(&mut clean, &lemmas)?;
-        Ok(NfConfig { main: Rc::new(main), clean: Rc::new(clean) })
+        Ok(NfConfig { main: Arc::new(main), clean: Arc::new(clean) })
     }
 
     /// `evalAtom` of the context of `AtomM`: the atom, with the terms in it in normal form under `ring_nf`.
@@ -74,7 +74,7 @@ impl<C: Core> Elab<C> {
     fn on_subexpressions(&mut self, s: &Atoms, parent: Expr, root: bool) -> R<SRes> {
         let Some(cfg) = &s.recurse else { return Ok(SRes::same(parent)) };
         let mut ctx = (*cfg.main).clone();
-        ctx.tool = ToolStep::Ring(Rc::new(RingStep { atoms: s.clone(), parent, root }));
+        ctx.tool = ToolStep::Ring(Arc::new(RingStep { atoms: s.clone(), parent, root }));
         self.simp_main(&mut ctx, parent)
     }
 
@@ -119,14 +119,14 @@ impl<C: Core> Elab<C> {
     }
 
     /// `mkCache` for the type `t`, if it is a commutative semiring.
-    fn ring_of(&mut self, s: &Atoms, t: Ty) -> R<Option<Rc<Ring>>> {
+    fn ring_of(&mut self, s: &Atoms, t: Ty) -> R<Option<Arc<Ring>>> {
         let known = s.rings.borrow().iter().find(|(ty, _)| *ty == t.ty).map(|(_, r)| r.clone());
         if let Some(r) = known {
             return Ok(r);
         }
         let goal = self.mk_const_app("CommSemiring", &[t.u], &[t.ty]);
         let r = match self.nn_synth_ty(goal)? {
-            Some(cs) => Some(Rc::new(self.mk_ring(t, cs, Some(s.nat.clone()))?)),
+            Some(cs) => Some(Arc::new(self.mk_ring(t, cs, Some(s.nat.clone()))?)),
             None => None,
         };
         s.rings.borrow_mut().push((t.ty, r.clone()));
@@ -169,6 +169,19 @@ impl<C: Core> Elab<C> {
             me.m.exit_zeta_delta(zeta);
             r
         })
+    }
+
+    /// The conv tactic `ring_nf`.
+    pub(in crate::elab) fn conv_ring_nf(&mut self, stx: &Syntax, goals: &mut Goals) -> R<()> {
+        let bang = stx.arg(1).nargs() > 0;
+        let g = self.main_goal(goals)?;
+        self.enter_goal(g);
+        let s = self.nf_atoms(bang, &stx.arg(2))?;
+        let (lhs, _) = self.conv_sides(g)?;
+        let zeta = self.m.enter_zeta_delta(bang, Default::default());
+        let r = self.on_subexpressions(&s, lhs, true);
+        self.m.exit_zeta_delta(zeta);
+        self.conv_apply_simp(r?, goals)
     }
 
     /// `ring1_nf` and `ring1_nf!`.

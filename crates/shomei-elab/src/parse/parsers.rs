@@ -12,7 +12,7 @@ use crate::env::Env;
 use crate::expr::{E, Expr, Exprs};
 use crate::name::{Name, Names};
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::rc::Rc;
+use std::sync::Arc;
 
 type R<T> = Result<T, String>;
 
@@ -116,12 +116,12 @@ pub struct Parsers {
     pub builtin: Scope,
     pub(super) aliases: FxHashMap<Name, V>,
     /// Each alias's `ParserAliasInfo` and arity (`registerAlias`).
-    pub alias_info: Rc<FxHashMap<Name, AliasInfo>>,
+    pub alias_info: Arc<FxHashMap<Name, AliasInfo>>,
     /// Parser declarations compiled so far, with whether they are leading.
     decls: FxHashMap<Name, (bool, Pid)>,
     removed_decls: FxHashSet<Name>,
     /// The entries of the modules read so far.
-    modules: FxHashMap<String, Rc<Vec<(Option<Name>, Scoped)>>>,
+    modules: FxHashMap<String, Arc<Vec<(Option<Name>, Scoped)>>>,
     /// Import-order prefixes, shared by files whose parser environments overlap.
     scopes: FxHashMap<(usize, String), usize>,
     layers: Vec<Option<Box<Scope>>>,
@@ -141,7 +141,7 @@ pub struct Parsers {
     /// In a forked lane, keep per-lane parser decl/module additions off the zygote's tables.
     lane_mode: bool,
     lane_decls: FxHashMap<Name, Option<(bool, Pid)>>,
-    lane_modules: FxHashMap<String, Rc<Vec<(Option<Name>, Scoped)>>>,
+    lane_modules: FxHashMap<String, Arc<Vec<(Option<Name>, Scoped)>>>,
     lane_aliases: FxHashMap<Name, V>,
 }
 
@@ -207,7 +207,7 @@ impl Host for Plain<'_> {
     }
     /// The namespace scope's `open`s only: no aliases, `protected` names or private names.
     fn resolve_global(&mut self, id: Name, opened: &[Name]) -> Vec<(Name, Vec<Name>)> {
-        let opens = Rc::new(self.ns.opened().into_iter().chain(opened.iter().copied()).map(|ns| crate::elab::OpenDecl::Simple(ns, Vec::new())).collect());
+        let opens = Arc::new(self.ns.opened().into_iter().chain(opened.iter().copied()).map(|ns| crate::elab::OpenDecl::Simple(ns, Vec::new())).collect());
         let current = self.ns.current();
         let mut g = crate::elab::resolve::EnvNames { names: self.names, env: self.env, info: None, private_modules: Vec::new(), opens };
         crate::elab::resolve::resolve_global_name(&mut g, current, id)
@@ -243,7 +243,7 @@ impl Host for PlainStore<'_> {
     fn env(&self) -> &Env { self.env }
     fn env_get(&self, n: Name) -> Option<&crate::env::Const> { self.env.get(self.st, n) }
     fn resolve_global(&mut self, id: Name, opened: &[Name]) -> Vec<(Name, Vec<Name>)> {
-        let opens = Rc::new(self.ns.opened().into_iter().chain(opened.iter().copied()).map(|ns| crate::elab::OpenDecl::Simple(ns, Vec::new())).collect());
+        let opens = Arc::new(self.ns.opened().into_iter().chain(opened.iter().copied()).map(|ns| crate::elab::OpenDecl::Simple(ns, Vec::new())).collect());
         let current = self.ns.current();
         let mut g = crate::elab::resolve::EnvNames { names: &mut self.st.names, env: self.env, info: None, private_modules: Vec::new(), opens };
         crate::elab::resolve::resolve_global_name(&mut g, current, id)
@@ -344,12 +344,12 @@ enum Descr {
     Unary(Name, Box<Descr>),
     Binary(Name, Box<Descr>, Box<Descr>),
     Node(Name, u64, Box<Descr>),
-    NodeWithAntiquot(Rc<str>, Name, Box<Descr>),
-    SepBy { one: bool, p: Box<Descr>, sep: Rc<str>, psep: Box<Descr>, allow_trailing: bool },
+    NodeWithAntiquot(Arc<str>, Name, Box<Descr>),
+    SepBy { one: bool, p: Box<Descr>, sep: Arc<str>, psep: Box<Descr>, allow_trailing: bool },
     TrailingNode(Name, u64, u64, Box<Descr>),
-    Symbol(Rc<str>),
-    NonReservedSymbol(Rc<str>, bool),
-    UnicodeSymbol(Rc<str>, Rc<str>, bool),
+    Symbol(Arc<str>),
+    NonReservedSymbol(Arc<str>, bool),
+    UnicodeSymbol(Arc<str>, Arc<str>, bool),
     Parser(Name),
     Cat(Name, u64),
 }
@@ -358,7 +358,7 @@ impl Parsers {
     /// The structure census's parser entries of the modules read: the zygote's (a lane's inherited) and the lane's
     /// own; and the bytes of an entry.
     pub fn census_module_entries(&self) -> ([usize; 2], usize) {
-        let count = |m: &FxHashMap<String, Rc<Vec<(Option<Name>, Scoped)>>>| m.values().map(|v| v.len()).sum();
+        let count = |m: &FxHashMap<String, Arc<Vec<(Option<Name>, Scoped)>>>| m.values().map(|v| v.len()).sum();
         ([count(&self.modules), count(&self.lane_modules)], std::mem::size_of::<(Option<Name>, Scoped)>())
     }
 
@@ -388,7 +388,7 @@ impl Parsers {
             memo: Memo::default(),
             builtin: Scope { tokens: TokenTable::default(), cats: Default::default(), scoped: Default::default(), deferred_scoped: Default::default(), active: Default::default(), kinds: Default::default() },
             aliases: FxHashMap::default(),
-            alias_info: Rc::default(),
+            alias_info: Arc::default(),
             decls: FxHashMap::default(),
             removed_decls: FxHashSet::default(),
             modules: FxHashMap::default(),
@@ -417,7 +417,7 @@ impl Parsers {
         k: Kinds,
         c: Consts,
         builtin: Scope,
-        alias_info: Rc<FxHashMap<Name, AliasInfo>>,
+        alias_info: Arc<FxHashMap<Name, AliasInfo>>,
         antiquot_expr: Pid,
         header: Pid,
         header_tokens: TokenTable,
@@ -485,8 +485,8 @@ impl Parsers {
         out.into_iter().collect()
     }
 
-    pub(super) fn collect_all_modules(&self) -> Vec<(String, Rc<Vec<(Option<Name>, Scoped)>>)> {
-        let mut out: FxHashMap<String, Rc<Vec<(Option<Name>, Scoped)>>> = FxHashMap::default();
+    pub(super) fn collect_all_modules(&self) -> Vec<(String, Arc<Vec<(Option<Name>, Scoped)>>)> {
+        let mut out: FxHashMap<String, Arc<Vec<(Option<Name>, Scoped)>>> = FxHashMap::default();
         if let Some(flat) = &self.flat {
             for s in flat.ps_modules_table() {
                 if s.name_off != u32::MAX {
@@ -549,7 +549,7 @@ impl Parsers {
         }
     }
 
-    fn module_get(&self, m: &str) -> Option<&Rc<Vec<(Option<Name>, Scoped)>>> {
+    fn module_get(&self, m: &str) -> Option<&Arc<Vec<(Option<Name>, Scoped)>>> {
         if self.lane_mode
             && let Some(es) = self.lane_modules.get(m)
         {
@@ -564,7 +564,7 @@ impl Parsers {
             || self.flat.as_ref().is_some_and(|f| f.ps_module_slice(m).is_some())
     }
 
-    fn module_insert(&mut self, m: String, entries: Rc<Vec<(Option<Name>, Scoped)>>) {
+    fn module_insert(&mut self, m: String, entries: Arc<Vec<(Option<Name>, Scoped)>>) {
         if self.lane_mode {
             self.lane_modules.insert(m, entries);
         } else {
@@ -675,7 +675,7 @@ impl Parsers {
     }
 
     fn builtin_registration(&mut self, src: &mut Src, head: Name, args: &[Expr]) -> R<()> {
-        let empty = Rc::new(Vec::new());
+        let empty = Arc::new(Vec::new());
         if head == self.c.register_category {
             let decl = self.eval(src, |e| e.eval(&empty, args[1]).and_then(|v| e.name(&Eval::thunk(v))))?;
             let behavior = self.eval(src, |e| e.eval(&empty, args[2]))?;
@@ -710,7 +710,7 @@ impl Parsers {
             if let V::App(Head::Ctor(ac), _) = &v {
                 info.arity = *self.c.alias_ctors.get(ac).ok_or("parser alias value")?;
             }
-            Rc::make_mut(&mut self.alias_info).insert(n, info);
+            Arc::make_mut(&mut self.alias_info).insert(n, info);
             // A parser alias (`AliasValue.const`) is also a parser `parserOfStack` may name.
             let parser = if let V::App(Head::Ctor(ac), args) = &v
                 && self.c.alias_ctors.get(ac) == Some(&0)
@@ -753,13 +753,13 @@ impl Parsers {
     /// Shomei: an alias that a library registers for the parser declaration `info.decl`
     /// (`register_parser_alias`).  Lean's table of aliases is one for the process: so is this.
     pub fn add_alias(&mut self, name: Name, info: AliasInfo) {
-        Rc::make_mut(&mut self.alias_info).entry(name).or_insert(info);
+        Arc::make_mut(&mut self.alias_info).entry(name).or_insert(info);
     }
 
     /// Import the metadata used by syntax declarations that apply the runtime's aliases.
     pub fn import_aliases(&mut self, aliases: Vec<(Name, AliasInfo)>) {
         if aliases.iter().any(|(name, _)| !self.alias_info.contains_key(name)) {
-            let infos = Rc::make_mut(&mut self.alias_info);
+            let infos = Arc::make_mut(&mut self.alias_info);
             for (name, info) in aliases {
                 infos.entry(name).or_insert(info);
             }
@@ -842,19 +842,19 @@ impl Parsers {
                 let descr = if in_boot {
                     let mut bsrc = src.builtin();
                     let mut e = Eval::new(&mut bsrc, &mut self.g, &self.k, &mut self.memo);
-                    let r = e.eval(&Rc::new(Vec::new()), val).and_then(|v| Self::force_descr(&self.c.descr_ctors, &mut e, v));
+                    let r = e.eval(&Arc::new(Vec::new()), val).and_then(|v| Self::force_descr(&self.c.descr_ctors, &mut e, v));
                     self.failures.append(&mut e.failures);
                     r?
                 } else {
                     let mut memo = Memo::default();
                     let mut e = Eval::new(src, &mut self.g, &self.k, &mut memo);
-                    let r = e.eval(&Rc::new(Vec::new()), val).and_then(|v| Self::force_descr(&self.c.descr_ctors, &mut e, v));
+                    let r = e.eval(&Arc::new(Vec::new()), val).and_then(|v| Self::force_descr(&self.c.descr_ctors, &mut e, v));
                     self.failures.append(&mut e.failures);
                     r?
                 };
                 self.compile_descr(src, cats, descr)?
             } else {
-                let v = self.eval(src, |e| e.eval(&Rc::new(Vec::new()), val))?;
+                let v = self.eval(src, |e| e.eval(&Arc::new(Vec::new()), val))?;
                 self.compile(src, cats, v)?
             };
             (ty == self.c.descr, p)
@@ -1078,12 +1078,12 @@ impl Parsers {
     pub fn scope_once(&mut self, src: &mut Src, export: &Export, imports: &[Import], is_module: bool) -> Scope {
         let order = export.parser_sources(imports, is_module);
         let mut scope = self.builtin.clone();
-        let mut deferred: FxHashMap<Name, Vec<(Rc<str>, Entry)>> = FxHashMap::default();
+        let mut deferred: FxHashMap<Name, Vec<(Arc<str>, Entry)>> = FxHashMap::default();
         for m in &order {
             self.apply_module_once_deferred(src, export, &mut scope, &mut deferred, m);
         }
         for (ns, list) in deferred {
-            scope.deferred_scoped.insert(ns, Rc::new(list));
+            scope.deferred_scoped.insert(ns, Arc::new(list));
         }
         scope
     }
@@ -1259,7 +1259,7 @@ impl Parsers {
         src: &mut Src,
         export: &Export,
         scope: &mut Scope,
-        deferred: &mut FxHashMap<Name, Vec<(Rc<str>, Entry)>>,
+        deferred: &mut FxHashMap<Name, Vec<(Arc<str>, Entry)>>,
         module: &str,
     ) {
         if export.module_entries_empty(module) {
@@ -1281,10 +1281,10 @@ impl Parsers {
             return;
         }
         let mut cats: FxHashSet<Name> = scope.cats.keys().copied().collect();
-        let mut mod_rc: Option<Rc<str>> = None;
+        let mut mod_rc: Option<Arc<str>> = None;
         for (ns, e) in export.module_entries(module) {
             if let Some(ns) = ns {
-                let mname = mod_rc.get_or_insert_with(|| Rc::from(module)).clone();
+                let mname = mod_rc.get_or_insert_with(|| Arc::from(module)).clone();
                 deferred.entry(ns).or_default().push((mname, e.to_owned()));
                 continue;
             }
@@ -1364,7 +1364,7 @@ impl Parsers {
             Err(_) => false,
         });
         self.failures.truncate(failures);
-        if complete { self.modules.insert(m.to_string(), Rc::new(out)); }
+        if complete { self.modules.insert(m.to_string(), Arc::new(out)); }
     }
 
     /// Read the parser entries of every module of `export` ([`Parsers::compile_module`]), a lanes build's zygote's
@@ -1378,7 +1378,7 @@ impl Parsers {
 
     /// A module's entries, with the namespace each scoped one is scoped to, read once, and whether all of them read:
     /// with [`Failures::Retry`], a module not all of whose entries read is read again the next time.
-    fn module_entries(&mut self, src: &mut Src, export: &Export, scope: &Scope, m: &str, failures: Failures) -> (Rc<Vec<(Option<Name>, Scoped)>>, bool) {
+    fn module_entries(&mut self, src: &mut Src, export: &Export, scope: &Scope, m: &str, failures: Failures) -> (Arc<Vec<(Option<Name>, Scoped)>>, bool) {
         if let Some(es) = self.module_get(m) {
             return (es.clone(), true);
         }
@@ -1400,7 +1400,7 @@ impl Parsers {
                 }
             }
         }
-        let out = Rc::new(out);
+        let out = Arc::new(out);
         if complete || failures == Failures::Keep { self.module_insert(m.to_string(), out.clone()); }
         (out, complete)
     }
@@ -1498,8 +1498,8 @@ impl Parsers {
     }
 
     /// The context a command is parsed in.
-    pub fn ctx(scope: Rc<Scope>) -> Ctx {
-        Ctx { prec: 0, quot_depth: 0, suppress_inside_quot: false, saved_pos: None, forbidden: Rc::new(Vec::new()), scope, opened: Rc::new(Vec::new()), verso: false, verso_module: None }
+    pub fn ctx(scope: Arc<Scope>) -> Ctx {
+        Ctx { prec: 0, quot_depth: 0, suppress_inside_quot: false, saved_pos: None, forbidden: Arc::new(Vec::new()), scope, opened: Arc::new(Vec::new()), verso: false, verso_module: None }
     }
 }
 

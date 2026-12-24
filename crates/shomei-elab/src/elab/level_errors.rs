@@ -20,7 +20,7 @@ pub(super) struct LevelError {
 #[derive(Clone)]
 pub(super) enum LevelMessage {
     Site(LevelErrorSite),
-    Lean(Option<std::rc::Rc<crate::meta::msg_data::MsgData>>),
+    Lean(Option<std::sync::Arc<crate::meta::msg_data::MsgData>>),
 }
 
 pub(super) type LevelErrors = im::Vector<LevelError>;

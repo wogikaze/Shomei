@@ -38,7 +38,7 @@ use crate::meta::R;
 use crate::name::Name;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::VecDeque;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// Lean's `Grind.Config` (`Init/Grind/Config.lean`), the settings a proof depends on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -290,7 +290,7 @@ pub(super) struct InjThm {
 /// Lean's `DelayedTheoremInstance`.
 #[derive(Clone, Debug)]
 pub(super) struct Delayed {
-    pub thm: Rc<Thm>,
+    pub thm: Arc<Thm>,
     pub proof: Expr,
     pub prop: Expr,
     pub generation: u32,
@@ -301,11 +301,11 @@ pub(super) struct Delayed {
 /// branches share, without the symbols met already, and those put back for their next symbol (the newest last).
 #[derive(Clone, Debug, Default)]
 pub(super) struct ThmMap {
-    pub base: Rc<store::ThmStore>,
+    pub base: Arc<store::ThmStore>,
     pub taken: FxHashSet<Name>,
     pub taken_inj: FxHashSet<Name>,
-    pub extra: FxHashMap<Name, Vec<Rc<Thm>>>,
-    pub extra_inj: FxHashMap<Name, Vec<Rc<InjThm>>>,
+    pub extra: FxHashMap<Name, Vec<Arc<Thm>>>,
+    pub extra_inj: FxHashMap<Name, Vec<Arc<InjThm>>>,
     pub erased: FxHashSet<Name>,
 }
 
@@ -313,8 +313,8 @@ pub(super) struct ThmMap {
 pub(super) struct EMatchState {
     pub map: ThmMap,
     pub gmt: u32,
-    pub thms: Vec<Rc<Thm>>,
-    pub new_thms: Vec<Rc<Thm>>,
+    pub thms: Vec<Arc<Thm>>,
+    pub new_thms: Vec<Arc<Thm>>,
     pub num_instances: u32,
     pub num_delayed: u32,
     pub num: u32,
@@ -369,15 +369,15 @@ pub(super) struct Goal {
     pub next_decl: u32,
     pub nodes: FxHashMap<Expr, Node>,
     pub exprs: Vec<Expr>,
-    pub parents: FxHashMap<Expr, Rc<Vec<Expr>>>,
+    pub parents: FxHashMap<Expr, Arc<Vec<Expr>>>,
     pub congr: FxHashMap<CKey, Expr>,
     /// The applications of each head, the newest last (Lean's lists have it first).
-    pub apps: FxHashMap<Head, Rc<Vec<Expr>>>,
+    pub apps: FxHashMap<Head, Arc<Vec<Expr>>>,
     pub indices: FxHashSet<Head>,
     pub todo: Vec<Todo>,
     pub inconsistent: bool,
     pub new_facts: VecDeque<NewFact>,
-    pub ext_thms: FxHashMap<Expr, Rc<Vec<Name>>>,
+    pub ext_thms: FxHashMap<Expr, Arc<Vec<Name>>>,
     pub ematch: EMatchState,
     pub inj_fns: FxHashMap<Expr, InjInfo>,
     pub split: SplitState,
@@ -402,7 +402,7 @@ pub(in crate::elab) struct Exts {
 /// What a function of `useFunCongrAtFn` was found to be, and the other answers a run keeps.
 #[derive(Default)]
 pub(super) struct Memo {
-    pub hcongr: FxHashMap<(Expr, u32), Rc<HCongr>>,
+    pub hcongr: FxHashMap<(Expr, u32), Arc<HCongr>>,
     pub fun_cc: FxHashMap<Name, bool>,
     pub refl_cmp: FxHashMap<Expr, Option<Expr>>,
     pub lawful_eq_cmp: FxHashMap<Expr, Option<Expr>>,
@@ -410,7 +410,7 @@ pub(super) struct Memo {
     pub canon_type: FxHashMap<Expr, Expr>,
     pub thm_counts: FxHashMap<Origin, u32>,
     pub same_type: FxHashMap<(Expr, Expr), bool>,
-    pub hom: Option<Rc<homo::HomoRules>>,
+    pub hom: Option<Arc<homo::HomoRules>>,
 }
 
 /// One run (Lean's `GrindM` and `GoalM` state): what all the branches share, and the branch being worked on.
@@ -419,7 +419,7 @@ pub(super) struct Grind {
     pub n: names::GNames,
     pub sym: SymState,
     pub simp: SimpCtx,
-    pub exts: Rc<Exts>,
+    pub exts: Arc<Exts>,
     pub cheap_cases: bool,
     pub memo: Memo,
     /// What is known of the types' algebra (`Sym.Arith.State`).
@@ -468,11 +468,11 @@ impl Goal {
         }
         r
     }
-    pub fn parents_of(&self, root: Expr) -> Rc<Vec<Expr>> {
+    pub fn parents_of(&self, root: Expr) -> Arc<Vec<Expr>> {
         self.parents.get(&root).cloned().unwrap_or_default()
     }
     /// The applications of `h`, the newest first.
-    pub fn apps_of(&self, h: Head) -> Rc<Vec<Expr>> {
+    pub fn apps_of(&self, h: Head) -> Arc<Vec<Expr>> {
         self.apps.get(&h).cloned().unwrap_or_default()
     }
     pub fn is_congr_root(&self, e: Expr) -> bool {

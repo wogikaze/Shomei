@@ -6,7 +6,7 @@ use crate::name::{Name, Part};
 use crate::syntax::Syntax;
 use num_bigint::{BigInt, BigUint};
 use rustc_hash::FxHashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Debug, PartialEq, Eq)]
 enum NameNode {
@@ -81,11 +81,11 @@ struct RootIndices {
     exprs: Vec<u32>,
 }
 
-/// Syntax and source ranges transported without sharing their thread-local `Rc` nodes.
+/// Syntax and source ranges transported without sharing their thread-local `Arc` nodes.
 pub(crate) struct BranchSyntax(Vec<u8>);
 
 impl BranchSyntax {
-    pub(crate) fn capture(stx: &Syntax, st: &Store, source: &Rc<str>) -> Self {
+    pub(crate) fn capture(stx: &Syntax, st: &Store, source: &Arc<str>) -> Self {
         let value = SyntaxValue::capture(stx, &st.names, source);
         Self(bincode::serialize(&value).expect("branch syntax"))
     }
@@ -367,7 +367,7 @@ impl BranchTerms {
                                 Value::Name(n) => KVal::Name(names[n as usize]),
                                 Value::Nat(n) => KVal::Nat(n),
                                 Value::Int(n) => KVal::Int(n),
-                                Value::Syntax(bytes) => KVal::Syntax(Rc::new(
+                                Value::Syntax(bytes) => KVal::Syntax(Arc::new(
                                     bincode::deserialize::<SyntaxValue>(&bytes)
                                         .expect("syntax metadata"),
                                 )),
@@ -436,14 +436,14 @@ mod tests {
         let literal = source.mk(E::BigNat(literal_index));
         let string_index = source.ex.strs.intern("branch value".into());
         let string = source.mk(E::Str(string_index));
-        let syntax = SyntaxValue::capture(&Syntax::missing(), &source.names, &Rc::<str>::from(""));
+        let syntax = SyntaxValue::capture(&Syntax::missing(), &source.names, &Arc::<str>::from(""));
         let metadata = source.kv(&[
             (name, KVal::Str("text".into())),
             (binder, KVal::Bool(true)),
             (name, KVal::Name(binder)),
             (binder, KVal::Nat(big)),
             (name, KVal::Int((-17).into())),
-            (binder, KVal::Syntax(Rc::new(syntax))),
+            (binder, KVal::Syntax(Arc::new(syntax))),
         ]);
         let root = source.mk(E::MData(metadata, projection));
         let extra_name = source.names.of("only.context.uses.this");
@@ -463,7 +463,7 @@ mod tests {
         assert_eq!(BranchTerms::capture(&target, &copied), original);
 
         let syntax = Syntax::node(name, vec![Syntax::ident(binder), Syntax::atom("proof")]);
-        let source_text: Rc<str> = "proof".into();
+        let source_text: Arc<str> = "proof".into();
         let copied = BranchSyntax::capture(&syntax, &source, &source_text).replay(&mut target);
         assert_eq!(
             target.names.display(copied.kind()),

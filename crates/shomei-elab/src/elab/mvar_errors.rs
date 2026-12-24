@@ -8,7 +8,7 @@ use rustc_hash::FxHashSet;
 pub(super) enum Kind {
     Hole,
     ImplicitArg(Ctx, Expr),
-    Custom(std::rc::Rc<MsgData>),
+    Custom(std::sync::Arc<MsgData>),
 }
 
 #[derive(Clone)]
@@ -56,7 +56,7 @@ pub(in crate::elab) struct MVarErrorsMark {
 pub(in crate::elab) enum ExportedKind {
     Hole,
     ImplicitArg(Ctx, Expr),
-    Custom(std::rc::Rc<MsgData>),
+    Custom(std::sync::Arc<MsgData>),
 }
 
 impl MVarErrors {
@@ -103,7 +103,7 @@ impl<C: Core> Elab<C> {
     pub(super) fn register_custom_error_if_mvar(&mut self, e: Expr, reference: &Syntax, message: impl FnOnce(&mut Self) -> MsgData) {
         let head = self.m.st_ref().app_fn(e);
         if let E::MVar(id) = self.m.st_ref().get(head) {
-            let kind = Kind::Custom(std::rc::Rc::new(message(self)));
+            let kind = Kind::Custom(std::sync::Arc::new(message(self)));
             self.register_mvar_error(id, reference, kind);
         }
     }
@@ -201,7 +201,7 @@ impl<C: Core> Elab<C> {
     fn log_mvar_error(&mut self, info: ErrorInfo, extra: Option<&MsgData>) -> crate::meta::R<()> {
         let (mut lead, separator, ctx, app) = match info.kind {
             Kind::Custom(data) => {
-                let data = std::rc::Rc::unwrap_or_clone(data);
+                let data = std::sync::Arc::unwrap_or_clone(data);
                 let data = match extra {
                     Some(extra) => data.compose_preserving_kind(extra.clone()),
                     None => data,

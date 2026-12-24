@@ -73,7 +73,7 @@ impl<C: Core> Elab<C> {
             if let Node::Node(_, args) = &*t.0 {
                 for (i, child) in args.iter().enumerate() {
                     if let Some(s) = visit(el, child, ty)? {
-                        return Ok(Some(if std::rc::Rc::ptr_eq(&child.0, &s.0) { t.clone() } else { t.set_arg(i, s) }));
+                        return Ok(Some(if std::sync::Arc::ptr_eq(&child.0, &s.0) { t.clone() } else { t.set_arg(i, s) }));
                     }
                 }
                 Ok(None)

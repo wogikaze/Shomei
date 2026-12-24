@@ -7,7 +7,7 @@ use crate::elab::congr::HCongr;
 use crate::expr::{BI, E, Expr};
 use crate::info::CongrArgKind;
 use crate::meta::{R, Transparency as T, err};
-use std::rc::Rc;
+use std::sync::Arc;
 
 impl<C: Core> Elab<C> {
     /// `mkEqProof`: a proof of `a = b`, terms of one class and one type.
@@ -274,11 +274,11 @@ impl<C: Core> Elab<C> {
         })
     }
 
-    fn gr_hcongr_thm(&mut self, g: &mut Grind, f: Expr, n: usize) -> R<Rc<HCongr>> {
+    fn gr_hcongr_thm(&mut self, g: &mut Grind, f: Expr, n: usize) -> R<Arc<HCongr>> {
         if let Some(t) = g.memo.hcongr.get(&(f, n as u32)) {
             return Ok(t.clone());
         }
-        let t = Rc::new(self.at_transparency(T::Default, |me| me.mk_hcongr(f, n))?);
+        let t = Arc::new(self.at_transparency(T::Default, |me| me.mk_hcongr(f, n))?);
         g.memo.hcongr.insert((f, n as u32), t.clone());
         Ok(t)
     }

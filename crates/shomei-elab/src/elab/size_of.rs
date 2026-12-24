@@ -44,7 +44,7 @@ impl<C: Core> Elab<C> {
         let Kind::Induct { all, nnested, .. } = &k.kind else { return Ok(()) };
         let (all, nnested) = (all.clone(), *nnested);
         // The command's constants so far: Lean enables realizations for them after `mkSizeOfInstances`.
-        let block: std::rc::Rc<Vec<Name>> = std::rc::Rc::new(self.effects.consts.iter().map(|c| c.name).collect());
+        let block: std::sync::Arc<Vec<Name>> = std::sync::Arc::new(self.effects.consts.iter().map(|c| c.name).collect());
         if k.unsafe_ || self.is_inductive_predicate_name(ty)? || !self.is_large_eliminating(ty) {
             return Ok(());
         }
@@ -384,7 +384,7 @@ impl<C: Core> Elab<C> {
     /// `mkSizeOfSpecTheorem`: `C.sizeOf_spec : ∀ params insts fields, sizeOf (C params fields) = 1 + sizeOf f₁ + …`,
     /// by reflexivity (by `SizeOfSpecNested.main` for a nested type), with its simp entry and `grind =`, which Lean adds
     /// before it enables realizations for the `block`'s constants.
-    fn mk_size_of_spec(&mut self, t: Name, c: Name, fns: &SizeOfFns, block: &std::rc::Rc<Vec<Name>>) -> R<()> {
+    fn mk_size_of_spec(&mut self, t: Name, c: Name, fns: &SizeOfFns, block: &std::sync::Arc<Vec<Name>>) -> R<()> {
         let Some(ci) = self.m.find(c).cloned() else { return err("unknown constructor") };
         let Kind::Ctor { nparams, .. } = ci.kind else { return err("not a constructor") };
         let Some(Kind::Induct { nparams: inp, .. }) = self.m.find(t).map(|k| k.kind.clone()) else { return err("not an inductive type") };

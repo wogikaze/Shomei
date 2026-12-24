@@ -22,7 +22,7 @@ use crate::name::Name;
 use crate::syntax::Syntax;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// `cbv`'s attribute data in the environment.
 #[derive(Default)]
@@ -58,11 +58,11 @@ pub(super) enum Builtin {
 /// `@[cbv_eval]` theorems).
 pub struct Cbv {
     pub data: CbvData,
-    pub opaque: Rc<FxHashSet<Name>>,
-    eqns: RefCell<FxHashMap<Name, Rc<Theorems>>>,
-    unfolds: RefCell<FxHashMap<Name, Option<Rc<Theorems>>>>,
-    matches: RefCell<FxHashMap<Name, Rc<Theorems>>>,
-    evals: RefCell<FxHashMap<Name, Option<Rc<Theorems>>>>,
+    pub opaque: Arc<FxHashSet<Name>>,
+    eqns: RefCell<FxHashMap<Name, Arc<Theorems>>>,
+    unfolds: RefCell<FxHashMap<Name, Option<Arc<Theorems>>>>,
+    matches: RefCell<FxHashMap<Name, Arc<Theorems>>>,
+    evals: RefCell<FxHashMap<Name, Option<Arc<Theorems>>>>,
     /// Lean's built-in cbv simprocs, by declaration name.
     builtins: FxHashMap<Name, Builtin>,
     /// The opaque guard's unfolding predicate at each transparency.
@@ -128,7 +128,7 @@ impl<C: Core> Elab<C> {
 
     fn cbv_new(&mut self) -> R<Cbv> {
         let data = self.cbv_data()?;
-        let opaque = Rc::new(data.opaque.clone());
+        let opaque = Arc::new(data.opaque.clone());
         let builtins = self.cbv_builtins();
         Ok(Cbv { data, opaque, builtins, eqns: Default::default(), unfolds: Default::default(), matches: Default::default(), evals: Default::default(), guards: Default::default() })
     }
@@ -154,7 +154,7 @@ impl<C: Core> Elab<C> {
             None => {
                 let opaque = cbv.opaque.clone();
                 let red = self.m.info().red.clone();
-                let p: crate::meta::CanUnfold = Rc::new(move |_: &mut crate::meta::Meta, n: Name| {
+                let p: crate::meta::CanUnfold = Arc::new(move |_: &mut crate::meta::Meta, n: Name| {
                     if opaque.contains(&n) {
                         return false;
                     }
@@ -406,7 +406,7 @@ impl<C: Core> Elab<C> {
             Some(t) => t,
             None => {
                 let t = match cbv.data.eval.get(&f) {
-                    Some(names) => Some(Rc::new(self.sym_theorems_of(cx.sym, &names.clone())?)),
+                    Some(names) => Some(Arc::new(self.sym_theorems_of(cx.sym, &names.clone())?)),
                     None => None,
                 };
                 cbv.evals.borrow_mut().insert(f, t.clone());
@@ -419,7 +419,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// Lean's `getEqnTheorems`.
-    fn cbv_eqn_theorems(&mut self, cbv: &Cbv, s: &SymState, f: Name) -> R<Rc<Theorems>> {
+    fn cbv_eqn_theorems(&mut self, cbv: &Cbv, s: &SymState, f: Name) -> R<Arc<Theorems>> {
         if let Some(t) = cbv.eqns.borrow().get(&f) {
             return Ok(t.clone());
         }
@@ -427,18 +427,18 @@ impl<C: Core> Elab<C> {
             Some(names) => self.sym_theorems_of(s, &names)?,
             None => Theorems::default(),
         };
-        let t = Rc::new(t);
+        let t = Arc::new(t);
         cbv.eqns.borrow_mut().insert(f, t.clone());
         Ok(t)
     }
 
     /// Lean's `getUnfoldTheorem` (as a one-theorem set).
-    fn cbv_unfold_theorem(&mut self, cbv: &Cbv, s: &SymState, f: Name) -> R<Option<Rc<Theorems>>> {
+    fn cbv_unfold_theorem(&mut self, cbv: &Cbv, s: &SymState, f: Name) -> R<Option<Arc<Theorems>>> {
         if let Some(t) = cbv.unfolds.borrow().get(&f) {
             return Ok(t.clone());
         }
         let t = match self.unfold_eqn_for(f, true)? {
-            Some(n) => Some(Rc::new(self.sym_theorems_of(s, &[n])?)),
+            Some(n) => Some(Arc::new(self.sym_theorems_of(s, &[n])?)),
             None => None,
         };
         cbv.unfolds.borrow_mut().insert(f, t.clone());
@@ -446,12 +446,12 @@ impl<C: Core> Elab<C> {
     }
 
     /// Lean's `getMatchTheorems`.
-    fn cbv_match_theorems(&mut self, cbv: &Cbv, s: &SymState, m: Name) -> R<Rc<Theorems>> {
+    fn cbv_match_theorems(&mut self, cbv: &Cbv, s: &SymState, m: Name) -> R<Arc<Theorems>> {
         if let Some(t) = cbv.matches.borrow().get(&m) {
             return Ok(t.clone());
         }
         let eqns = self.match_eqns(m)?;
-        let t = Rc::new(self.sym_theorems_of(s, &eqns.eqn_names)?);
+        let t = Arc::new(self.sym_theorems_of(s, &eqns.eqn_names)?);
         cbv.matches.borrow_mut().insert(m, t.clone());
         Ok(t)
     }

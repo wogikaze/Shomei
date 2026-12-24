@@ -110,12 +110,24 @@ impl<C: Core> Elab<C> {
 
     /// Lean's `closeUsingOrAdmit`: `f` on the main goal alone, which it must close (`focusAndDone`); under `recover`,
     /// its failure is logged and the goal admitted, and the other goals remain.
-    pub(crate) fn close_using_or_admit(&mut self, goals: &mut Goals, f: impl FnOnce(&mut Self, &mut Goals) -> R<()>) -> R<()> {
+    pub(crate) fn close_using_or_admit(&mut self, site: &Syntax, goals: &mut Goals, f: impl FnOnce(&mut Self, &mut Goals) -> R<()>) -> R<()> {
         self.prune(goals);
         let Some(&g) = goals.first() else { return err("No goals to be solved") };
-        let mut inner = vec![g];
-        let r = f(self, &mut inner).and_then(|()| self.tactic_done(&mut inner));
-        match r {
+        let f = |me: &mut Self, g: u32| {
+            let mut inner = vec![g];
+            f(me, &mut inner).and_then(|()| me.tactic_done(&mut inner))
+        };
+        // Where a failure is not recovered from, what comes after depends on it.
+        let attempt = if self.tactic_recover { self.sub_proof(site, g, f) } else { Err(f) };
+        let f = match attempt {
+            Ok(r) => {
+                r?;
+                goals.remove(0);
+                return Ok(());
+            }
+            Err(f) => f,
+        };
+        match f(self, g) {
             Ok(()) => {
                 goals.remove(0);
                 Ok(())

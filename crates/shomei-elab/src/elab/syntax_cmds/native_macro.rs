@@ -9,7 +9,7 @@
 //! the specification counts a macro with them among the declarative ones (`language/syntax-extension.md`).
 use crate::name::{Name, Names};
 use crate::syntax::{Info, Node, Pre, Syntax};
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// What a pattern variable is bound to.
 #[derive(Clone, Debug)]
@@ -40,7 +40,7 @@ pub enum Pat {
     /// An identifier, up to macro scopes (`matchesIdent`).
     Ident(Name),
     /// A literal of a kind with its text (`matchesLit`).
-    Lit(Name, Rc<str>),
+    Lit(Name, Arc<str>),
     /// `$xs*` as the only argument of a node: no test; the node's arguments.
     Many(Option<Name>),
     /// `$xs,*` as the only argument of a node: no test; the node's arguments, separators included.
@@ -62,9 +62,9 @@ pub enum Pat {
 /// A quotation's syntax, its antiquotations variables.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Tmpl {
-    Atom(Rc<str>),
+    Atom(Arc<str>),
     /// An atom at the position of the token a variable is bound to (`tk%$x`).
-    AtomAt(Rc<str>, Name),
+    AtomAt(Arc<str>, Name),
     /// An identifier, the names the quotation preresolved it to, and whether the quotation was hygienic (the
     /// `hygiene` option): its identifiers take the expansion's macro scope.
     Ident(Name, Vec<Pre>, bool),
@@ -75,14 +75,14 @@ pub enum Tmpl {
     /// Among a `null` node's arguments, `$xs*`: the elements of `xs`.
     Many(Name),
     /// Among a `null` node's arguments, `$xs,*`: the elements of `xs` with the separator between them.
-    Sep(Name, Rc<str>),
+    Sep(Name, Arc<str>),
     /// Among a `null` node's arguments, `$x?`: `x` when it is there.
     Opt(Name),
     /// Among a `null` node's arguments, `$[…]?`: the contents when every one of `ids` is there.
     OptScope(Vec<Tmpl>, Vec<Name>),
     /// Among a `null` node's arguments, `$[…]*` or `$[…],*`: the contents once for each repetition of `ids`, with
     /// the separator between them if any (`None` for `*`, the empty text for a separator that is no token).
-    ManyScope { each: Box<Tmpl>, ids: Vec<Name>, sep: Option<Rc<str>> },
+    ManyScope { each: Box<Tmpl>, ids: Vec<Name>, sep: Option<Arc<str>> },
 }
 
 /// The node Lean's coercion of an identifier to a syntax kind builds: `mkNode kind #[id, mkNullNode #[]]`.

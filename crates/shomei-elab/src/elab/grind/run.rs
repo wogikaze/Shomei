@@ -11,7 +11,7 @@ use crate::level::LevelStore;
 use crate::meta::{MKind, R, err};
 use crate::name::Name;
 use crate::syntax::Syntax;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// `Grind.Params`: the settings, the theorems given, and the attributes' sets.
 pub(super) struct Params {
@@ -517,7 +517,7 @@ impl<C: Core> Elab<C> {
         let base = self.grind_base(&p.sets, &p.marks);
         let mut exts = base.0;
         if !(p.cases.is_empty() && p.not_cases.is_empty() && p.fun_cc.is_empty() && p.prios.is_empty()) {
-            let e: &mut Exts = Rc::make_mut(&mut exts);
+            let e: &mut Exts = Arc::make_mut(&mut exts);
             for &(c, eager) in &p.cases {
                 e.cases.insert(c);
                 if eager { e.cases_eager.insert(c) } else { e.cases_eager.remove(&c) };
@@ -534,7 +534,7 @@ impl<C: Core> Elab<C> {
         let n = super::names::GNames::new(&mut self.m.st().names);
         // Always split, whatever the attributes say.
         if ![n.and, n.exists, n.true_, n.false_, n.unit, n.empty].iter().all(|c| exts.cases.contains(c) && exts.cases_eager.contains(c)) {
-            let e: &mut Exts = Rc::make_mut(&mut exts);
+            let e: &mut Exts = Arc::make_mut(&mut exts);
             for c in [n.and, n.exists, n.true_, n.false_, n.unit, n.empty] {
                 e.cases.insert(c);
                 e.cases_eager.insert(c);

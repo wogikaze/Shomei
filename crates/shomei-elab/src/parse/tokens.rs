@@ -2,7 +2,6 @@
 //! as parser data holds it.
 use im::HashSet;
 use std::collections::VecDeque;
-use std::rc::Rc;
 use std::sync::Arc;
 
 /// A token, interned for the thread: its text is held once and never freed, so that a token is copied without a write
@@ -225,7 +224,7 @@ impl FlatTrie {
 #[derive(Default, Clone)]
 struct TrieNode {
     /// Children by byte, sorted.
-    next: Vec<(u8, Rc<TrieNode>)>,
+    next: Vec<(u8, Arc<TrieNode>)>,
     /// Whether a token ends here.
     end: bool,
 }
@@ -233,19 +232,19 @@ struct TrieNode {
 #[derive(Clone)]
 pub struct TokenTable {
     base: Option<FlatTrie>,
-    set: Rc<HashSet<TokenStr>>,
-    root: Rc<TrieNode>,
+    set: Arc<HashSet<TokenStr>>,
+    root: Arc<TrieNode>,
 }
 
 impl Default for TokenTable {
     fn default() -> TokenTable {
-        TokenTable { base: None, set: Rc::new(HashSet::default()), root: Rc::new(TrieNode::default()) }
+        TokenTable { base: None, set: Arc::new(HashSet::default()), root: Arc::new(TrieNode::default()) }
     }
 }
 
 impl TokenTable {
     pub(crate) fn from_flat(base: FlatTrie) -> Self {
-        Self { base: Some(base), set: Rc::new(HashSet::default()), root: Rc::new(TrieNode::default()) }
+        Self { base: Some(base), set: Arc::new(HashSet::default()), root: Arc::new(TrieNode::default()) }
     }
 
     /// Encode every token in this table into a BFS-ordered flat trie (`target > node_idx`).
@@ -260,11 +259,11 @@ impl TokenTable {
                 let i = match node.next.binary_search_by_key(&b, |&(c, _)| c) {
                     Ok(i) => i,
                     Err(i) => {
-                        node.next.insert(i, (b, Rc::new(TrieNode::default())));
+                        node.next.insert(i, (b, Arc::new(TrieNode::default())));
                         i
                     }
                 };
-                node = Rc::make_mut(&mut node.next[i].1);
+                node = Arc::make_mut(&mut node.next[i].1);
             }
             node.end = true;
         });
@@ -300,7 +299,7 @@ impl TokenTable {
     }
 
     pub fn shares_root(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.root, &other.root)
+        Arc::ptr_eq(&self.root, &other.root)
             && match (&self.base, &other.base) {
                 (None, None) => true,
                 (Some(a), Some(b)) => a.same_as(b),
@@ -312,17 +311,17 @@ impl TokenTable {
         if tk.is_empty() || self.contains(tk) {
             return;
         }
-        Rc::make_mut(&mut self.set).insert(TokenStr::new(tk));
-        let mut node = Rc::make_mut(&mut self.root);
+        Arc::make_mut(&mut self.set).insert(TokenStr::new(tk));
+        let mut node = Arc::make_mut(&mut self.root);
         for &b in tk.as_bytes() {
             let i = match node.next.binary_search_by_key(&b, |&(c, _)| c) {
                 Ok(i) => i,
                 Err(i) => {
-                    node.next.insert(i, (b, Rc::new(TrieNode::default())));
+                    node.next.insert(i, (b, Arc::new(TrieNode::default())));
                     i
                 }
             };
-            node = Rc::make_mut(&mut node.next[i].1);
+            node = Arc::make_mut(&mut node.next[i].1);
         }
         node.end = true;
     }
@@ -351,10 +350,10 @@ impl TokenTable {
         if !self.set.contains(tk) {
             return;
         }
-        Rc::make_mut(&mut self.set).remove(tk);
+        Arc::make_mut(&mut self.set).remove(tk);
         let all: Vec<TokenStr> = self.set.iter().copied().collect();
         let base = self.base.take();
-        *self = TokenTable { base, set: Rc::new(HashSet::default()), root: Rc::new(TrieNode::default()) };
+        *self = TokenTable { base, set: Arc::new(HashSet::default()), root: Arc::new(TrieNode::default()) };
         for t in all {
             self.insert(&t);
         }

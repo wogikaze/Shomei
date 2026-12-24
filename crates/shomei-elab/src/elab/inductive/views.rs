@@ -7,7 +7,7 @@ use crate::meta::{ErrMsg, Ex, HintSuggestion, R, err};
 use crate::name::Name;
 use crate::syntax::{Node, Syntax};
 use rustc_hash::FxHashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 struct DeclRef {
     name: Name,
@@ -83,7 +83,7 @@ impl<C: Core> Elab<C> {
         })
     }
 
-    pub(in crate::elab) fn structure_view(&mut self, cmd: &Syntax, owner: Name) -> R<Rc<StructureView>> {
+    pub(in crate::elab) fn structure_view(&mut self, cmd: &Syntax, owner: Name) -> R<Arc<StructureView>> {
         let reference = cmd.arg(1);
         let body = reference.arg(4);
         let extends = reference.arg(3).arg(0);
@@ -201,11 +201,11 @@ impl<C: Core> Elab<C> {
             return self.with_ref(&field.id, |me| err(format!("Invalid field name `{}`: This is the name of the structure constructor",
                 me.m.st_ref().names.display(field.name))));
         }
-        Ok(Rc::new(StructureView { name: owner, reference, ctor, ctor_ref, parents, legacy_result, fields }))
+        Ok(Arc::new(StructureView { name: owner, reference, ctor, ctor_ref, parents, legacy_result, fields }))
     }
 
     pub(in crate::elab) fn declaration_range_entry(&self, name: Name, range: &Syntax, selection: &Syntax) -> Syntax {
-        let span = |s: &Syntax| Syntax::with_info(Node::Atom(Rc::from("")), s.synth_info());
+        let span = |s: &Syntax| Syntax::with_info(Node::Atom(Arc::from("")), s.synth_info());
         Syntax::node(self.k.null, vec![Syntax::ident(name), span(range), span(selection)])
     }
 
@@ -228,7 +228,7 @@ impl<C: Core> Elab<C> {
 
     /// `inductiveSyntaxToView` and `checkNoInductiveNameConflicts`. The range extension
     /// uses resolved names; conflict checking compares the underlying user names.
-    pub(in crate::elab) fn prepare_inductive_views(&mut self, cmds: &[Syntax], names: &[Name], structures: &[Option<Rc<StructureView>>], coinductive: bool, inherit_meta: bool) -> R<bool> {
+    pub(in crate::elab) fn prepare_inductive_views(&mut self, cmds: &[Syntax], names: &[Name], structures: &[Option<Arc<StructureView>>], coinductive: bool, inherit_meta: bool) -> R<bool> {
         let mut refs = Vec::new();
         let mut field_ranges = Vec::new();
         for ((cmd, &owner), structure) in cmds.iter().zip(names).zip(structures) {

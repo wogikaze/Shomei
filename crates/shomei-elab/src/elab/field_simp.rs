@@ -18,7 +18,7 @@ use crate::syntax::Syntax;
 use num_bigint::BigInt;
 use num_traits::{One, Signed, Zero};
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::Arc;
 
 const NS: &str = "Mathlib.Tactic.FieldSimp.";
 const CG: &str = "CommGroupWithZero";
@@ -81,23 +81,23 @@ struct Field {
     zero: Expr,
     one: Expr,
     /// The same as Mathlib's code takes it for what it writes back, under `inferInstance`.
-    shown: Option<Rc<Field>>,
+    shown: Option<Arc<Field>>,
 }
 
 /// How a side condition is proved.
 #[derive(Clone)]
 enum Disch {
     /// `FieldSimp.discharge`, with the simp arguments of the call.
-    Default(Rc<SimpCtx>),
+    Default(Arc<SimpCtx>),
     /// The tactic given.
-    Tactic(Rc<SimpCtx>),
+    Tactic(Arc<SimpCtx>),
 }
 
 /// The runs of `simp` of `field_simp`: the traversal, and the one after each step.
 #[derive(Clone)]
 struct Recurse {
-    main: Rc<SimpCtx>,
-    clean: Rc<SimpCtx>,
+    main: Arc<SimpCtx>,
+    clean: Arc<SimpCtx>,
 }
 
 /// One call of the tactic.
@@ -106,7 +106,7 @@ struct Run {
     atoms: Atoms,
     disch: Disch,
     recurse: Option<Recurse>,
-    fields: Rc<RefCell<Vec<Rc<Field>>>>,
+    fields: Arc<RefCell<Vec<Arc<Field>>>>,
 }
 
 /// The step of the traversal of `parent`; `root` when it is the expression the tactic was given.
@@ -218,7 +218,7 @@ impl<C: Core> Elab<C> {
         self.mk_const_app(&format!("{NS}{name}"), &[f.t.u], &all)
     }
 
-    fn mk_field(&mut self, t: Ty, cg: Expr, shown: Option<Rc<Field>>) -> R<Field> {
+    fn mk_field(&mut self, t: Ty, cg: Expr, shown: Option<Arc<Field>>) -> R<Field> {
         let us = [t.u];
         let gz = self.inst_path(t, CG, cg, GZ)?;
         let mul = self.hop(t, "HMul.hMul", "instHMul", "Mul", CG, cg)?;
@@ -242,15 +242,15 @@ impl<C: Core> Elab<C> {
     }
 
     /// The type of `x` as a commutative group with zero.
-    fn field_of(&mut self, run: &Run, x: Expr) -> R<Rc<Field>> {
+    fn field_of(&mut self, run: &Run, x: Expr) -> R<Arc<Field>> {
         let t = self.infer_ty(x)?;
         let cg = self.nn_synth(CG, t)?;
         if let Some(f) = run.fields.borrow().iter().find(|f| f.cg == cg && f.t.ty == t.ty) {
             return Ok(f.clone());
         }
         let shown = self.infer_instance(t, CG, cg);
-        let shown = Rc::new(self.mk_field(t, shown, None)?);
-        let f = Rc::new(self.mk_field(t, cg, Some(shown))?);
+        let shown = Arc::new(self.mk_field(t, shown, None)?);
+        let f = Arc::new(self.mk_field(t, cg, Some(shown))?);
         run.fields.borrow_mut().push(f.clone());
         Ok(f)
     }
@@ -1131,7 +1131,7 @@ impl<C: Core> Elab<C> {
     fn field_subexpressions(&mut self, run: &Run, parent: Expr, root: bool) -> R<SRes> {
         let Some(cfg) = &run.recurse else { return Ok(SRes::same(parent)) };
         let mut ctx = (*cfg.main).clone();
-        ctx.tool = ToolStep::Field(Rc::new(FieldStep { run: run.clone(), parent, root }));
+        ctx.tool = ToolStep::Field(Arc::new(FieldStep { run: run.clone(), parent, root }));
         self.simp_main(&mut ctx, parent)
     }
 
@@ -1165,12 +1165,12 @@ impl<C: Core> Elab<C> {
         let disch = if disch.nargs() > 0 {
             let mut ctx = SimpCtx::new(Vec::new(), SimpCfg::default());
             ctx.disch = self.discharger(disch);
-            Disch::Tactic(Rc::new(ctx))
+            Disch::Tactic(Arc::new(ctx))
         } else {
             let simp = self.m.n("simp");
             let mut ctx = self.mk_simp_context(&null, false, args, SimpKind::Simp, simp, goals)?.ctx;
             ctx.cfg.contextual = true;
-            Disch::Default(Rc::new(ctx))
+            Disch::Default(Arc::new(ctx))
         };
         Ok(Run { atoms: self.atoms(Transparency::Reducible)?, disch, recurse: None, fields: Default::default() })
     }
@@ -1184,7 +1184,7 @@ impl<C: Core> Elab<C> {
         inner.lean_simproc_post = Default::default();
         inner.simprocs = true;
         self.lean_meta_simprocs(&mut inner, false, &[], &[])?;
-        let run = Run { atoms: self.atoms(Transparency::Reducible)?, disch: Disch::Default(Rc::new(inner)), recurse: None, fields: Default::default() };
+        let run = Run { atoms: self.atoms(Transparency::Reducible)?, disch: Disch::Default(Arc::new(inner)), recurse: None, fields: Default::default() };
         let r = self.observing(|me| {
             let r = me.field_reduce_prop(&run, e)?;
             let mut undo = SimpCtx::new(Vec::new(), SimpCfg::default());
@@ -1218,7 +1218,7 @@ impl<C: Core> Elab<C> {
         clean.only_base = true;
         clean.simprocs = false;
         self.add_local_thms(&mut clean, &builtins)?;
-        run.recurse = Some(Recurse { main: Rc::new(main), clean: Rc::new(clean) });
+        run.recurse = Some(Recurse { main: Arc::new(main), clean: Arc::new(clean) });
         let how = How { what: "field_simp", error_if_unchanged: true, close_from_hyp: true, nondep_props: false };
         self.transform_at_location(&how, &stx.arg(3), goals, &mut |me, _, e| {
             let zeta = me.m.enter_zeta_delta(false, Default::default());

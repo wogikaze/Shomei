@@ -601,8 +601,8 @@ impl Meta {
     /// an earlier entry that added the same to the same sets made them (`Info::entered_simp`), the others one by one.
     pub(crate) fn apply_entered_records(
         &mut self,
-        simp: &std::rc::Rc<[crate::record::Record]>,
-        defeq_tags: &std::rc::Rc<[(bool, Name)]>,
+        simp: &std::sync::Arc<[crate::record::Record]>,
+        defeq_tags: &std::sync::Arc<[(bool, Name)]>,
         other: &[crate::record::Record],
     ) {
         if !simp.is_empty() || !defeq_tags.is_empty() {

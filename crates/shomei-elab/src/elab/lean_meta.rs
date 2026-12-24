@@ -1,16 +1,16 @@
 //! leap-elab's boundary to interpreted Lean code, of which the ported meta layer names a few things.  Shomei runs no
 //! Lean code (D6): what would cross the boundary does not exist, and messages keep their native form.
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// A message with what is needed to format it later: the reader of the context it was made in.
 #[derive(Clone)]
-pub(crate) struct StructuredMessage(Rc<(Rc<crate::meta::projection::DiagnosticReader>, crate::meta::Msg)>);
+pub(crate) struct StructuredMessage(Arc<(Arc<crate::meta::projection::DiagnosticReader>, crate::meta::Msg)>);
 
 impl StructuredMessage {
     pub(crate) fn native(reader: crate::meta::projection::DiagnosticReader, message: crate::meta::Msg) -> Self {
-        StructuredMessage(Rc::new((Rc::new(reader), message)))
+        StructuredMessage(Arc::new((Arc::new(reader), message)))
     }
-    pub(crate) fn reader(&self) -> &Rc<crate::meta::projection::DiagnosticReader> {
+    pub(crate) fn reader(&self) -> &Arc<crate::meta::projection::DiagnosticReader> {
         &self.0.0
     }
     pub(crate) fn message(&self) -> &crate::meta::Msg {
@@ -127,7 +127,7 @@ pub enum LeanMethod {
     Default,
     NoOp,
     DoneSame,
-    Custom(Rc<LeanFn>),
+    Custom(Arc<LeanFn>),
 }
 
 /// A discharger written in Lean.
@@ -213,7 +213,7 @@ pub(in crate::elab) struct Captures;
 /// A command scope's settings, in the order they were set.
 #[derive(Clone, Debug, Default)]
 pub struct ScopeOptions {
-    entries: Rc<Vec<(String, String)>>,
+    entries: Arc<Vec<(String, String)>>,
 }
 
 impl ScopeOptions {
@@ -221,10 +221,10 @@ impl ScopeOptions {
         self.entries.iter()
     }
     pub(in crate::elab) fn push(&mut self, setting: (String, String)) {
-        Rc::make_mut(&mut self.entries).push(setting);
+        Arc::make_mut(&mut self.entries).push(setting);
     }
     pub(in crate::elab) fn pop(&mut self) {
-        Rc::make_mut(&mut self.entries).pop();
+        Arc::make_mut(&mut self.entries).pop();
     }
 }
 
@@ -247,11 +247,11 @@ pub(super) fn with_file_source<C: Core, T>(f: impl FnOnce(&str) -> T) -> T {
 }
 
 thread_local! {
-    static FILE_SOURCE: std::cell::RefCell<std::rc::Rc<str>> = std::cell::RefCell::new("".into());
+    static FILE_SOURCE: std::cell::RefCell<std::sync::Arc<str>> = std::cell::RefCell::new("".into());
 }
 
 /// Set the source text of the file this thread elaborates.
-pub fn set_file_source(text: std::rc::Rc<str>) {
+pub fn set_file_source(text: std::sync::Arc<str>) {
     FILE_SOURCE.with(|source| *source.borrow_mut() = text);
 }
 
@@ -264,7 +264,7 @@ pub(in crate::elab) struct LeanRegistration(Never);
 pub(crate) struct CongrView(Never);
 
 impl CongrView {
-    pub(crate) fn get(&self, _c: &Name) -> Option<&Rc<[crate::info::CongrThm]>> {
+    pub(crate) fn get(&self, _c: &Name) -> Option<&Arc<[crate::info::CongrThm]>> {
         self.0.absurd()
     }
 }
@@ -423,6 +423,11 @@ pub fn unknown_option(name: &str) {
 /// What was met and is not supported since the last call.
 pub fn take_unsupported() -> Vec<String> {
     UNSUPPORTED.with(|u| std::mem::take(&mut *u.borrow_mut()))
+}
+
+/// Put back what was taken by [`take_unsupported`].
+pub(crate) fn note_unsupported(what: Vec<String>) {
+    UNSUPPORTED.with(|u| drop(u.borrow_mut().splice(0..0, what)));
 }
 
 /// What a declaration that the kernel has not checked yet is to Lean code.

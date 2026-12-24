@@ -12,7 +12,7 @@ use crate::level::Level;
 use crate::meta::{MKind, R, err};
 use rustc_hash::FxHashMap;
 use std::collections::BTreeMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 pub(in crate::elab) type Var = u32;
 
@@ -20,7 +20,7 @@ pub(in crate::elab) type Var = u32;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::elab) enum AE {
     Var(Var),
-    Op(Rc<AE>, Rc<AE>),
+    Op(Arc<AE>, Arc<AE>),
 }
 
 /// `AC.Seq`: a word, never empty.
@@ -168,22 +168,22 @@ pub(in crate::elab) struct Cn {
 #[derive(Clone, Debug)]
 pub(in crate::elab) enum H {
     Core(Expr, Expr, AE, AE),
-    EraseDup(Rc<Cn>),
-    Erase0(Rc<Cn>),
-    Swap(Rc<Cn>),
-    SimpExact(bool, Rc<Cn>, Rc<Cn>),
-    SimpAc(bool, Seq, Rc<Cn>, Rc<Cn>),
-    SimpSuffix(bool, Seq, Rc<Cn>, Rc<Cn>),
-    SimpPrefix(bool, Seq, Rc<Cn>, Rc<Cn>),
-    SimpMiddle(bool, Seq, Seq, Rc<Cn>, Rc<Cn>),
-    SuperposeAc(Seq, Seq, Seq, Rc<Cn>, Rc<Cn>),
-    Superpose(Seq, Seq, Seq, Rc<Cn>, Rc<Cn>),
-    AcIdempotent(Var, Rc<Cn>),
-    HeadIdempotent(Var, Rc<Cn>),
-    TailIdempotent(Var, Rc<Cn>),
+    EraseDup(Arc<Cn>),
+    Erase0(Arc<Cn>),
+    Swap(Arc<Cn>),
+    SimpExact(bool, Arc<Cn>, Arc<Cn>),
+    SimpAc(bool, Seq, Arc<Cn>, Arc<Cn>),
+    SimpSuffix(bool, Seq, Arc<Cn>, Arc<Cn>),
+    SimpPrefix(bool, Seq, Arc<Cn>, Arc<Cn>),
+    SimpMiddle(bool, Seq, Seq, Arc<Cn>, Arc<Cn>),
+    SuperposeAc(Seq, Seq, Seq, Arc<Cn>, Arc<Cn>),
+    Superpose(Seq, Seq, Seq, Arc<Cn>, Arc<Cn>),
+    AcIdempotent(Var, Arc<Cn>),
+    HeadIdempotent(Var, Arc<Cn>),
+    TailIdempotent(Var, Arc<Cn>),
     Refl(Seq),
-    EraseDupRhs(Rc<Cn>),
-    Erase0Rhs(Rc<Cn>),
+    EraseDupRhs(Arc<Cn>),
+    Erase0Rhs(Arc<Cn>),
 }
 
 /// The part of `Struct` that never changes.
@@ -201,16 +201,16 @@ pub(in crate::elab) struct OpInfo {
 /// `Struct`.
 #[derive(Clone, Debug)]
 pub(in crate::elab) struct OpState {
-    pub i: Rc<OpInfo>,
+    pub i: Arc<OpInfo>,
     next_id: u32,
     pub vars: Vec<Expr>,
     var_of: FxHashMap<Expr, Var>,
     denote: FxHashMap<Expr, AE>,
     entries: Vec<(Expr, AE)>,
     /// By the length of the left side, then the age.
-    queue: BTreeMap<(usize, u32), Rc<Cn>>,
-    basis: Vec<Rc<Cn>>,
-    diseqs: Vec<Rc<Cn>>,
+    queue: BTreeMap<(usize, u32), Arc<Cn>>,
+    basis: Vec<Arc<Cn>>,
+    diseqs: Vec<Arc<Cn>>,
     recheck: bool,
 }
 
@@ -228,15 +228,15 @@ pub(in crate::elab) struct AcState {
 struct EqData {
     e: Expr,
     r: AE,
-    c: Rc<Cn>,
+    c: Arc<Cn>,
 }
 
 impl Cn {
-    fn with(self: &Rc<Cn>, lhs: Seq, rhs: Seq, h: H) -> Rc<Cn> {
-        Rc::new(Cn { lhs, rhs, h, id: self.id, ne: self.ne })
+    fn with(self: &Arc<Cn>, lhs: Seq, rhs: Seq, h: H) -> Arc<Cn> {
+        Arc::new(Cn { lhs, rhs, h, id: self.id, ne: self.ne })
     }
     /// `cleanup`: `eraseDup` and `erase0`.
-    fn cleanup(self: Rc<Cn>, i: &OpInfo) -> Rc<Cn> {
+    fn cleanup(self: Arc<Cn>, i: &OpInfo) -> Arc<Cn> {
         let mut c = self.dedup(i);
         if i.neutral.is_some() {
             let (l, r) = (c.lhs.erase0(), c.rhs.erase0());
@@ -247,7 +247,7 @@ impl Cn {
         c
     }
     /// `eraseDup`.
-    fn dedup(self: Rc<Cn>, i: &OpInfo) -> Rc<Cn> {
+    fn dedup(self: Arc<Cn>, i: &OpInfo) -> Arc<Cn> {
         if i.idempotent.is_none() {
             return self;
         }
@@ -256,7 +256,7 @@ impl Cn {
     }
     /// `simplifyLhsWithA`, `simplifyLhsWithAC` and those of the right side: `self` with the side on which the left side of
     /// `d` was found rewritten.
-    fn rewrite(self: &Rc<Cn>, d: &Rc<Cn>, f: Found, left: bool) -> Rc<Cn> {
+    fn rewrite(self: &Arc<Cn>, d: &Arc<Cn>, f: Found, left: bool) -> Arc<Cn> {
         let (d1, c1) = (d.clone(), self.clone());
         let (s, h) = match f {
             Found::Exact => (d.rhs.clone(), H::SimpExact(left, d1, c1)),
@@ -268,14 +268,14 @@ impl Cn {
         if left { self.with(s, self.rhs.clone(), h) } else { self.with(self.lhs.clone(), s, h) }
     }
     /// `EqCnstr.orient`.
-    fn orient(self: Rc<Cn>) -> Rc<Cn> {
+    fn orient(self: Arc<Cn>) -> Arc<Cn> {
         if self.rhs.cmp(&self.lhs).is_gt() { self.with(self.rhs.clone(), self.lhs.clone(), H::Swap(self.clone())) } else { self }
     }
 }
 
 impl OpState {
     /// `findSimpA?` and `findSimpAC?`.
-    fn find(&self, s: &Seq) -> Option<(Rc<Cn>, Found)> {
+    fn find(&self, s: &Seq) -> Option<(Arc<Cn>, Found)> {
         self.basis.iter().find_map(|c| Some((c.clone(), self.part(&c.lhs, s)?)))
     }
     fn part(&self, a: &Seq, s: &Seq) -> Option<Found> {
@@ -290,17 +290,17 @@ impl OpState {
         if self.i.comm.is_some() { s.sort() } else { s }
     }
     /// `mkEqCnstr`.
-    fn eq(&mut self, lhs: Seq, rhs: Seq, h: H) -> Rc<Cn> {
+    fn eq(&mut self, lhs: Seq, rhs: Seq, h: H) -> Arc<Cn> {
         let id = self.next_id;
         self.next_id += 1;
-        Rc::new(Cn { lhs, rhs, h, id, ne: false })
+        Arc::new(Cn { lhs, rhs, h, id, ne: false })
     }
     /// `addToQueue`.
-    fn enqueue(&mut self, c: Rc<Cn>) {
+    fn enqueue(&mut self, c: Arc<Cn>) {
         self.queue.entry((c.lhs.0.len(), c.id)).or_insert(c);
     }
     /// `addToQueue'`.
-    fn enqueue0(&mut self, c: Rc<Cn>) {
+    fn enqueue0(&mut self, c: Arc<Cn>) {
         let c = if self.i.neutral.is_some() && c.rhs.0.contains(&0) {
             c.with(c.lhs.erase0(), c.rhs.erase0(), H::Erase0(c.clone()))
         } else {
@@ -309,7 +309,7 @@ impl OpState {
         self.enqueue(c);
     }
     /// `superposeA`.
-    fn superpose_a(&mut self, a: &Rc<Cn>, b: &Rc<Cn>) {
+    fn superpose_a(&mut self, a: &Arc<Cn>, b: &Arc<Cn>) {
         if let Some((p, c, s)) = a.lhs.superpose(&b.lhs) {
             let (l, r) = (Seq::concat(&a.rhs.0, &s.0), Seq::concat(&p.0, &b.rhs.0));
             let c = self.eq(l, r, H::Superpose(p, c, s, a.clone(), b.clone()));
@@ -399,7 +399,7 @@ impl<C: Core> Elab<C> {
             None => None,
         };
         let o = g.g.ac.ops.len();
-        let i = Rc::new(OpInfo { ty, u, op, assoc, comm, idempotent, neutral: inst.map(|n| n.0) });
+        let i = Arc::new(OpInfo { ty, u, op, assoc, comm, idempotent, neutral: inst.map(|n| n.0) });
         g.g.ac.ops.push(OpState {
             i,
             next_id: 0,
@@ -462,7 +462,7 @@ impl<C: Core> Elab<C> {
             Some((op, a, b)) if op == g.g.ac.ops[o].i.op => self.with_inc_rec_depth(|me| {
                 let a = me.ac_reify(g, o, a)?;
                 let b = me.ac_reify(g, o, b)?;
-                Ok(AE::Op(Rc::new(a), Rc::new(b)))
+                Ok(AE::Op(Arc::new(a), Arc::new(b)))
             }),
             _ => Ok(AE::Var(self.ac_var(g, o, e)?)),
         }
@@ -490,7 +490,7 @@ impl<C: Core> Elab<C> {
     // `Eq`.
 
     /// `simplifyA` and `simplifyAC`: `c` with the rules of the basis.
-    fn ac_simplify(&mut self, g: &mut Grind, o: usize, c: Rc<Cn>) -> Rc<Cn> {
+    fn ac_simplify(&mut self, g: &mut Grind, o: usize, c: Arc<Cn>) -> Arc<Cn> {
         let i = g.g.ac.ops[o].i.clone();
         let mut c = c.cleanup(&i);
         loop {
@@ -511,7 +511,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `DiseqCnstr.assert`.
-    fn ac_assert_diseq(&mut self, g: &mut Grind, o: usize, c: Rc<Cn>) -> R<()> {
+    fn ac_assert_diseq(&mut self, g: &mut Grind, o: usize, c: Arc<Cn>) -> R<()> {
         let i = g.g.ac.ops[o].i.clone();
         let c = self.ac_simplify(g, o, c.dedup(&i));
         if c.lhs == c.rhs {
@@ -522,7 +522,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `superposeWith`.
-    fn ac_superpose(&mut self, g: &mut Grind, o: usize, c: &Rc<Cn>) -> R<()> {
+    fn ac_superpose(&mut self, g: &mut Grind, o: usize, c: &Arc<Cn>) -> R<()> {
         if c.lhs.0.len() == 1 {
             return Ok(());
         }
@@ -574,7 +574,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `addToBasisAfterSimp`.
-    fn ac_add_basis(&mut self, g: &mut Grind, o: usize, c: Rc<Cn>) -> R<()> {
+    fn ac_add_basis(&mut self, g: &mut Grind, o: usize, c: Arc<Cn>) -> R<()> {
         // `simplifyBasis`.
         let s = &mut g.g.ac.ops[o];
         let mut kept = vec![];
@@ -587,7 +587,7 @@ impl<C: Core> Elab<C> {
                     e = e.rewrite(&c, f, left);
                 }
             }
-            if Rc::ptr_eq(&d, &e) { kept.push(d) } else { s.enqueue(e) }
+            if Arc::ptr_eq(&d, &e) { kept.push(d) } else { s.enqueue(e) }
         }
         g.g.ac.ops[o].basis = kept;
         self.ac_superpose(g, o, &c)?;
@@ -599,7 +599,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `EqCnstr.addToBasis`, or `EqCnstr.assert` for a new equation, which waits in the queue unless it is of a variable.
-    fn ac_add_eq(&mut self, g: &mut Grind, o: usize, c: Rc<Cn>, new: bool) -> R<()> {
+    fn ac_add_eq(&mut self, g: &mut Grind, o: usize, c: Arc<Cn>, new: bool) -> R<()> {
         let c = self.ac_simplify(g, o, c);
         if c.lhs == c.rhs {
             return Ok(());
@@ -638,13 +638,13 @@ impl<C: Core> Elab<C> {
     pub(super) fn ac_new_diseq(&mut self, g: &mut Grind, a: Expr, b: Expr) -> R<()> {
         for o in self.ac_common(g, a, b) {
             let (lhs, rhs, h) = self.ac_core(g, o, a, b)?;
-            self.ac_assert_diseq(g, o, Rc::new(Cn { lhs, rhs, h, id: 0, ne: true }))?;
+            self.ac_assert_diseq(g, o, Arc::new(Cn { lhs, rhs, h, id: 0, ne: true }))?;
         }
         Ok(())
     }
 
     /// `EqCnstr.simplifyRHS`.
-    fn ac_simplify_rhs(&mut self, g: &mut Grind, o: usize, mut c: Rc<Cn>) -> Rc<Cn> {
+    fn ac_simplify_rhs(&mut self, g: &mut Grind, o: usize, mut c: Arc<Cn>) -> Arc<Cn> {
         let i = g.g.ac.ops[o].i.clone();
         loop {
             let start = c.clone();
@@ -667,7 +667,7 @@ impl<C: Core> Elab<C> {
             if let Some((d, f)) = g.g.ac.ops[o].find(&c.rhs) {
                 c = c.rewrite(&d, f, false);
             }
-            if Rc::ptr_eq(&c, &start) {
+            if Arc::ptr_eq(&c, &start) {
                 return c;
             }
         }

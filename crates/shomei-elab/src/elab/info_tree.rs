@@ -136,7 +136,7 @@ pub enum Tree {
 }
 
 /// Hole assignments saved with a speculative elaboration. A snapshot shares the existing tree bodies.
-pub type InfoAssignment = im::HashMap<u32, std::rc::Rc<Tree>, rustc_hash::FxBuildHasher>;
+pub type InfoAssignment = im::HashMap<u32, std::sync::Arc<Tree>, rustc_hash::FxBuildHasher>;
 
 /// The trees of an asynchronous theorem's proof a frozen tree has as the hole named `.0` (`elabAsync`'s
 /// `lazyAssignment`).
@@ -389,7 +389,7 @@ impl<C: Core> Elab<C> {
         let r = f(self);
         let mut trees = self.pop_info_frame();
         if let Some(t) = trees.pop() {
-            self.info.assignment.insert(m, std::rc::Rc::new(t));
+            self.info.assignment.insert(m, std::sync::Arc::new(t));
         }
         r
     }

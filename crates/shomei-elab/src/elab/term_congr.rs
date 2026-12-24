@@ -10,7 +10,7 @@ use crate::expr::{BI, E, Expr, KVal};
 use crate::meta::{Ex, MKind, R, Transparency as T, err};
 use crate::syntax::{Node, Syntax};
 use rustc_hash::FxHashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// The mark of a hole's annotation, and the scope counter's value when the hole was made.
 const FOR_LHS: &str = "congrHoleForLhs";
@@ -21,7 +21,7 @@ const INDEX: &str = "congrHoleIndex";
 struct Congruence {
     lhs: Expr,
     rhs: Expr,
-    proof: Option<Rc<How>>,
+    proof: Option<Arc<How>>,
 }
 
 enum How {
@@ -247,7 +247,7 @@ impl<C: Core> Elab<C> {
     /// `CongrResult.mk'`.
     fn congruence_by(&mut self, lhs: Expr, rhs: Expr, proof: Expr) -> Congruence {
         let refl = self.is_eq_refl(proof);
-        Congruence { lhs, rhs, proof: (!refl).then(|| Rc::new(How::Proof { lhs, rhs, proof })) }
+        Congruence { lhs, rhs, proof: (!refl).then(|| Arc::new(How::Proof { lhs, rhs, proof })) }
     }
 
     fn is_eq_refl(&mut self, e: Expr) -> bool {
@@ -592,7 +592,7 @@ impl<C: Core> Elab<C> {
                 let (lhs, rhs) = (one.lhs, two.rhs);
                 let proof = match (&one.proof, &two.proof) {
                     (None, p) | (p, None) => p.clone(),
-                    _ => Some(Rc::new(How::Trans(one, two))),
+                    _ => Some(Arc::new(How::Trans(one, two))),
                 };
                 return Ok(Congruence { lhs, rhs, proof });
             } else {

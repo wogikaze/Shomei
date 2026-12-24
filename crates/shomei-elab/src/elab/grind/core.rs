@@ -6,12 +6,12 @@ use crate::core::Core;
 use crate::elab::Elab;
 use crate::expr::{E, Expr};
 use crate::meta::{R, Transparency as T};
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// What merging two classes leaves to tell the solvers (`PendingSolverPropagations`).
 enum Pending {
     Eq(Solver, Expr, Expr),
-    Diseqs(Solver, Rc<Vec<Expr>>),
+    Diseqs(Solver, Arc<Vec<Expr>>),
 }
 
 impl<C: Core> Elab<C> {
@@ -182,7 +182,7 @@ impl<C: Core> Elab<C> {
         CKey::App(parts.into())
     }
 
-    fn gr_remove_parents(&mut self, g: &mut Grind, root: Expr) -> Rc<Vec<Expr>> {
+    fn gr_remove_parents(&mut self, g: &mut Grind, root: Expr) -> Arc<Vec<Expr>> {
         let parents = g.g.parents_of(root);
         for &p in parents.iter() {
             if self.gr_congr_relevant(g, p) && g.g.is_congr_root(p) {
@@ -690,7 +690,7 @@ impl<C: Core> Elab<C> {
     pub(super) fn gr_note_app(&mut self, g: &mut Grind, e: Expr) {
         let h = self.gr_head(e);
         g.g.indices.insert(h);
-        Rc::make_mut(g.g.apps.entry(h).or_default()).push(e);
+        Arc::make_mut(g.g.apps.entry(h).or_default()).push(e);
     }
 
     pub(super) fn gr_whnf_d(&mut self, e: Expr) -> R<Expr> {
@@ -705,7 +705,7 @@ impl<C: Core> Elab<C> {
 
 /// `ParentSet.insert` (`List.insert`): a parent not among them yet comes first.
 fn insert_parent(g: &mut Goal, root: Expr, parent: Expr) {
-    let ps = Rc::make_mut(g.parents.entry(root).or_default());
+    let ps = Arc::make_mut(g.parents.entry(root).or_default());
     if !ps.contains(&parent) {
         ps.insert(0, parent);
     }

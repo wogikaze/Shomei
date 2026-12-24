@@ -191,15 +191,15 @@ impl Info {
     /// The simp sets an earlier entry of Lean code's environment made by applying the simp set records `records`
     /// (theorems, declarations to unfold, their equation lemmas) to the module's current ones, taken as the module's:
     /// what applying them makes ([`Info::simp_entries`]). An entry is kept only where no local simp scope is open.
-    pub(crate) fn entered_simp(&mut self, records: &std::rc::Rc<[Record]>, defeq_tags: &std::rc::Rc<[(bool, Name)]>) -> bool {
+    pub(crate) fn entered_simp(&mut self, records: &std::sync::Arc<[Record]>, defeq_tags: &std::sync::Arc<[(bool, Name)]>) -> bool {
         if !self.saved_simp.is_empty() {
             return false;
         }
-        let made = self.simp_entries.borrow().kept.iter()
+        let made = self.simp_entries.lock().unwrap().kept.iter()
             .find(|e| e.from.0.is(&self.simp_data) && e.from.1.is(&self.big_lits) && e.from.2.is(&self.simp_sets)
                 && self.defeq.same_identity(&e.from.3) && self.backward_defeq.same_identity(&e.from.4)
-                && (std::rc::Rc::ptr_eq(&e.records, records) || e.records.as_ref() == records.as_ref())
-                && (std::rc::Rc::ptr_eq(&e.defeq_tags, defeq_tags) || e.defeq_tags.as_ref() == defeq_tags.as_ref()))
+                && (std::sync::Arc::ptr_eq(&e.records, records) || e.records.as_ref() == records.as_ref())
+                && (std::sync::Arc::ptr_eq(&e.defeq_tags, defeq_tags) || e.defeq_tags.as_ref() == defeq_tags.as_ref()))
             .map(|e| e.to.clone());
         let Some((sets, big_lits, defeq, backward_defeq)) = made else { return false };
         self.simp_data = sets;
@@ -219,11 +219,11 @@ impl Info {
     }
 
     /// The module's simp and defeq sets are what an entry applying `records` and `defeq_tags` made of `from`.
-    pub(crate) fn keep_entered_simp(&self, from: SimpIdentity, records: std::rc::Rc<[Record]>, defeq_tags: std::rc::Rc<[(bool, Name)]>) {
+    pub(crate) fn keep_entered_simp(&self, from: SimpIdentity, records: std::sync::Arc<[Record]>, defeq_tags: std::sync::Arc<[(bool, Name)]>) {
         if !self.saved_simp.is_empty() {
             return;
         }
-        let kept = &mut self.simp_entries.borrow_mut().kept;
+        let kept = &mut self.simp_entries.lock().unwrap().kept;
         if kept.len() == SIMP_ENTRIES { kept.remove(0); }
         kept.push(SimpEntry {
             from: from.0, records, defeq_tags,
@@ -263,12 +263,12 @@ impl Info {
 
     /// While `entering`, the simp set changes are an entry's ([`Info::simp_entries`]).
     pub(crate) fn enter_simp(&self, entering: bool) {
-        self.simp_entries.borrow_mut().entering = entering;
+        self.simp_entries.lock().unwrap().entering = entering;
     }
 
     /// The module's own change to its simp sets ends the kept entries.
     pub(super) fn forget_entered_simp(&self) {
-        let mut entries = self.simp_entries.borrow_mut();
+        let mut entries = self.simp_entries.lock().unwrap();
         if !entries.entering {
             entries.kept.clear();
         }
@@ -408,7 +408,7 @@ impl Info {
             Record::Instance { name, class, priority, synth_order, scope, keys: ks } => {
                 let e = InstEntry {
                     name: *name, class: class.unwrap_or(Name::ANON), prio: priority.clone(),
-                    synth_order: std::rc::Rc::new(synth_order.clone()), scope: *scope, module,
+                    synth_order: std::sync::Arc::new(synth_order.clone()), scope: *scope, module,
                 };
                 let idx = self.instances.len() as u32;
                 let keys = keys(names, &mut self.big_lits, ks);
@@ -867,7 +867,7 @@ mod tests {
         let keys = vec![Key::Star];
         let add = |s: &mut SimpSet, t| s.add_thm(None, t);
         info.update_simp_set(set, None, thm(keys.clone(), true, 10), add);
-        let records: std::rc::Rc<[Record]> = std::rc::Rc::from([Record::SimpUnfold { set, unfold: Name(8), scope: None }]);
+        let records: std::sync::Arc<[Record]> = std::sync::Arc::from([Record::SimpUnfold { set, unfold: Name(8), scope: None }]);
         let saved = info.clone();
         let from = info.simp_identity();
         info.enter_simp(true);
@@ -876,7 +876,7 @@ mod tests {
         let mut fresh = saved.clone();
         fresh.update_simp_set(set, None, second.clone(), add);
         info.update_simp_set(set, None, second, add);
-        let no_defeq: std::rc::Rc<[(bool, Name)]> = std::rc::Rc::from([]);
+        let no_defeq: std::sync::Arc<[(bool, Name)]> = std::sync::Arc::from([]);
         info.keep_entered_simp(from, records.clone(), no_defeq.clone());
         info.enter_simp(false);
         let made = info.simp_data.clone();
@@ -887,10 +887,10 @@ mod tests {
         drop(fresh);
         // Other records, or sets the module changed since, are entered anew.
         info.restore(saved.clone());
-        assert!(!info.entered_simp(&std::rc::Rc::from([Record::SimpUnfold { set, unfold: Name(9), scope: None }]), &no_defeq));
+        assert!(!info.entered_simp(&std::sync::Arc::from([Record::SimpUnfold { set, unfold: Name(9), scope: None }]), &no_defeq));
         drop(saved);
         info.update_simp_set(set, None, thm(keys.clone(), true, 30), add);
-        assert!(info.simp_entries.borrow().kept.is_empty(), "the module's own addition drops the kept entries");
+        assert!(info.simp_entries.lock().unwrap().kept.is_empty(), "the module's own addition drops the kept entries");
         assert!(!info.entered_simp(&records, &no_defeq));
     }
 
@@ -1195,7 +1195,8 @@ impl Clone for Info {
             simp_sets: self.simp_sets.clone(),
             simp_data: self.simp_data.clone(),
             saved_simp: self.saved_simp.clone(),
-            simp_entries: self.simp_entries.clone(),
+            // What the entries of Lean code made is of the copy it was made with (which may be another thread's).
+            simp_entries: Default::default(),
             simp_restage_delta: None,
             inst_restage_delta: None,
             simprocs: self.simprocs.clone(),

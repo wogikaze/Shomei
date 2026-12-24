@@ -25,13 +25,13 @@ use crate::expr::{BI, E, Expr};
 use crate::level::{LNode, Level};
 use crate::name::Name;
 use rustc_hash::FxHashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
-/// Append-only set backed by a shared base (`Rc`) and a small local overlay, so cloning for view switches
+/// Append-only set backed by a shared base (`Arc`) and a small local overlay, so cloning for view switches
 /// (`XCache::environment`) or mutating in a forked lane never clones or CoWs the inherited base table.
 #[derive(Clone, Default)]
 struct LayeredSet {
-    base: Rc<rustc_hash::FxHashSet<Name>>,
+    base: Arc<rustc_hash::FxHashSet<Name>>,
     own: rustc_hash::FxHashSet<Name>,
     frozen: bool,
 }
@@ -45,7 +45,7 @@ impl LayeredSet {
     #[inline]
     fn insert(&mut self, key: Name) {
         if self.contains(&key) { return; }
-        if !self.frozen && self.own.is_empty() && let Some(base) = Rc::get_mut(&mut self.base) {
+        if !self.frozen && self.own.is_empty() && let Some(base) = Arc::get_mut(&mut self.base) {
             base.insert(key);
         } else {
             self.own.insert(key);
@@ -74,7 +74,7 @@ pub struct XCache {
     /// The instances' names and all their prefixes.
     inst_prefixes: LayeredSet,
     /// The serialized local instances of the contexts met in this declaration (see `xkey`), exact (`[0]`) and alpha (`[1]`).
-    inst_blocks: [FxHashMap<Vec<u32>, Rc<InstBlock>>; 2],
+    inst_blocks: [FxHashMap<Vec<u32>, Arc<InstBlock>>; 2],
     /// The shapes of the terms keys met in this declaration (`None`: a term no key writes), exact (`[0]`) and alpha (`[1]`).
     shaped: [FxHashMap<Expr, Option<Shaped>>; 2],
     /// The declaration `inst_blocks` and `shaped` belong to, by its set of looked-up constants, and the first term
@@ -149,8 +149,8 @@ pub struct XKey {
 #[derive(Clone)]
 struct Shaped {
     id: u32,
-    vars: Option<Rc<[(bool, u32)]>>,
-    lvars: Option<Rc<[u32]>>,
+    vars: Option<Arc<[(bool, u32)]>>,
+    lvars: Option<Arc<[u32]>>,
 }
 
 /// Of a shape: its tree's number of tokens, and where in it the last subterm starts.
@@ -254,7 +254,7 @@ impl Meta {
         // tree has more (or fewer), for its size limit.
         let checkpoint = self.st.ex.checkpoint_lens().0;
         let alias_ver = self.st.fvar_alias_ver;
-        if !Rc::ptr_eq(&self.xcache.blocks_of.0, &self.found)
+        if !Arc::ptr_eq(&self.xcache.blocks_of.0, &self.found)
             || self.xcache.blocks_of.1 != checkpoint
             || self.xcache.blocks_of.2 != alias_ver
         {
@@ -281,7 +281,7 @@ impl Meta {
                 }
                 // Types with metavariables may change; others are fixed for the declaration.
                 if !aliased && lvars.is_empty() && vars.iter().all(|v| v.0) {
-                    self.xcache.inst_blocks[slot].insert(insts.to_vec(), Rc::new((toks.clone(), vars.clone(), lvars.clone(), extra)));
+                    self.xcache.inst_blocks[slot].insert(insts.to_vec(), Arc::new((toks.clone(), vars.clone(), lvars.clone(), extra)));
                 }
                 (toks, vars, lvars, extra)
             }
@@ -531,7 +531,7 @@ impl Meta {
     fn shape_of(&mut self, e: Expr, alpha: bool) -> Option<(Shaped, bool)> {
         let mut toks = std::mem::take(&mut self.xcache.shape_toks);
         toks.clear();
-        let leaf = |toks: Vec<u32>, vars: Option<Rc<[(bool, u32)]>>, lvars: Option<Rc<[u32]>>, clean: bool, me: &mut Self| {
+        let leaf = |toks: Vec<u32>, vars: Option<Arc<[(bool, u32)]>>, lvars: Option<Arc<[u32]>>, clean: bool, me: &mut Self| {
             let len = toks.len() as u64;
             let id = me.intern_shape(&toks, len, 0);
             me.xcache.shape_toks = toks;
@@ -553,11 +553,11 @@ impl Meta {
             E::FVar(i) => {
                 let i = if self.st.fvar_alias.is_empty() { i } else { self.st.fvar_root(i) };
                 toks.extend([1, 0]);
-                return leaf(toks, Some(Rc::from([(true, i)])), None, true, self);
+                return leaf(toks, Some(Arc::from([(true, i)])), None, true, self);
             }
             E::MVar(i) => {
                 toks.extend([2, 0]);
-                return leaf(toks, Some(Rc::from([(false, i)])), None, true, self);
+                return leaf(toks, Some(Arc::from([(false, i)])), None, true, self);
             }
             E::Nat(k) => {
                 toks.extend([9, k as u32, (k >> 32) as u32]);
@@ -848,7 +848,7 @@ fn number<T: PartialEq + Copy>(vars: &mut Vec<T>, v: T) -> u32 {
 
 /// The variables of a term whose subterms have `shaped`'s (by `of`), first occurrence first, writing into `toks`
 /// the numbers of each subterm's but the first's.
-fn merge<T: PartialEq + Copy>(shaped: &[Shaped], toks: &mut Vec<u32>, of: impl Fn(&Shaped) -> &Option<Rc<[T]>>) -> Option<Rc<[T]>> {
+fn merge<T: PartialEq + Copy>(shaped: &[Shaped], toks: &mut Vec<u32>, of: impl Fn(&Shaped) -> &Option<Arc<[T]>>) -> Option<Arc<[T]>> {
     let first = of(&shaped[0]).clone();
     let mut grown: Option<Vec<T>> = None;
     for s in &shaped[1..] {

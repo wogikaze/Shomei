@@ -7,7 +7,7 @@ use num_bigint::BigInt;
 use num_integer::Integer;
 use num_traits::{One, Signed, Zero};
 use crate::lean_map::LeanMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 pub type Int = BigInt;
 /// `Lean.Omega.Coeffs` (`List Int`): lengths matter, as for the library's lists.
@@ -189,10 +189,10 @@ impl crate::lean_map::LeanHash for Coeffs {
 #[derive(Debug)]
 pub enum Just {
     Assumption(usize),
-    Tidy(Rc<Fact>),
-    Combine(Rc<Fact>, Rc<Fact>),
-    Combo(Int, Rc<Fact>, Int, Rc<Fact>),
-    Bmod(Int, Int, usize, Rc<Fact>),
+    Tidy(Arc<Fact>),
+    Combine(Arc<Fact>, Arc<Fact>),
+    Combo(Int, Arc<Fact>, Int, Arc<Fact>),
+    Bmod(Int, Int, usize, Arc<Fact>),
 }
 
 /// Lean's `Fact`: coefficients, a constraint on their dot product with the atoms, and why.
@@ -204,14 +204,14 @@ pub struct Fact {
 }
 
 impl Fact {
-    pub fn tidy(f: Rc<Fact>) -> Rc<Fact> {
+    pub fn tidy(f: Arc<Fact>) -> Arc<Fact> {
         match tidy(&f.constraint, &f.coeffs) {
-            Some((s, x)) => Rc::new(Fact { coeffs: x, constraint: s, just: Just::Tidy(f) }),
+            Some((s, x)) => Arc::new(Fact { coeffs: x, constraint: s, just: Just::Tidy(f) }),
             None => f,
         }
     }
-    pub fn combo(a: &Int, f: &Rc<Fact>, b: &Int, g: &Rc<Fact>) -> Rc<Fact> {
-        Rc::new(Fact {
+    pub fn combo(a: &Int, f: &Arc<Fact>, b: &Int, g: &Arc<Fact>) -> Arc<Fact> {
+        Arc::new(Fact {
             coeffs: combo(a, &f.coeffs, b, &g.coeffs),
             constraint: Constraint::combo(a, &f.constraint, b, &g.constraint),
             just: Just::Combo(a.clone(), f.clone(), b.clone(), g.clone()),
@@ -223,12 +223,12 @@ impl Fact {
 #[derive(Clone, Default)]
 pub struct Problem {
     pub num_vars: usize,
-    pub constraints: LeanMap<Coeffs, Rc<Fact>>,
+    pub constraints: LeanMap<Coeffs, Arc<Fact>>,
     /// The coefficients of exact constraints (Lean's `Std.HashSet Coeffs`; never removed from).
     pub equalities: LeanMap<Coeffs, ()>,
-    pub eliminations: Vec<(Rc<Fact>, usize, Int)>,
+    pub eliminations: Vec<(Arc<Fact>, usize, Int)>,
     /// The fact proving an impossible constraint, once found.
-    pub contradiction: Option<Rc<Fact>>,
+    pub contradiction: Option<Arc<Fact>>,
 }
 
 /// What `dealWithHardEquality` needs from the atom table: the index of the atom
@@ -245,7 +245,7 @@ impl Problem {
         self.constraints.is_empty()
     }
 
-    fn insert_constraint(&mut self, f: Rc<Fact>) {
+    fn insert_constraint(&mut self, f: Arc<Fact>) {
         if f.constraint.is_impossible() {
             self.contradiction = Some(f);
             return;
@@ -257,7 +257,7 @@ impl Problem {
         }
     }
 
-    pub fn add_constraint(&mut self, f: Rc<Fact>) {
+    pub fn add_constraint(&mut self, f: Arc<Fact>) {
         if !self.possible() {
             return;
         }
@@ -273,7 +273,7 @@ impl Problem {
                 } else if r == f.constraint {
                     self.insert_constraint(f);
                 } else {
-                    let g = Rc::new(Fact { coeffs: f.coeffs.clone(), constraint: r, just: Just::Combine(f, k) });
+                    let g = Arc::new(Fact { coeffs: f.coeffs.clone(), constraint: r, just: Just::Combine(f, k) });
                     self.insert_constraint(g);
                 }
             }
@@ -299,7 +299,7 @@ impl Problem {
     }
 
     /// Lean's `replayEliminations`.
-    pub fn replay_eliminations(&self, f: Rc<Fact>) -> Rc<Fact> {
+    pub fn replay_eliminations(&self, f: Arc<Fact>) -> Arc<Fact> {
         let mut g = f;
         for (e, i, s) in self.eliminations.iter().rev() {
             let y = coeffs_get(&g.coeffs, *i);
@@ -334,7 +334,7 @@ impl Problem {
         let (Some(r), Some(_)) = (&f.constraint.lo, &f.constraint.hi) else { return };
         let m = min_nat_abs(c) + Int::one();
         let i = atoms.bmod_atom(&m, c);
-        let g = Rc::new(Fact {
+        let g = Arc::new(Fact {
             coeffs: bmod_coeffs(&m, i, c),
             constraint: Constraint::exact(bmod(r, &m)),
             just: Just::Bmod(m, r.clone(), i, f),
@@ -355,16 +355,16 @@ impl Problem {
     /// `addInequality`/`addEquality`: `const + coeffs · atoms ≥ 0` (or `= 0`), assumption `i`.
     pub fn add_assumption(&mut self, constant: &Int, coeffs: Coeffs, exact: bool, i: usize) {
         let s = if exact { Constraint::exact(-constant) } else { Constraint { lo: Some(-constant), hi: None } };
-        let f = Rc::new(Fact { coeffs, constraint: s, just: Just::Assumption(i) });
+        let f = Arc::new(Fact { coeffs, constraint: s, just: Just::Assumption(i) });
         let f = Fact::tidy(self.replay_eliminations(f));
         self.add_constraint(f);
     }
 
     fn fourier_motzkin(&mut self) {
         struct Data {
-            irrelevant: Vec<Rc<Fact>>,
-            lower: Vec<(Rc<Fact>, Int)>,
-            upper: Vec<(Rc<Fact>, Int)>,
+            irrelevant: Vec<Arc<Fact>>,
+            lower: Vec<(Arc<Fact>, Int)>,
+            upper: Vec<(Arc<Fact>, Int)>,
             lower_exact: bool,
             upper_exact: bool,
         }

@@ -1,15 +1,15 @@
 //! Scoped entries and native macros in the layers of the environments that contain them. The projected
 //! entries stay shared with the engine, and the journal keeps entries when another environment is selected.
 use crate::record::{MODULE_LAYER, RecordLayer};
-use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 pub struct LocalEntries<T> {
-    items: Rc<Vec<T>>,
+    items: Arc<Vec<T>>,
     /// The layer of each item, empty while every item is the module's.
-    layers: Rc<Vec<RecordLayer>>,
+    layers: Arc<Vec<RecordLayer>>,
     /// Insertion order while earlier environments can still restore entries that were taken out of `items`.
-    journal: Option<Rc<Vec<LocalEntry<T>>>>,
+    journal: Option<Arc<Vec<LocalEntry<T>>>>,
 }
 
 #[derive(Clone, Debug)]
@@ -21,7 +21,7 @@ struct LocalEntry<T> {
 
 impl<T> Default for LocalEntries<T> {
     fn default() -> Self {
-        LocalEntries { items: Rc::new(Vec::new()), layers: Rc::new(Vec::new()), journal: None }
+        LocalEntries { items: Arc::new(Vec::new()), layers: Arc::new(Vec::new()), journal: None }
     }
 }
 
@@ -35,11 +35,11 @@ impl<T> std::ops::Deref for LocalEntries<T> {
 impl<T: Clone> LocalEntries<T> {
     /// The module's entries `items`.
     pub fn of_module(items: Vec<T>) -> Self {
-        LocalEntries { items: Rc::new(items), layers: Rc::new(Vec::new()), journal: None }
+        LocalEntries { items: Arc::new(items), layers: Arc::new(Vec::new()), journal: None }
     }
 
     /// The entries as one shared vector.
-    pub fn shared(&self) -> &Rc<Vec<T>> {
+    pub fn shared(&self) -> &Arc<Vec<T>> {
         &self.items
     }
 
@@ -49,21 +49,21 @@ impl<T: Clone> LocalEntries<T> {
 
     fn push_in_view(&mut self, item: T, layer: RecordLayer, visible: bool) {
         if self.journal.is_none() && !visible {
-            self.journal = Some(Rc::new(self.entries().collect()));
+            self.journal = Some(Arc::new(self.entries().collect()));
         }
         if let Some(journal) = &mut self.journal {
-            Rc::make_mut(journal).push(LocalEntry { layer, item: item.clone(), visible });
+            Arc::make_mut(journal).push(LocalEntry { layer, item: item.clone(), visible });
         }
         if !visible {
             return;
         }
         if layer != MODULE_LAYER || !self.layers.is_empty() {
             if self.layers.is_empty() {
-                self.layers = Rc::new(vec![MODULE_LAYER; self.items.len()]);
+                self.layers = Arc::new(vec![MODULE_LAYER; self.items.len()]);
             }
-            Rc::make_mut(&mut self.layers).push(layer);
+            Arc::make_mut(&mut self.layers).push(layer);
         }
-        Rc::make_mut(&mut self.items).push(item);
+        Arc::make_mut(&mut self.items).push(item);
     }
 
     fn entries(&self) -> impl Iterator<Item = LocalEntry<T>> + '_ {
@@ -111,15 +111,15 @@ impl<T: Clone> LocalEntries<T> {
             None => self.layers.iter().any(|&layer| visibility(layer) == Some(false)),
         };
         if !changed { return; }
-        let mut journal = self.journal.take().unwrap_or_else(|| Rc::new(self.entries().collect()));
-        for entry in Rc::make_mut(&mut journal) {
+        let mut journal = self.journal.take().unwrap_or_else(|| Arc::new(self.entries().collect()));
+        for entry in Arc::make_mut(&mut journal) {
             if let Some(visible) = visibility(entry.layer) { entry.visible = visible; }
         }
         let (items, layers): (Vec<T>, Vec<RecordLayer>) = journal.iter().filter(|x| x.visible).map(|x| (x.item.clone(), x.layer)).unzip();
         let layers = if layers.iter().all(|&l| l == MODULE_LAYER) { Vec::new() } else { layers };
         self.journal = (items.len() < journal.len()).then_some(journal);
-        self.items = Rc::new(items);
-        self.layers = Rc::new(layers);
+        self.items = Arc::new(items);
+        self.layers = Arc::new(layers);
     }
 
     pub(super) fn settle_layers(&mut self) { self.journal = None; }

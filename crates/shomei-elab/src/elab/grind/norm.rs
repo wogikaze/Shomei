@@ -55,7 +55,7 @@ impl<C: Core> Elab<C> {
         self.lean_meta_simprocs(&mut ctx, true, &sets, &[])?;
         let names = super::names::GNames::new(&mut self.m.st().names);
         let sym = self.sym_new(Default::default());
-        ctx.grind = Some(std::rc::Rc::new((names, sym)));
+        ctx.grind = Some(std::sync::Arc::new((names, sym)));
         Ok(ctx)
     }
 

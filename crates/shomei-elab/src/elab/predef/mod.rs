@@ -460,7 +460,7 @@ impl<C: Core> Elab<C> {
             }
         }
         let names: Vec<Name> = clique.iter().map(|p| p.name).collect();
-        let info = std::rc::Rc::new(fun_ind::RecEqnInfo::Structural { decl_names: names.clone(), rec_arg_pos: nr.rec_arg_pos.clone(), perms: nr.perms.clone() });
+        let info = std::sync::Arc::new(fun_ind::RecEqnInfo::Structural { decl_names: names.clone(), rec_arg_pos: nr.rec_arg_pos.clone(), perms: nr.perms.clone() });
         let all = Block::of(names[0], names.clone());
         for mut p in nr.preds {
             p.value = self.erase_rec_app_syntax(p.value);
@@ -501,7 +501,7 @@ impl<C: Core> Elab<C> {
     pub(super) fn wf_recursion(&mut self, clique: &[PreDef], measures: Vec<Option<termination::TerminationMeasure>>, target: Name, group: &mut PreDefGroup) -> R<Option<Elaborated>> {
         let mut nr = self.wf_non_rec(clique, measures)?;
         let names: Vec<Name> = clique.iter().map(|p| p.name).collect();
-        let info = std::rc::Rc::new(fun_ind::RecEqnInfo::Wf { decl_names: names.clone(), non_rec: nr.unary.name, ap: nr.ap.clone(), perms: nr.perms.clone() });
+        let info = std::sync::Arc::new(fun_ind::RecEqnInfo::Wf { decl_names: names.clone(), non_rec: nr.unary.name, ap: nr.ap.clone(), perms: nr.perms.clone() });
         let (info_non_rec, info_perms) = (nr.unary.name, nr.perms.clone());
         // `registerEqnsInfo` (`WF.eqnInfoExt`, which functional induction reads), unless the clique is all theorems
         // or all propositions.

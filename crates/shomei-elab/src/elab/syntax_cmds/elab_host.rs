@@ -7,7 +7,7 @@ use crate::parse::parsers::AliasInfo;
 use crate::parse::engine::Scope;
 use crate::syntax::Syntax;
 use rustc_hash::FxHashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// The declaration ranges of the definitions a syntax command makes: the parser definitions', the category
 /// declaration's (with its name), and the other definitions', each a range and a selection, or none.
@@ -21,9 +21,9 @@ pub struct SyntaxRanges {
 /// The parser state a command was parsed in, the parser aliases, and the file's text.
 #[derive(Clone)]
 pub struct ParserView {
-    pub scope: Rc<Scope>,
-    pub aliases: Rc<FxHashMap<Name, AliasInfo>>,
-    pub src: Rc<str>,
+    pub scope: Arc<Scope>,
+    pub aliases: Arc<FxHashMap<Name, AliasInfo>>,
+    pub src: Arc<str>,
 }
 
 impl<C: crate::core::Core> crate::elab::Elab<C> {

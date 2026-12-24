@@ -16,8 +16,8 @@ use shomei_elab::driver::{FileElab, ImportOf, Syntax};
 use shomei_elab::expr::{E, Expr};
 use shomei_host::{Host, HostError, Workspace};
 use shomei_store::{Decl, ExprId, NameId};
+use std::sync::Arc;
 use std::collections::BTreeMap;
-use std::rc::Rc;
 use std::time::Instant;
 
 type Result<T> = std::result::Result<T, HostError>;
@@ -198,6 +198,7 @@ pub fn check_display(host: &Host, workspace: &Workspace, options: &StatementOpti
                 optimistic: None,
                 proofs: false,
                 ahead: &[],
+                parts: None,
             };
             if wanted {
                 // The theorems the file declares, as they are written.
@@ -448,7 +449,7 @@ fn read_back(
             item.reason = Some(("the text does not parse".to_string(), None));
             continue;
         };
-        let syntax: Syntax = parsed.commands.get(k).map(|c| Rc::new(c.syntax.clone()) as Rc<dyn shomei_elab::elab::lean_meta::SyntaxView>);
+        let syntax: Syntax = parsed.commands.get(k).map(|c| Arc::new(c.syntax.clone()) as Arc<dyn shomei_elab::elab::lean_meta::SyntaxView>);
         let began = Instant::now();
         let (read, outcome) = elab.term(&tree, &item.levels, !item.part, syntax.clone());
         if progress && began.elapsed().as_secs_f64() > 1.0 {

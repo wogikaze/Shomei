@@ -18,26 +18,26 @@ use num_bigint::BigInt;
 use num_traits::{One, Pow, Signed, Zero};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// The parts of a derivation.
 #[derive(Clone)]
 enum Node {
-    E(Rc<EqC>),
-    D(Rc<DvdC>),
-    L(Rc<LeC>),
-    N(Rc<DiseqC>),
-    S(Rc<CooperSplit>),
+    E(Arc<EqC>),
+    D(Arc<DvdC>),
+    L(Arc<LeC>),
+    N(Arc<DiseqC>),
+    S(Arc<CooperSplit>),
 }
 
 impl Node {
     fn ptr(&self) -> *const () {
         match self {
-            Node::E(c) => Rc::as_ptr(c).cast(),
-            Node::D(c) => Rc::as_ptr(c).cast(),
-            Node::L(c) => Rc::as_ptr(c).cast(),
-            Node::N(c) => Rc::as_ptr(c).cast(),
-            Node::S(c) => Rc::as_ptr(c).cast(),
+            Node::E(c) => Arc::as_ptr(c).cast(),
+            Node::D(c) => Arc::as_ptr(c).cast(),
+            Node::L(c) => Arc::as_ptr(c).cast(),
+            Node::N(c) => Arc::as_ptr(c).cast(),
+            Node::S(c) => Arc::as_ptr(c).cast(),
         }
     }
     fn of(h: &Unsat, out: &mut Vec<Node>) {
@@ -323,7 +323,7 @@ impl<C: Core> Elab<C> {
         }
     }
     /// `var_eq`: that the variable of `e` is `k`, by the equation `c`.
-    fn cp_var_eq(&mut self, g: &mut Grind, cx: &mut Cx, ep: usize, e: Expr, k: &BigInt, c: &Rc<EqC>) -> R<Expr> {
+    fn cp_var_eq(&mut self, g: &mut Grind, cx: &mut Cx, ep: usize, e: Expr, k: &BigInt, c: &Arc<EqC>) -> R<Expr> {
         let h = self.cp_eq(g, cx, ep, c)?;
         let x = self.cp_var_of(cx, ep, e)?;
         let (x, k, p) = (self.cp_v(cx, ep, x), self.mk_int_lit(k), self.cp_p(cx, ep, &c.p));
@@ -336,7 +336,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `mkMulEqProof`'s `go`.
-    fn cp_mul(&mut self, g: &mut Grind, cx: &mut Cx, ep: usize, e: Expr, v: Option<Expr>, cs: &[(Expr, BigInt, Rc<EqC>)]) -> R<MulEq> {
+    fn cp_mul(&mut self, g: &mut Grind, cx: &mut Cx, ep: usize, e: Expr, v: Option<Expr>, cs: &[(Expr, BigInt, Arc<EqC>)]) -> R<MulEq> {
         let Some((a, b)) = self.cut_bin(e, g.n.hmul, &INT_MUL) else {
             if v == Some(e) {
                 return Ok(MulEq::Var(BigInt::one(), e, self.cut_thm("eq_one_mul", &[e])));
@@ -396,7 +396,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `mkDivEqProof` and `mkModEqProof`.
-    fn cp_div(&mut self, g: &mut Grind, cx: &mut Cx, ep: usize, k: &BigInt, y: Option<Var>, c: &Rc<EqC>, r: &EqC, div: bool) -> R<Expr> {
+    fn cp_div(&mut self, g: &mut Grind, cx: &mut Cx, ep: usize, k: &BigInt, y: Option<Var>, c: &Arc<EqC>, r: &EqC, div: bool) -> R<Expr> {
         let (a, b) = self.cp_operands(cx, ep, r)?;
         let h = self.cp_var_eq(g, cx, ep, b, k, c)?;
         let l = self.mk_int_lit(k);
@@ -414,8 +414,8 @@ impl<C: Core> Elab<C> {
 
     // `toExprProof`.
 
-    fn cp_eq(&mut self, g: &mut Grind, cx: &mut Cx, ep: usize, c: &Rc<EqC>) -> R<Expr> {
-        let at = Rc::as_ptr(c).cast();
+    fn cp_eq(&mut self, g: &mut Grind, cx: &mut Cx, ep: usize, c: &Arc<EqC>) -> R<Expr> {
+        let at = Arc::as_ptr(c).cast();
         if let Some(&h) = cx.memo.get(&at) {
             return Ok(h);
         }
@@ -423,7 +423,7 @@ impl<C: Core> Elab<C> {
         cx.memo.insert(at, h);
         Ok(h)
     }
-    fn cp_eq_go(&mut self, g: &mut Grind, cx: &mut Cx, ep: usize, r: &Rc<EqC>) -> R<Expr> {
+    fn cp_eq_go(&mut self, g: &mut Grind, cx: &mut Cx, ep: usize, r: &Arc<EqC>) -> R<Expr> {
         let (ctx, t) = (cx.ctx[ep], cx.refl);
         Ok(match &r.h {
             EqH::Core(a, b, p1, p2) => {
@@ -533,8 +533,8 @@ impl<C: Core> Elab<C> {
         })
     }
 
-    fn cp_dvd(&mut self, g: &mut Grind, cx: &mut Cx, ep: usize, c: &Rc<DvdC>) -> R<Expr> {
-        let at = Rc::as_ptr(c).cast();
+    fn cp_dvd(&mut self, g: &mut Grind, cx: &mut Cx, ep: usize, c: &Arc<DvdC>) -> R<Expr> {
+        let at = Arc::as_ptr(c).cast();
         if let Some(&h) = cx.memo.get(&at) {
             return Ok(h);
         }
@@ -542,7 +542,7 @@ impl<C: Core> Elab<C> {
         cx.memo.insert(at, h);
         Ok(h)
     }
-    fn cp_dvd_go(&mut self, g: &mut Grind, cx: &mut Cx, ep: usize, r: &Rc<DvdC>) -> R<Expr> {
+    fn cp_dvd_go(&mut self, g: &mut Grind, cx: &mut Cx, ep: usize, r: &Arc<DvdC>) -> R<Expr> {
         let (ctx, t) = (cx.ctx[ep], cx.refl);
         let (d, p) = (self.ga_int(&r.d), self.cp_p(cx, ep, &r.p));
         Ok(match &r.h {
@@ -627,8 +627,8 @@ impl<C: Core> Elab<C> {
         args
     }
 
-    fn cp_le(&mut self, g: &mut Grind, cx: &mut Cx, ep: usize, c: &Rc<LeC>) -> R<Expr> {
-        let at = Rc::as_ptr(c).cast();
+    fn cp_le(&mut self, g: &mut Grind, cx: &mut Cx, ep: usize, c: &Arc<LeC>) -> R<Expr> {
+        let at = Arc::as_ptr(c).cast();
         if let Some(&h) = cx.memo.get(&at) {
             return Ok(h);
         }
@@ -636,7 +636,7 @@ impl<C: Core> Elab<C> {
         cx.memo.insert(at, h);
         Ok(h)
     }
-    fn cp_le_go(&mut self, g: &mut Grind, cx: &mut Cx, ep: usize, r: &Rc<LeC>) -> R<Expr> {
+    fn cp_le_go(&mut self, g: &mut Grind, cx: &mut Cx, ep: usize, r: &Arc<LeC>) -> R<Expr> {
         let (ctx, t) = (cx.ctx[ep], cx.refl);
         let p = self.cp_p(cx, ep, &r.p);
         Ok(match &r.h {
@@ -730,8 +730,8 @@ impl<C: Core> Elab<C> {
         self.m.st().lam(h, BI::Default, ty, body)
     }
 
-    fn cp_diseq(&mut self, g: &mut Grind, cx: &mut Cx, ep: usize, c: &Rc<DiseqC>) -> R<Expr> {
-        let at = Rc::as_ptr(c).cast();
+    fn cp_diseq(&mut self, g: &mut Grind, cx: &mut Cx, ep: usize, c: &Arc<DiseqC>) -> R<Expr> {
+        let at = Arc::as_ptr(c).cast();
         if let Some(&h) = cx.memo.get(&at) {
             return Ok(h);
         }
@@ -745,7 +745,7 @@ impl<C: Core> Elab<C> {
             None => err("internal `grind` error, failed to build disequality proof"),
         }
     }
-    fn cp_diseq_go(&mut self, g: &mut Grind, cx: &mut Cx, ep: usize, r: &Rc<DiseqC>) -> R<Expr> {
+    fn cp_diseq_go(&mut self, g: &mut Grind, cx: &mut Cx, ep: usize, r: &Arc<DiseqC>) -> R<Expr> {
         let (ctx, t) = (cx.ctx[ep], cx.refl);
         let p = self.cp_p(cx, ep, &r.p);
         Ok(match &r.h {
@@ -787,12 +787,12 @@ impl<C: Core> Elab<C> {
     }
 
     /// `CooperSplit.toExprProof`.
-    fn cp_split(&mut self, g: &mut Grind, cx: &mut Cx, ep: usize, s: &Rc<CooperSplit>) -> R<Expr> {
+    fn cp_split(&mut self, g: &mut Grind, cx: &mut Cx, ep: usize, s: &Arc<CooperSplit>) -> R<Expr> {
         let hs = match &s.h {
             CooperH::Dec(x) => return Ok(self.m.st().fvar(*x)),
             CooperH::Last(hs, _) => hs,
         };
-        let at = Rc::as_ptr(s).cast();
+        let at = Arc::as_ptr(s).cast();
         if let Some(&h) = cx.memo.get(&at) {
             return Ok(h);
         }

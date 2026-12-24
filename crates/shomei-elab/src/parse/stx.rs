@@ -1,7 +1,7 @@
 //! The syntax trees the parser produces, with source information as stock's `Syntax` carries it (positions are
 //! byte offsets into the file).
 use crate::name::Name;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// Lean's `SourceInfo`: `Orig` spans `pos..end` with leading whitespace from `lead` and trailing whitespace to
 /// `trail`.
@@ -33,11 +33,11 @@ impl Info {
 #[derive(serde::Serialize, serde::Deserialize)]
 pub enum Stx {
     Missing,
-    Atom(Info, Rc<str>),
+    Atom(Info, Arc<str>),
     /// An identifier: its source span `raw`, its value, and its preresolved names (Lean's `Syntax.Preresolved`:
     /// namespaces, and declarations with fields; only macro expansions and quotations make any).
     Ident(Info, (u32, u32), Name, Vec<crate::syntax::Pre>),
-    Node(Info, Name, Rc<[Stx]>),
+    Node(Info, Name, Arc<[Stx]>),
 }
 
 impl Stx {

@@ -205,7 +205,7 @@ impl<C: Core> Elab<C> {
     /// The constants of the memoized realization keyed on `n` that a request replays, as Lean's realization context
     /// hands back its first result to every branch: none when nothing realized `n` or a restore took the realization
     /// back with its records (`dropped_realized`).
-    pub(in crate::elab) fn memoized_realization(&self, n: Name) -> Option<std::rc::Rc<[Name]>> {
+    pub(in crate::elab) fn memoized_realization(&self, n: Name) -> Option<std::sync::Arc<[Name]>> {
         if self.dropped_realized.contains(&n) || self.m.find(n).is_none() { return None; }
         self.realized_by.get(&n).map(|r| r.consts.clone())
     }

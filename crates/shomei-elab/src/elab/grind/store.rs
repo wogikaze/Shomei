@@ -12,7 +12,7 @@ use crate::meta::R;
 use crate::name::Name;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::hash::{Hash, Hasher};
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// The theorems by their first symbol, in the order they are activated in, each by where its record is read.
 #[derive(Clone, Debug, Default)]
@@ -25,7 +25,7 @@ pub(in crate::elab) struct ThmStore {
 }
 
 /// What a run starts from.
-pub(in crate::elab) type Base = (Rc<Exts>, Rc<ThmStore>);
+pub(in crate::elab) type Base = (Arc<Exts>, Arc<ThmStore>);
 
 impl<C: Core> Elab<C> {
     /// The states here of the attributes `sets`: their theorems, and the `cases`, `ext` and `funCC` marks and the
@@ -104,15 +104,15 @@ impl<C: Core> Elab<C> {
                 }
             }
         }
-        let base = (Rc::new(marks), Rc::new(store));
+        let base = (Arc::new(marks), Arc::new(store));
         self.grind_bases.insert(key, base.clone());
         base
     }
 
     /// `Theorems.retrieve?`: the E-matching theorems that wait for `c`, which wait no more.
-    pub(super) fn gr_take_thms(&mut self, g: &mut Grind, c: Name) -> R<Vec<Rc<Thm>>> {
+    pub(super) fn gr_take_thms(&mut self, g: &mut Grind, c: Name) -> R<Vec<Arc<Thm>>> {
         let map = &mut g.g.ematch.map;
-        let mut out: Vec<Rc<Thm>> = map.extra.remove(&c).unwrap_or_default();
+        let mut out: Vec<Arc<Thm>> = map.extra.remove(&c).unwrap_or_default();
         out.reverse();
         if !map.base.ematch.contains_key(&c) || !map.taken.insert(c) {
             return Ok(out);
@@ -120,15 +120,15 @@ impl<C: Core> Elab<C> {
         let base = map.base.clone();
         for &(thm, at) in &base.ematch[&c] {
             if !g.g.ematch.map.erased.contains(&thm) {
-                out.push(Rc::new(self.recorded_ematch(thm, at)?));
+                out.push(Arc::new(self.recorded_ematch(thm, at)?));
             }
         }
         Ok(out)
     }
 
-    pub(super) fn gr_take_inj_thms(&mut self, g: &mut Grind, c: Name) -> R<Vec<Rc<InjThm>>> {
+    pub(super) fn gr_take_inj_thms(&mut self, g: &mut Grind, c: Name) -> R<Vec<Arc<InjThm>>> {
         let map = &mut g.g.ematch.map;
-        let mut out: Vec<Rc<InjThm>> = map.extra_inj.remove(&c).unwrap_or_default();
+        let mut out: Vec<Arc<InjThm>> = map.extra_inj.remove(&c).unwrap_or_default();
         out.reverse();
         if !map.base.inj.contains_key(&c) || !map.taken_inj.insert(c) {
             return Ok(out);
@@ -136,7 +136,7 @@ impl<C: Core> Elab<C> {
         let base = map.base.clone();
         for &(thm, at) in &base.inj[&c] {
             if !g.g.ematch.map.erased.contains(&thm) {
-                out.push(Rc::new(self.recorded_inj(thm, at)?));
+                out.push(Arc::new(self.recorded_inj(thm, at)?));
             }
         }
         Ok(out)
@@ -146,7 +146,7 @@ impl<C: Core> Elab<C> {
     pub(super) fn gr_wait_thm(&mut self, g: &mut Grind, mut thm: Thm) {
         if let Some(&Head::Const(first)) = thm.symbols.first() {
             thm.symbols.remove(0);
-            g.g.ematch.map.extra.entry(first).or_default().push(Rc::new(thm));
+            g.g.ematch.map.extra.entry(first).or_default().push(Arc::new(thm));
         }
     }
 

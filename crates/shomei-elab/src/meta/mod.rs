@@ -50,7 +50,7 @@ use crate::info::Info;
 use crate::level::{LNode, Level};
 use crate::name::Name;
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, PartialOrd, Ord, bytemuck::Zeroable)]
 #[repr(u8)]
@@ -240,7 +240,7 @@ pub enum Msg {
     Throw { lean: LeanThrow, args: Vec<crate::expr::Expr> },
     /// `throwError data`, with the terms `data` mentions and the metavariables `context` (whose declarations Lean's
     /// metavariable context must have, as `withContext` of a metavariable gives a message about it).
-    Data { data: std::rc::Rc<msg_data::MsgData>, context: Vec<u32> },
+    Data { data: std::sync::Arc<msg_data::MsgData>, context: Vec<u32> },
 }
 
 impl Msg {
@@ -614,7 +614,7 @@ pub struct ZetaTrackSaved {
 
 /// A custom unfolding predicate on definitions (`Meta::can_unfold_custom`), which the engine lends itself to for the
 /// call.
-pub type CanUnfold = Rc<dyn Fn(&mut Meta, Name) -> bool>;
+pub type CanUnfold = Arc<dyn Fn(&mut Meta, Name) -> bool>;
 
 /// The predicate and caches `exit_can_unfold` restores.
 pub struct CanUnfoldSaved {
@@ -1241,7 +1241,7 @@ type MVarNames = im::HashMap<Name, u32, rustc_hash::FxBuildHasher>;
 
 /// Copy-on-write list of postponed universe constraints: zero heap allocation when empty, O(1) clone when shared.
 #[derive(Clone, Debug, Default)]
-pub struct PostponedList(Option<Rc<Vec<Postponed>>>);
+pub struct PostponedList(Option<Arc<Vec<Postponed>>>);
 
 impl PostponedList {
     #[inline(always)]
@@ -1264,7 +1264,7 @@ impl PostponedList {
     pub fn ptr_eq(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
             (None, None) => true,
-            (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -1275,14 +1275,14 @@ impl PostponedList {
     #[inline]
     pub fn push(&mut self, p: Postponed) {
         match &mut self.0 {
-            Some(rc) => Rc::make_mut(rc).push(p),
-            None => self.0 = Some(Rc::new(vec![p])),
+            Some(rc) => Arc::make_mut(rc).push(p),
+            None => self.0 = Some(Arc::new(vec![p])),
         }
     }
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [Postponed] {
         match &mut self.0 {
-            Some(rc) => Rc::make_mut(rc).as_mut_slice(),
+            Some(rc) => Arc::make_mut(rc).as_mut_slice(),
             None => &mut [],
         }
     }
@@ -1290,12 +1290,12 @@ impl PostponedList {
     pub fn take_vec(&mut self) -> Vec<Postponed> {
         match self.0.take() {
             None => Vec::new(),
-            Some(rc) => Rc::try_unwrap(rc).unwrap_or_else(|r| (*r).clone()),
+            Some(rc) => Arc::try_unwrap(rc).unwrap_or_else(|r| (*r).clone()),
         }
     }
     #[inline]
     pub fn from_vec(v: Vec<Postponed>) -> Self {
-        if v.is_empty() { Self(None) } else { Self(Some(Rc::new(v))) }
+        if v.is_empty() { Self(None) } else { Self(Some(Arc::new(v))) }
     }
 }
 
@@ -1303,7 +1303,7 @@ impl PostponedList {
 struct SnapData {
     user_names: MVarNames,
     /// Entries after those of `parent`.
-    entries: Rc<Vec<SnapEntry>>,
+    entries: Arc<Vec<SnapEntry>>,
     /// Number of ancestors.
     depth: u32,
     parent: Option<Snap>,
@@ -1318,11 +1318,11 @@ struct SnapData {
 
 /// Assignments and user names to restore when instance search revisits a saved state.
 #[derive(Clone, Debug)]
-pub struct Snap(Rc<SnapData>);
+pub struct Snap(Arc<SnapData>);
 
 impl Default for Snap {
     fn default() -> Self {
-        Self(Rc::new(SnapData::default()))
+        Self(Arc::new(SnapData::default()))
     }
 }
 
@@ -1375,7 +1375,7 @@ pub struct Point {
 
 /// A point's state as the state of `base` and the trail entries since, with the values they had at the point.
 struct Branch {
-    base: Rc<Point>,
+    base: Arc<Point>,
     entries: Box<[SnapEntry]>,
 }
 
@@ -1519,7 +1519,7 @@ impl Undone {
 pub struct UndoneBelow(Vec<(u32, u32)>, Vec<(u32, u32)>);
 
 pub struct DepthScope {
-    point: Rc<Point>,
+    point: Arc<Point>,
     postponed: PostponedList,
     level_assign_depth: u32,
     id: u64,
@@ -1597,7 +1597,7 @@ impl TaskRegisters {
 pub struct Postponed {
     pub lhs: Level,
     pub rhs: Level,
-    pub(crate) origin: Rc<PostponedOrigin>,
+    pub(crate) origin: Arc<PostponedOrigin>,
 }
 
 pub(crate) enum PostponedOrigin {
@@ -1614,7 +1614,7 @@ pub(crate) struct DefEqContext {
 
 impl Postponed {
     pub(crate) fn native(lhs: Level, rhs: Level, reference: crate::syntax::Syntax, context: Option<DefEqContext>) -> Self {
-        let origin = Rc::new(PostponedOrigin::Native { reference, context });
+        let origin = Arc::new(PostponedOrigin::Native { reference, context });
         Self { lhs, rhs, origin }
     }
 
@@ -1731,7 +1731,7 @@ pub struct Meta {
     /// scope's local instances, module views).
     pub(crate) entries_version: u64,
     /// The tables of the last environment checkpoint, with what they depend on.
-    checkpoint_tables: std::cell::RefCell<Option<(realize::TablesKey, std::rc::Rc<realize::Tables>)>>,
+    checkpoint_tables: std::cell::RefCell<Option<(realize::TablesKey, std::sync::Arc<realize::Tables>)>>,
     pub info: Info,
     /// The version of the reducibility statuses (`Reducibility::version`) the reduction and instance caches hold
     /// results for.
@@ -1854,7 +1854,7 @@ pub struct Meta {
     pub active_ns: Vec<Name>,
     pub(crate) unification_hint_scope: crate::info::UnificationHintScopes,
     hint_index: unification_hint::Index,
-    pub(crate) hint_overlay: Option<Rc<unification_hint::Overlay>>,
+    pub(crate) hint_overlay: Option<Arc<unification_hint::Overlay>>,
     /// `attribute [local instance]` constants, and erased instances.
     pub local_insts: Vec<(Name, crate::record::InstancePriority)>,
     pub local: localinst::LocalInsts,
@@ -1865,7 +1865,7 @@ pub struct Meta {
     /// dropped when the trail is restored below them.
     snap_path: (usize, Vec<(Snap, usize)>),
     /// The held points the trail keeps, by their trail length: when a restore leaves one, it becomes a branch.
-    points: Vec<(usize, std::rc::Weak<Point>)>,
+    points: Vec<(usize, std::sync::Weak<Point>)>,
     /// The metavariables and universe metavariables a restore undid: made after its save point.
     pub undone: (Undone, Undone),
     /// Changes whenever an assignment is made or undone (not when one is replaced by an equivalent one).
@@ -1992,7 +1992,7 @@ pub struct Meta {
     realization_parent: Option<realize::Parent>,
 }
 
-pub type Found = Rc<std::cell::RefCell<FoundSet>>;
+pub type Found = Arc<std::cell::RefCell<FoundSet>>;
 
 /// What a lookup of a name finds ([`Meta::resolve`]), decided without decoding a constant: an auxiliary declaration of
 /// the current declaration, or the `i`-th constant of the index, whole or in its axiom form.
@@ -3759,22 +3759,22 @@ impl Meta {
         self.unchanged_trail_prefix(s.undo, s.trail)
     }
     /// The current state as a point.
-    pub fn point(&mut self) -> Rc<Point> {
+    pub fn point(&mut self) -> Arc<Point> {
         let saved = self.save();
         self.point_for(saved)
     }
-    fn point_for(&mut self, saved: Saved) -> Rc<Point> {
+    fn point_for(&mut self, saved: Saved) -> Arc<Point> {
         let trail = saved.trail;
         let undone = (self.undone.0.span(0, saved.mvars), self.undone.1.span(0, saved.lmvars));
         let undone_mark = self.undone_marks();
-        let p = Rc::new(Point { saved, undone, undone_mark, branch: std::cell::OnceCell::new() });
+        let p = Arc::new(Point { saved, undone, undone_mark, branch: std::cell::OnceCell::new() });
         if self.points.len() == self.points.capacity() {
             self.points.retain(|(_, w)| w.strong_count() > 0);
         }
-        self.points.push((trail, Rc::downgrade(&p)));
+        self.points.push((trail, Arc::downgrade(&p)));
         p
     }
-    fn drop_point(&mut self, p: Rc<Point>) {
+    fn drop_point(&mut self, p: Arc<Point>) {
         drop(p);
         while self.points.last().is_some_and(|(_, w)| w.strong_count() == 0) {
             self.points.pop();
@@ -3820,12 +3820,12 @@ impl Meta {
             && (self.postponed.ptr_eq(&s.postponed)
                 || (self.postponed.len() == s.postponed.len()
                     && self.postponed.iter().zip(s.postponed.iter()).all(|(a, b)| {
-                a.lhs == b.lhs && a.rhs == b.rhs && Rc::ptr_eq(&a.origin, &b.origin)
+                a.lhs == b.lhs && a.rhs == b.rhs && Arc::ptr_eq(&a.origin, &b.origin)
             })))
     }
     /// Return to the state of `p`: restore the point it extends that the trail keeps and replay the entries since.
     /// Whether it replayed any: the trail then keeps the state, but not `p` itself.
-    pub fn goto_point(&mut self, p: &Rc<Point>) -> bool {
+    pub fn goto_point(&mut self, p: &Arc<Point>) -> bool {
         let mut chain: smallvec::SmallVec<[&Branch; 8]> = smallvec::SmallVec::new();
         let mut kept = p;
         while let Some(b) = kept.branch.get() {
@@ -3848,7 +3848,7 @@ impl Meta {
     /// entries since the point below it, the lowest since a point of `s`.
     fn branch_points(&mut self, s: &Saved) {
         let first = self.points.partition_point(|&(t, _)| t <= s.trail);
-        let above: Vec<Rc<Point>> = self.points.drain(first..).filter_map(|(_, w)| w.upgrade()).collect();
+        let above: Vec<Arc<Point>> = self.points.drain(first..).filter_map(|(_, w)| w.upgrade()).collect();
         if above.is_empty() { return; }
         let kept = match self.points.last() {
             Some((t, w)) if *t == s.trail => w.upgrade(),
@@ -3857,8 +3857,8 @@ impl Meta {
         let below = kept.unwrap_or_else(|| {
             let undone = (self.undone.0.span(0, s.mvars), self.undone.1.span(0, s.lmvars));
             let undone_mark = self.undone_marks();
-            let q = Rc::new(Point { saved: s.clone(), undone, undone_mark, branch: std::cell::OnceCell::new() });
-            self.points.push((s.trail, Rc::downgrade(&q)));
+            let q = Arc::new(Point { saved: s.clone(), undone, undone_mark, branch: std::cell::OnceCell::new() });
+            self.points.push((s.trail, Arc::downgrade(&q)));
             q
         });
         for k in (0..above.len()).rev() {
@@ -3888,7 +3888,7 @@ impl Meta {
         self.go_to_trail(s);
     }
     /// Undo what happened since `p` was created, the metavariables made since included (`undone`).
-    pub(crate) fn restore_point(&mut self, p: Rc<Point>) {
+    pub(crate) fn restore_point(&mut self, p: Arc<Point>) {
         self.goto_point(&p);
         let ml = self.mvars.len() as u32;
         if p.saved.mvars < ml {
@@ -3900,7 +3900,7 @@ impl Meta {
         }
         self.drop_point(p);
     }
-    pub(crate) fn restore_point_preserving_zeta(&mut self, p: Rc<Point>) {
+    pub(crate) fn restore_point_preserving_zeta(&mut self, p: Arc<Point>) {
         let used = self.zeta_notes_since_point(&p);
         self.restore_point(p);
         for x in used {
@@ -4194,11 +4194,11 @@ impl Meta {
     /// Take `snap`, just returned by `snapshot(base)`, as the state's last level: the state is `base` extended by
     /// it, so that the next `snapshot` is a delta on it and a `goto` to it or past it replays nothing it holds.
     pub fn adopt_snapshot(&mut self, base: &Saved, snap: &Snap) {
-        if self.snap_path.0 == base.trail && self.snap_path.1.last().is_some_and(|(l, _)| Rc::ptr_eq(&l.0.entries, &snap.0.entries)) { return; }
+        if self.snap_path.0 == base.trail && self.snap_path.1.last().is_some_and(|(l, _)| Arc::ptr_eq(&l.0.entries, &snap.0.entries)) { return; }
         let d = snap.0.depth as usize;
         let on_path = match &snap.0.parent {
             None => true,
-            Some(p) => self.snap_path.0 == base.trail && self.snap_path.1.len() == d && Rc::ptr_eq(&self.snap_path.1[d - 1].0.0.entries, &p.0.entries),
+            Some(p) => self.snap_path.0 == base.trail && self.snap_path.1.len() == d && Arc::ptr_eq(&self.snap_path.1[d - 1].0.0.entries, &p.0.entries),
         };
         if !on_path {
             self.snap_path.1.clear();
@@ -4298,11 +4298,11 @@ impl Meta {
                 if undone == parent.0.undone {
                     return parent.clone();
                 }
-                return Snap(Rc::new(SnapData { undone, undone_mark: self.undone_marks(), ..(*parent.0).clone() }));
+                return Snap(Arc::new(SnapData { undone, undone_mark: self.undone_marks(), ..(*parent.0).clone() }));
             }
-            return Snap(Rc::new(SnapData {
+            return Snap(Arc::new(SnapData {
                 user_names: self.user_names.clone(),
-                entries: Rc::new(self.snap_entries(*end)),
+                entries: Arc::new(self.snap_entries(*end)),
                 depth: parent.0.depth + 1,
                 parent: Some(parent.clone()),
                 postponed: self.postponed.clone(),
@@ -4310,9 +4310,9 @@ impl Meta {
                 undone_mark: self.undone_marks(),
             }));
         }
-        Snap(Rc::new(SnapData {
+        Snap(Arc::new(SnapData {
             user_names: self.user_names.clone(),
-            entries: Rc::new(self.snap_entries(base.trail)),
+            entries: Arc::new(self.snap_entries(base.trail)),
             depth: 0,
             parent: None,
             postponed: self.postponed.clone(),
@@ -4338,7 +4338,7 @@ impl Meta {
         let mut cur = Some(snap);
         while let Some(s) = cur {
             let d = s.0.depth as usize;
-            if path_valid && d < self.snap_path.1.len() && Rc::ptr_eq(&self.snap_path.1[d].0.0.entries, &s.0.entries) {
+            if path_valid && d < self.snap_path.1.len() && Arc::ptr_eq(&self.snap_path.1[d].0.0.entries, &s.0.entries) {
                 k = d + 1;
                 break;
             }
@@ -5199,7 +5199,7 @@ mod find_tests {
         assert!(revision(&m) == r2);
         let found = m.find_revision().0.clone();
         m.reset();
-        assert!(!Rc::ptr_eq(&found, m.find_revision().0));
+        assert!(!Arc::ptr_eq(&found, m.find_revision().0));
     }
 }
 

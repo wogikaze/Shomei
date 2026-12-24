@@ -21,7 +21,6 @@ use shomei_elab::front::Session;
 use shomei_store::{Decl, NameId, env::View, pack};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -593,7 +592,7 @@ fn command_of_fragment(
     commit: bool,
 ) -> (Declared, bool) {
     let started = Instant::now();
-    let syntax: Syntax = Some(Rc::new(command.syntax.clone()));
+    let syntax: Syntax = Some(Arc::new(command.syntax.clone()));
     let kind = {
         let names = position.elab.names();
         let inner = innermost(names, &command.stx);
@@ -797,7 +796,7 @@ fn term_tree(loaded: &mut Loaded, position: &Position, term: &str) -> Result<(sh
 
 fn type_of(loaded: &mut Loaded, position: &mut Position, term: &str) -> Result<TypeOf, String> {
     let (tree, syntax) = term_tree(loaded, position, term)?;
-    let view = |syntax: &shomei_elab::front::macros::Snapshot| -> Syntax { Some(Rc::new(syntax.clone())) };
+    let view = |syntax: &shomei_elab::front::macros::Snapshot| -> Syntax { Some(Arc::new(syntax.clone())) };
     let saved = position.elab.checkpoint();
     let (made, outcome) = position.elab.term(&tree, &[], false, view(&syntax));
     let Some(made) = made else {

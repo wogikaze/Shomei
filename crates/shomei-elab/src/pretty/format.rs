@@ -1,6 +1,6 @@
 //! Lean's `Std.Format`: documents of text, line breaks, nesting and flattening groups, and their layout at a given
 //! width (`Format.pretty`, Wadler's "A Prettier Printer" as Lean implements it). Widths count characters.
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// How a group puts in line breaks when it does not fit (`Format.FlattenBehavior`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,11 +17,11 @@ pub enum Format {
     Line,
     /// Pad to the current indentation, or break when already past it; `true` pads even in a flattened group.
     Align(bool),
-    Text(Rc<str>),
-    Nest(i64, Rc<Format>),
-    Append(Rc<Format>, Rc<Format>),
-    Group(Rc<Format>, Flatten),
-    Tag(u64, Rc<Format>),
+    Text(Arc<str>),
+    Nest(i64, Arc<Format>),
+    Append(Arc<Format>, Arc<Format>),
+    Group(Arc<Format>, Flatten),
+    Tag(u64, Arc<Format>),
 }
 
 /// The default width, 120 columns (`Format.defWidth`).
@@ -34,19 +34,19 @@ impl Format {
         Format::Text(s.into())
     }
     pub fn nest(n: i64, f: Format) -> Format {
-        Format::Nest(n, Rc::new(f))
+        Format::Nest(n, Arc::new(f))
     }
     pub fn group(f: Format) -> Format {
-        Format::Group(Rc::new(f), Flatten::AllOrNone)
+        Format::Group(Arc::new(f), Flatten::AllOrNone)
     }
     pub fn fill(f: Format) -> Format {
-        Format::Group(Rc::new(f), Flatten::Fill)
+        Format::Group(Arc::new(f), Flatten::Fill)
     }
     pub fn tag(t: u64, f: Format) -> Format {
-        Format::Tag(t, Rc::new(f))
+        Format::Tag(t, Arc::new(f))
     }
     pub fn append(self, o: Format) -> Format {
-        Format::Append(Rc::new(self), Rc::new(o))
+        Format::Append(Arc::new(self), Arc::new(o))
     }
     /// `join`: the formats one after the other.
     pub fn join(xs: impl IntoIterator<Item = Format>) -> Format {
@@ -99,7 +99,7 @@ impl Format {
     /// `pretty`: the layout at `width`, wrapped lines indented by `indent`, the first line starting at `column`.
     pub fn pretty(&self, width: usize, indent: usize, column: usize) -> String {
         let mut st = State { out: String::new(), column };
-        let item = Item { f: Rc::new(self.clone()), indent: indent as i64 };
+        let item = Item { f: Arc::new(self.clone()), indent: indent as i64 };
         be(width, vec![Group { fla: Fla::Disallow, flb: Flatten::AllOrNone, items: vec![item] }], &mut st);
         st.out
     }
@@ -168,7 +168,7 @@ fn space_upto_line(f: &Format, flatten: bool, m: i64, w: usize) -> Space {
 
 #[derive(Clone)]
 struct Item {
-    f: Rc<Format>,
+    f: Arc<Format>,
     indent: i64,
 }
 
@@ -263,7 +263,7 @@ fn be(w: usize, mut gs: Vec<Group>, st: &mut State) {
                 Some(p) => {
                     st.push(&s[..p]);
                     st.newline(i.indent);
-                    g.items.push(Item { f: Rc::new(Format::Text(s[p + 1..].into())), indent: i.indent });
+                    g.items.push(Item { f: Arc::new(Format::Text(s[p + 1..].into())), indent: i.indent });
                     // After a hard line break, whether to flatten the rest of the group is decided again; never
                     // outside a group.
                     if fla != Fla::Disallow {

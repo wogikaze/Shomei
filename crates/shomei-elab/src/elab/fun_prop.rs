@@ -9,7 +9,7 @@ use crate::meta::{Ctx, LocalKind, MKind, R, Transparency as T, err};
 use crate::name::Name;
 use crate::syntax::Syntax;
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::rc::Rc;
+use std::sync::Arc;
 
 const DECLS: &str = "Mathlib.Meta.FunProp.funPropDeclsExt";
 const LAMBDA: &str = "Mathlib.Meta.FunProp.lambdaTheoremsExt";
@@ -203,7 +203,7 @@ impl<C: Core> Elab<C> {
                 names.insert(self.realize_global_const_no_overload_with_info(id)?);
             }
         }
-        let unfold: crate::meta::CanUnfold = Rc::new(move |m: &mut crate::meta::Meta, n: Name| names.contains(&n) || m.can_unfold_default(n));
+        let unfold: crate::meta::CanUnfold = Arc::new(move |m: &mut crate::meta::Meta, n: Name| names.contains(&n) || m.can_unfold_default(n));
         let mut run = Run { max_transitions, max_steps, transitions: 0, steps: 0, disch, unfold, done: Default::default(), failed: Default::default() };
         let proof = self.fun_prop(&mut run, target)?;
         self.m.set_lctx(lctx);
@@ -1188,9 +1188,9 @@ impl<C: Core> Elab<C> {
                 None => {
                     let value = self.const_fresh(thm);
                     let ty = self.m.infer(value)?;
-                    let ty: Rc<Vec<Vec<RKey>>> = self.in_context(|me| -> R<_> {
+                    let ty: Arc<Vec<Vec<RKey>>> = self.in_context(|me| -> R<_> {
                         let (_, _, b) = me.open_statement(ty);
-                        Ok(Rc::new(me.refined_keys(b, true)?))
+                        Ok(Arc::new(me.refined_keys(b, true)?))
                     })?;
                     self.fun_prop_keys.insert(thm, ty.clone());
                     ty

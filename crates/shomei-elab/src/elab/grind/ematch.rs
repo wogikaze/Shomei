@@ -9,7 +9,7 @@ use crate::level::{Level, LevelStore};
 use crate::meta::{R, Transparency as T, catch};
 use num_bigint::BigUint;
 use rustc_hash::FxHashSet;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// What a pattern variable stands for.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -45,7 +45,7 @@ struct Choice {
 
 /// `EMatch.Context`.
 struct Cx {
-    thm: Rc<Thm>,
+    thm: Arc<Thm>,
     use_mt: bool,
     max_gen: u32,
     init: Expr,
@@ -316,7 +316,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `ematchTheorem`.
-    fn em_theorem(&mut self, g: &mut Grind, thm: &Rc<Thm>, use_mt: bool) -> R<()> {
+    fn em_theorem(&mut self, g: &mut Grind, thm: &Arc<Thm>, use_mt: bool) -> R<()> {
         if self.em_exceeded(g) {
             return Ok(());
         }
@@ -349,7 +349,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `ematch`: whether there are new instances.
-    pub(super) fn gr_ematch(&mut self, g: &mut Grind, extra: &[Rc<Thm>]) -> R<bool> {
+    pub(super) fn gr_ematch(&mut self, g: &mut Grind, extra: &[Arc<Thm>]) -> R<bool> {
         let before = (g.g.ematch.num_instances, g.g.ematch.num_delayed);
         if !self.em_exceeded(g) && g.g.ematch.num < g.cfg.ematch {
             let (old, new) = (g.g.ematch.thms.clone(), g.g.ematch.new_thms.clone());
@@ -820,7 +820,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `addTheoremInstance`, with `activateNextGuard`.
-    pub(super) fn gr_add_instance(&mut self, g: &mut Grind, thm: Rc<Thm>, proof: Expr, prop: Expr, generation: u32, mut guards: Vec<(Expr, bool)>) -> R<()> {
+    pub(super) fn gr_add_instance(&mut self, g: &mut Grind, thm: Arc<Thm>, proof: Expr, prop: Expr, generation: u32, mut guards: Vec<(Expr, bool)>) -> R<()> {
         while !guards.is_empty() {
             let (e, check) = guards.remove(0);
             let e = self.gr_preprocess(g, e)?.expr;

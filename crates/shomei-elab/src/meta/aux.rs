@@ -2,7 +2,7 @@
 //! its earlier entry, as when a recursive definition replaces its provisional axiom.
 use crate::{env::{Const, Kind, Store}, modules::Exported, name::Name};
 use rustc_hash::FxHashMap;
-use std::{cell::OnceCell, rc::Rc};
+use std::{cell::OnceCell, sync::Arc};
 
 /// Only staged Lean addDecls need the checked view before publication.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -39,7 +39,7 @@ impl Entry {
 #[derive(Clone, Default)]
 pub struct AuxDecls {
     inherited: Snapshot,
-    declarations: Rc<Vec<Entry>>,
+    declarations: Arc<Vec<Entry>>,
     by_name: FxHashMap<Name, usize>,
     frozen: Snapshot,
     revision: u64,
@@ -71,7 +71,7 @@ impl AuxDecls {
         self.revision += 1;
         entry.revision = self.revision;
         self.by_name.insert(entry.constant.name, self.declarations.len());
-        Rc::make_mut(&mut self.declarations).push(entry);
+        Arc::make_mut(&mut self.declarations).push(entry);
     }
     /// Restore the branch to its first `len` declarations. Snapshots handed to realizations retain their own prefix.
     pub fn truncate(&mut self, len: usize) {
@@ -81,7 +81,7 @@ impl AuxDecls {
         self.revision += 1;
         let inherited = self.inherited.declarations.len();
         let keep = len.checked_sub(inherited).expect("cannot truncate inherited declarations");
-        let removed: Vec<Name> = Rc::make_mut(&mut self.declarations).drain(keep..).map(|c| c.constant.name).collect();
+        let removed: Vec<Name> = Arc::make_mut(&mut self.declarations).drain(keep..).map(|c| c.constant.name).collect();
         for n in removed {
             self.by_name.remove(&n);
             if let Some(i) = self.declarations.iter().rposition(|c| c.constant.name == n) {
@@ -106,10 +106,10 @@ impl AuxDecls {
         }
         self.inherited = Snapshot::default();
         self.frozen = Snapshot::default();
-        if let Some(declarations) = Rc::get_mut(&mut self.declarations) {
+        if let Some(declarations) = Arc::get_mut(&mut self.declarations) {
             declarations.clear();
         } else {
-            self.declarations = Rc::default();
+            self.declarations = Arc::default();
         }
         self.by_name.clear();
     }
@@ -157,7 +157,7 @@ impl AuxDecls {
 
 pub(super) struct DiagnosticView {
     inherited: Snapshot,
-    declarations: Rc<Vec<Entry>>,
+    declarations: Arc<Vec<Entry>>,
 }
 
 impl DiagnosticView {

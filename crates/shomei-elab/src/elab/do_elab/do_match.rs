@@ -8,7 +8,7 @@ use crate::core::Core;
 use crate::expr::{BI, E, Expr};
 use crate::meta::{Ex, R, err, msg_data::MsgData};
 use crate::syntax::Syntax;
-use std::rc::Rc;
+use std::sync::Arc;
 
 impl<C: Core> Elab<C> {
     /// `elabDoMatch`.
@@ -97,8 +97,8 @@ impl<C: Core> Elab<C> {
             let i = self.control_info_seq(&a.rhs)?;
             info = info.alternative(i);
         }
-        let alts = Rc::new(alts);
-        let caller = Rc::new(move |me: &mut Self, ctx: &DoCtx<C>, dec: DoCont<C>| me.elab_do_match_core(ctx, &discrs, &alts, dec));
+        let alts = Arc::new(alts);
+        let caller = Arc::new(move |me: &mut Self, ctx: &DoCtx<C>, dec: DoCont<C>| me.elab_do_match_core(ctx, &discrs, &alts, dec));
         self.with_duplicable_cont(ctx, dec, &info, caller)
     }
 
@@ -132,7 +132,7 @@ impl<C: Core> Elab<C> {
             info = info.alternative(i);
         }
         let stx = stx.clone();
-        let caller = Rc::new(move |me: &mut Self, ctx: &DoCtx<C>, dec: DoCont<C>| {
+        let caller = Arc::new(move |me: &mut Self, ctx: &DoCtx<C>, dec: DoCont<C>| {
             me.with_fixed_scope(|me| {
                 let mut new_alts = Vec::new();
                 for a in &alts {
@@ -190,7 +190,7 @@ impl<C: Core> Elab<C> {
         }
         let dec = DoCont { ty: gamma, ..dec };
         let ci = super::ContInfo { ret: super::ReturnCont { ty: gamma, k: ctx.ci.ret.k.clone() }, brk: ctx.ci.brk.clone(), cont: ctx.ci.cont.clone() };
-        let ctx = DoCtx { block_ty: gamma, ci: Rc::new(ci), ..ctx.clone() };
+        let ctx = DoCtx { block_ty: gamma, ci: Arc::new(ci), ..ctx.clone() };
         self.elab_do_seq(&ctx, seq, dec, true)
     }
 
@@ -205,12 +205,12 @@ impl<C: Core> Elab<C> {
         let x = self.fresh_user_name("__x");
         let f = self.quoted_global("Lean.Meta.instantiateMVarsIfMVarApp");
         let rhs = Syntax::node(self.k.do_expr, vec![Syntax::node(self.k.app, vec![f, self.null(vec![discr])])]);
-        let k: super::DoK<C> = Rc::new(move |me: &mut Self, ctx: &DoCtx<C>| me.do_match_expr_no_meta(ctx, &info, Syntax::ident(x), alts.clone(), dec.clone()));
+        let k: super::DoK<C> = Arc::new(move |me: &mut Self, ctx: &DoCtx<C>| me.do_match_expr_no_meta(ctx, &info, Syntax::ident(x), alts.clone(), dec.clone()));
         self.elab_do_id_decl(ctx, Syntax::ident(x), None, &rhs, k, false)
     }
 
     fn do_match_expr_no_meta(&mut self, ctx: &DoCtx<C>, info: &super::control_info::ControlInfo, discr: Syntax, alts: Syntax, dec: DoCont<C>) -> R<Expr> {
-        let caller = Rc::new(move |me: &mut Self, ctx: &DoCtx<C>, dec: DoCont<C>| {
+        let caller = Arc::new(move |me: &mut Self, ctx: &DoCtx<C>, dec: DoCont<C>| {
             me.with_fixed_scope(|me| {
                 let mut new_alts = Vec::new();
                 for a in alts.arg(0).args() {

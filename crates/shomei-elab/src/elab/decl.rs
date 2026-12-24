@@ -151,7 +151,7 @@ struct BranchModifiers {
 }
 
 impl BranchBodyInputs {
-    fn capture(inputs: DeclBodyInputs, m: &crate::meta::Meta, source: &std::rc::Rc<str>) -> Self {
+    fn capture(inputs: DeclBodyInputs, m: &crate::meta::Meta, source: &std::sync::Arc<str>) -> Self {
         let DeclBodyInputs {
             kind, decl, val, decl_id, decl_name, unsafe_, header, ty, ty_stx, saved,
             header_ids, bfvars, body_lctx, used_for_thm, var_ids, fun_local, termination,
@@ -263,7 +263,7 @@ mod branch_body_tests {
             modifiers: super::super::predef::Modifiers::default(),
             fork: true,
         };
-        let packet = BranchBodyInputs::capture(inputs, &source, &std::rc::Rc::from(""));
+        let packet = BranchBodyInputs::capture(inputs, &source, &std::sync::Arc::from(""));
         let mut target = crate::meta::Meta::new(Store::empty(), Env::from_consts(Vec::new()), Info::default());
         target.st.names.of("other.first");
         let copied = packet.replay(&mut target);
@@ -1070,7 +1070,7 @@ impl<C: Core> Elab<C> {
                 let resolved = self.resolve_namespace_id(id)?;
                 self.lint_open_namespace(id, &resolved)?;
                 for ns in resolved {
-                    std::rc::Rc::make_mut(&mut self.scope.opens).push(OpenDecl::Simple(ns, Vec::new()));
+                    std::sync::Arc::make_mut(&mut self.scope.opens).push(OpenDecl::Simple(ns, Vec::new()));
                     self.scope_open(ns);
                 }
             }
@@ -1089,7 +1089,7 @@ impl<C: Core> Elab<C> {
             for id in o.arg(2).args() {
                 if let Some(x) = id.ident_name() {
                     let full = self.resolve_name_using_namespaces(&nss, id)?;
-                    std::rc::Rc::make_mut(&mut self.scope.opens).push(OpenDecl::Explicit(x, full));
+                    std::sync::Arc::make_mut(&mut self.scope.opens).push(OpenDecl::Explicit(x, full));
                 }
             }
         } else if k == self.k.open_hiding {
@@ -1103,7 +1103,7 @@ impl<C: Core> Elab<C> {
                 }
             }
             let hidden: Vec<Name> = o.arg(2).args().iter().filter_map(|i| i.ident_name()).collect();
-            std::rc::Rc::make_mut(&mut self.scope.opens).push(OpenDecl::Simple(ns, hidden));
+            std::sync::Arc::make_mut(&mut self.scope.opens).push(OpenDecl::Simple(ns, hidden));
             self.scope_open(ns);
         } else if k == self.k.open_renaming {
             let id = o.arg(0);
@@ -1114,7 +1114,7 @@ impl<C: Core> Elab<C> {
                     // `resolveId`: the declaration `ns ++ from`, or what it resolves to (an alias).
                     let to = item.arg(2).ident_name().unwrap_or(Name::ANON);
                     let full = self.resolve_name_using_namespaces(&[ns], &item.arg(0))?;
-                    std::rc::Rc::make_mut(&mut self.scope.opens).push(OpenDecl::Explicit(to, full));
+                    std::sync::Arc::make_mut(&mut self.scope.opens).push(OpenDecl::Explicit(to, full));
                 }
             }
         }
@@ -1574,7 +1574,7 @@ impl<C: Core> Elab<C> {
     /// Elaborate a declaration of the corpus.
     pub(crate) fn elab_declaration(&mut self, stx: &Syntax, vars: &[Var]) -> R<Elaborated> {
         self.decl_short = Name::ANON;
-        std::rc::Rc::make_mut(&mut self.aux_rec_decls).clear();
+        std::sync::Arc::make_mut(&mut self.aux_rec_decls).clear();
         self.section_fvars.clear();
         self.decl_doc_lctx = None;
         self.let_recs_to_lift.clear();

@@ -16,7 +16,7 @@ use crate::name::{Name, Names};
 use crate::parse::module::Kind;
 use crate::syntax::{Info, Node, Syntax};
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// A macro of a syntax kind.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
@@ -35,7 +35,7 @@ pub struct MacroDef {
 /// The macros and elaborators in force at one point of a file: what the elaborator sees of the reader's tables.
 #[derive(Clone, Default)]
 pub struct Snapshot {
-    macros: im::HashMap<Name, im::Vector<Rc<MacroDef>>>,
+    macros: im::HashMap<Name, im::Vector<Arc<MacroDef>>>,
     /// The kinds with an elaborator that is code, declared outside Lean's own libraries.
     elabs: im::HashSet<Name>,
     /// The namespaces whose scoped entries `macros` and `elabs` have.
@@ -54,7 +54,7 @@ impl std::fmt::Debug for Snapshot {
 
 impl Snapshot {
     /// The macro in force for each kind that has one: the newest.
-    pub fn newest(&self) -> impl Iterator<Item = &Rc<MacroDef>> {
+    pub fn newest(&self) -> impl Iterator<Item = &Arc<MacroDef>> {
         self.macros.values().filter_map(|defs| defs.last())
     }
 
@@ -66,7 +66,7 @@ impl Snapshot {
 }
 
 impl crate::elab::lean_meta::SyntaxView for Snapshot {
-    fn macros(&self, kind: Name, active: &dyn Fn(Name) -> bool) -> Vec<Rc<MacroDef>> {
+    fn macros(&self, kind: Name, active: &dyn Fn(Name) -> bool) -> Vec<Arc<MacroDef>> {
         let opened = self.opened(kind, active).rev().filter_map(|item| match item {
             Item::Macro(m) => Some(m.clone()),
             Item::Elab(..) => None,
@@ -85,7 +85,7 @@ impl crate::elab::lean_meta::SyntaxView for Snapshot {
 /// What is registered for a kind at one level, oldest first.
 #[derive(Clone, Default)]
 struct Level {
-    macros: im::HashMap<Name, im::Vector<Rc<MacroDef>>>,
+    macros: im::HashMap<Name, im::Vector<Arc<MacroDef>>>,
     /// The kinds with an elaborator that is code (`elab`, `elab_rules`).
     elabs: im::HashSet<Name>,
     /// Those of them declared outside Lean's own libraries.
@@ -96,7 +96,7 @@ struct Level {
 
 #[derive(Clone)]
 enum Item {
-    Macro(Rc<MacroDef>),
+    Macro(Arc<MacroDef>),
     /// An elaborator of a kind, and whether one of Lean's own libraries declares it.
     Elab(Name, bool),
 }
@@ -203,8 +203,8 @@ impl Macros {
         }
     }
 
-    pub fn add_macro(&mut self, how: Kind, def: MacroDef) -> Rc<MacroDef> {
-        let def = Rc::new(def);
+    pub fn add_macro(&mut self, how: Kind, def: MacroDef) -> Arc<MacroDef> {
+        let def = Arc::new(def);
         self.add(how, Item::Macro(def.clone()));
         def
     }
@@ -230,7 +230,7 @@ impl Macros {
     }
 
     /// The macros of `kind` in force, newest first.
-    pub fn of_kind(&self, kind: Name) -> Vec<Rc<MacroDef>> {
+    pub fn of_kind(&self, kind: Name) -> Vec<Arc<MacroDef>> {
         self.levels.last().and_then(|l| l.macros.get(&kind)).map(|v| v.iter().rev().cloned().collect()).unwrap_or_default()
     }
 
@@ -273,7 +273,7 @@ fn ref_info(stx: &Syntax) -> Info {
 /// One step of expansion of `stx` by the macros `defs` of its kind (newest
 /// first), as Lean's `expandMacroImpl?` does it: the first macro that takes
 /// the syntax decides.
-pub fn expand_with(names: &mut Names, defs: &[Rc<MacroDef>], stx: &Syntax, scopes: &mut Scopes) -> Expansion {
+pub fn expand_with(names: &mut Names, defs: &[Arc<MacroDef>], stx: &Syntax, scopes: &mut Scopes) -> Expansion {
     if defs.is_empty() {
         return Expansion::None;
     }
@@ -350,7 +350,7 @@ pub fn expand_all(names: &mut Names, macros: &Macros, stx: &Syntax, scopes: &mut
                         .iter()
                         .map(|a| {
                             let b = self.go(a);
-                            changed |= !Rc::ptr_eq(&a.0, &b.0);
+                            changed |= !Arc::ptr_eq(&a.0, &b.0);
                             b
                         })
                         .collect();

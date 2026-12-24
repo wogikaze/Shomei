@@ -5,7 +5,7 @@ use super::{Ex, MKind, Meta, R, Transparency as T};
 use crate::expr::{E, Expr};
 use crate::name::{Name, Names};
 use rustc_hash::FxHashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Key {
@@ -82,11 +82,11 @@ impl Key {
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Node {
     #[serde(deserialize_with = "node_values")]
-    vals: Rc<Vec<u32>>,
+    vals: Arc<Vec<u32>>,
     star: Option<u32>,
     children: Children,
     /// `children` by key, kept for nodes with many children.
-    index: Option<Rc<im::HashMap<Key, u32, rustc_hash::FxBuildHasher>>>,
+    index: Option<Arc<im::HashMap<Key, u32, rustc_hash::FxBuildHasher>>>,
 }
 
 impl Default for Node {
@@ -95,14 +95,14 @@ impl Default for Node {
     }
 }
 
-fn empty_values() -> Rc<Vec<u32>> {
-    thread_local! { static EMPTY: Rc<Vec<u32>> = Rc::new(Vec::new()); }
+fn empty_values() -> Arc<Vec<u32>> {
+    thread_local! { static EMPTY: Arc<Vec<u32>> = Arc::new(Vec::new()); }
     EMPTY.with(Clone::clone)
 }
 
-fn node_values<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Rc<Vec<u32>>, D::Error> {
+fn node_values<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Arc<Vec<u32>>, D::Error> {
     let values = <Vec<u32> as serde::Deserialize>::deserialize(deserializer)?;
-    Ok(if values.is_empty() { empty_values() } else { Rc::new(values) })
+    Ok(if values.is_empty() { empty_values() } else { Arc::new(values) })
 }
 
 /// Short edge lists share one flat allocation. Branching nodes use persistent append storage.
@@ -110,8 +110,8 @@ fn node_values<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Rc<V
 enum Children {
     #[default]
     Empty,
-    Small(Rc<Vec<(Key, u32)>>),
-    Large(Rc<crate::shared::AppendVec<(Key, u32)>>),
+    Small(Arc<Vec<(Key, u32)>>),
+    Large(Arc<crate::shared::AppendVec<(Key, u32)>>),
 }
 
 impl Children {
@@ -132,21 +132,21 @@ impl Children {
         *self = if edges.is_empty() {
             Self::Empty
         } else if edges.len() < INDEX_MIN {
-            Self::Small(Rc::new(edges))
+            Self::Small(Arc::new(edges))
         } else {
-            Self::Large(Rc::new(edges.into()))
+            Self::Large(Arc::new(edges.into()))
         };
     }
     fn push(&mut self, value: (Key, u32)) {
         match self {
-            Self::Empty => *self = Self::Small(Rc::new(vec![value])),
-            Self::Small(xs) if xs.len() + 1 < INDEX_MIN => Rc::make_mut(xs).push(value),
+            Self::Empty => *self = Self::Small(Arc::new(vec![value])),
+            Self::Small(xs) if xs.len() + 1 < INDEX_MIN => Arc::make_mut(xs).push(value),
             Self::Small(xs) => {
                 let mut edges = crate::shared::AppendVec::from((**xs).clone());
                 edges.push(value);
-                *self = Self::Large(Rc::new(edges));
+                *self = Self::Large(Arc::new(edges));
             }
-            Self::Large(xs) => Rc::make_mut(xs).push(value),
+            Self::Large(xs) => Arc::make_mut(xs).push(value),
         }
     }
 }
@@ -163,8 +163,8 @@ impl<'de> serde::Deserialize<'de> for Children {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let xs = <Vec<(Key, u32)> as serde::Deserialize>::deserialize(deserializer)?;
         Ok(if xs.is_empty() { Self::Empty }
-            else if xs.len() < INDEX_MIN { Self::Small(Rc::new(xs)) }
-            else { Self::Large(Rc::new(xs.into())) })
+            else if xs.len() < INDEX_MIN { Self::Small(Arc::new(xs)) }
+            else { Self::Large(Arc::new(xs.into())) })
     }
 }
 
@@ -670,10 +670,10 @@ impl TrieRead for FlatTrie<'_> {
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Trie {
-    nodes: im::Vector<Rc<Node>>,
+    nodes: im::Vector<Arc<Node>>,
     /// A replay's contiguous read index, updated with the persistent tree on edits.
     #[serde(skip)]
-    reads: Option<Rc<Vec<Node>>>,
+    reads: Option<Arc<Vec<Node>>>,
     /// Monotonic version bumped on every mutation (for visibility cache invalidation).
     #[serde(skip, default = "next_trie_version")]
     version: u64,
@@ -767,7 +767,7 @@ pub fn parse_key(names: &mut Names, big_lits: &mut FxHashMap<num_bigint::BigUint
 impl Trie {
     pub fn new() -> Trie {
         thread_local! {
-            static EMPTY: Trie = Trie { nodes: std::iter::once(Rc::new(Node::default())).collect(), reads: None, version: 0 };
+            static EMPTY: Trie = Trie { nodes: std::iter::once(Arc::new(Node::default())).collect(), reads: None, version: 0 };
         }
         EMPTY.with(Clone::clone)
     }
@@ -775,7 +775,7 @@ impl Trie {
     /// File builds keep the shared pages so entering a module costs only its additions.
     pub fn prepare_reads(&mut self) {
         if self.reads.is_none() {
-            self.reads = Some(Rc::new(self.nodes.iter().map(|node| (**node).clone()).collect()));
+            self.reads = Some(Arc::new(self.nodes.iter().map(|node| (**node).clone()).collect()));
         }
     }
     #[inline]
@@ -788,15 +788,15 @@ impl Trie {
     fn edit<R>(&mut self, n: u32, f: impl FnOnce(&mut Node) -> R) -> R {
         self.own_reads();
         self.version = next_trie_version();
-        let node = Rc::make_mut(&mut self.nodes[n as usize]);
+        let node = Arc::make_mut(&mut self.nodes[n as usize]);
         let result = f(node);
-        if let Some(reads) = &mut self.reads { Rc::get_mut(reads).expect("owned read index")[n as usize] = node.clone(); }
+        if let Some(reads) = &mut self.reads { Arc::get_mut(reads).expect("owned read index")[n as usize] = node.clone(); }
         result
     }
     /// Before an edit: a read index a copy of the trie shares (a saved state) stays that copy's, and this trie reads
     /// its persistent nodes instead of copying the whole index.
     fn own_reads(&mut self) {
-        if self.reads.as_mut().is_some_and(|r| Rc::get_mut(r).is_none()) {
+        if self.reads.as_mut().is_some_and(|r| Arc::get_mut(r).is_none()) {
             self.reads = None;
         }
     }
@@ -805,18 +805,18 @@ impl Trie {
         let node = Node::default();
         self.own_reads();
         self.version = next_trie_version();
-        if let Some(reads) = &mut self.reads { Rc::get_mut(reads).expect("owned read index").push(node.clone()); }
-        self.nodes.push_back(Rc::new(node));
+        if let Some(reads) = &mut self.reads { Arc::get_mut(reads).expect("owned read index").push(node.clone()); }
+        self.nodes.push_back(Arc::new(node));
         n
     }
     pub fn insert(&mut self, keys: &[Key], v: u32) {
         let n = self.ensure_leaf(keys);
-        self.edit(n, |node| Rc::make_mut(&mut node.vals).push(v));
+        self.edit(n, |node| Arc::make_mut(&mut node.vals).push(v));
     }
 
     pub(crate) fn edit_leaf<V>(&mut self, keys: &[Key], edit: impl FnOnce(&mut Vec<u32>) -> V) -> V {
         let node = self.ensure_leaf(keys);
-        self.edit(node, |node| edit(Rc::make_mut(&mut node.vals)))
+        self.edit(node, |node| edit(Arc::make_mut(&mut node.vals)))
     }
 
     /// Replace a caller's changed instance leaf, pruning paths with no values or descendants.
@@ -839,7 +839,7 @@ impl Trie {
             parents.push((node, key));
             node = next;
         }
-        self.edit(node, |leaf| Rc::make_mut(&mut leaf.vals).clear());
+        self.edit(node, |leaf| Arc::make_mut(&mut leaf.vals).clear());
         for (parent, key) in parents.into_iter().rev() {
             if keep(node) || !self.is_leaf(node) || !self.vals(node).is_empty() {
                 break;
@@ -852,7 +852,7 @@ impl Trie {
                     if entry.children.len() < INDEX_MIN {
                         entry.index = None;
                     } else if let Some(index) = &mut entry.index {
-                        Rc::make_mut(index).remove(&key);
+                        Arc::make_mut(index).remove(&key);
                     }
                 }
             });
@@ -873,7 +873,7 @@ impl Trie {
         for &k in keys {
             n = if k == Key::Star { self.nodes[n as usize].star } else { self.child(n, k) }.expect("inserted keys");
         }
-        self.edit(n, |node| Rc::make_mut(&mut node.vals).retain(|&x| x != v));
+        self.edit(n, |node| Arc::make_mut(&mut node.vals).retain(|&x| x != v));
     }
     /// Remove `v`, the last value inserted at the leaf of `keys`.
     pub fn pop(&mut self, keys: &[Key], v: u32) {
@@ -881,7 +881,7 @@ impl Trie {
         for &k in keys {
             n = if k == Key::Star { self.nodes[n as usize].star } else { self.child(n, k) }.expect("inserted keys");
         }
-        assert_eq!(self.edit(n, |node| Rc::make_mut(&mut node.vals).pop()), Some(v));
+        assert_eq!(self.edit(n, |node| Arc::make_mut(&mut node.vals).pop()), Some(v));
     }
     fn child_or_new(&mut self, n: u32, k: Key) -> u32 {
         if k == Key::Star {
@@ -899,9 +899,9 @@ impl Trie {
         self.edit(n, |node| {
             node.children.push((k, c));
             if node.children.len() == INDEX_MIN {
-                node.index = Some(Rc::new(node.children.iter().copied().collect()));
+                node.index = Some(Arc::new(node.children.iter().copied().collect()));
             } else if let Some(index) = &mut node.index {
-                Rc::make_mut(index).insert(k, c);
+                Arc::make_mut(index).insert(k, c);
             }
         });
         c
@@ -1244,7 +1244,7 @@ impl InstTrie {
             if let Some(base_vals) = self.base_vals_at(keys) && !base_vals.is_empty() {
                 let base_copy = base_vals.to_vec();
                 self.added.edit(node, |entry| {
-                    let vals = Rc::make_mut(&mut entry.vals);
+                    let vals = Arc::make_mut(&mut entry.vals);
                     let mut merged = Vec::with_capacity(base_copy.len() + vals.len());
                     merged.extend_from_slice(&base_copy);
                     merged.extend_from_slice(vals);
@@ -1253,14 +1253,14 @@ impl InstTrie {
                 self.overridden.insert(node);
             }
         }
-        self.added.edit(node, |entry| edit(Rc::make_mut(&mut entry.vals)))
+        self.added.edit(node, |entry| edit(Arc::make_mut(&mut entry.vals)))
     }
 
     pub(crate) fn replace_leaf(&mut self, keys: &[Key], values: Vec<u32>) {
         let has_base = self.base_vals_at(keys).is_some_and(|v| !v.is_empty());
         if has_base {
             let node = self.added.ensure_leaf(keys);
-            self.added.edit(node, |entry| *Rc::make_mut(&mut entry.vals) = values);
+            self.added.edit(node, |entry| *Arc::make_mut(&mut entry.vals) = values);
             self.overridden.insert(node);
         } else if self.overridden.is_empty() {
             self.added.replace_leaf(keys, values);

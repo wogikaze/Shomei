@@ -1103,9 +1103,9 @@ impl AxiomCache {
 struct Axioms {
     base: crate::shared::Shared<FxHashMap<u32, Const>>,
     deferred: Option<crate::shared::Shared<AxiomViews>>,
-    cache: std::rc::Rc<AxiomCache>,
+    cache: std::sync::Arc<AxiomCache>,
     /// Per-lane side cache for deferred axiom views so forked lanes do not write into inherited pages.
-    lane: Option<std::rc::Rc<AxiomCache>>,
+    lane: Option<std::sync::Arc<AxiomCache>>,
 }
 
 /// Dependency constant positions are dense; the index holds only positions exported as axioms.
@@ -1347,9 +1347,9 @@ impl ModuleConstIndex {
 pub struct Modules {
     /// The module the current declarations are of (`Meta::enter_module`).
     pub current: Option<u32>,
-    closures: std::rc::Rc<std::cell::RefCell<im::HashMap<(u32, ImportAccess, bool), ModuleSet, rustc_hash::FxBuildHasher>>>,
+    closures: std::sync::Arc<std::cell::RefCell<im::HashMap<(u32, ImportAccess, bool), ModuleSet, rustc_hash::FxBuildHasher>>>,
     /// The last module's `header_modules`: the ones before it are not kept, as each holds its import closure.
-    headers: std::rc::Rc<std::cell::RefCell<Option<(u32, std::rc::Rc<[u32]>)>>>,
+    headers: std::sync::Arc<std::cell::RefCell<Option<(u32, std::sync::Arc<[u32]>)>>>,
     /// The `module` files that import at the server level: `Elab.inServer` is set in their header-time options
     /// (`processHeaderCore`), or a program imports them at that level (`importModules (level := .server)`).
     server: crate::shared::Shared<rustc_hash::FxHashSet<u32>>,
@@ -1510,7 +1510,7 @@ impl Modules {
     }
 
     pub fn add_module(&mut self, name: Name, imports: &[(u32, bool, bool, bool)], is_module: bool) -> u32 {
-        std::rc::Rc::make_mut(&mut self.closures);
+        std::sync::Arc::make_mut(&mut self.closures);
         self.headers = Default::default();
         let m = self.imports.len() as u32;
         assert!(self.by_name.insert(name, m).is_none(), "a second module of one name");
@@ -1522,7 +1522,7 @@ impl Modules {
     /// A module standing in for module `m`, of its name, imports and kind, which every import of `m` names from here
     /// on: `m`'s constants and entries stay `m`'s, and no importer sees them. Its index is returned.
     pub fn stand_in(&mut self, m: u32) -> u32 {
-        std::rc::Rc::make_mut(&mut self.closures).get_mut().retain(|_, closure| !closure.contains(m));
+        std::sync::Arc::make_mut(&mut self.closures).get_mut().retain(|_, closure| !closure.contains(m));
         self.headers = Default::default();
         let n = self.imports.len() as u32;
         let name = self.names[m as usize];
@@ -1574,7 +1574,7 @@ impl Modules {
                 if i.module == stand_in { i.module = ours; }
             }
         }
-        std::rc::Rc::make_mut(&mut self.closures).get_mut().retain(|_, closure| !closure.contains(stand_in));
+        std::sync::Arc::make_mut(&mut self.closures).get_mut().retain(|_, closure| !closure.contains(stand_in));
         self.headers = Default::default();
         self.current = Some(ours);
         self.state_gen = next_module_id();
@@ -1804,13 +1804,13 @@ impl Modules {
     }
     /// The modules module `m`'s environment has, in the order Lean's import adds them and their entries
     /// (`importModulesCore`'s `header.modules`, `effective_imports`), `m` last.
-    pub fn header_modules(&self, m: u32) -> std::rc::Rc<[u32]> {
+    pub fn header_modules(&self, m: u32) -> std::sync::Arc<[u32]> {
         if let Some((last, order)) = &*self.headers.borrow() && *last == m {
             return order.clone();
         }
         let mut order: Vec<u32> = self.effective_imports(m).iter().map(|e| e.module).collect();
         order.push(m);
-        let order: std::rc::Rc<[u32]> = order.into();
+        let order: std::sync::Arc<[u32]> = order.into();
         *self.headers.borrow_mut() = Some((m, order.clone()));
         order
     }

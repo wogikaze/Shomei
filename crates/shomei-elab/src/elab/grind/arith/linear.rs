@@ -18,7 +18,7 @@ use num_traits::{One, Signed, Zero};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
-use std::rc::Rc;
+use std::sync::Arc;
 
 pub(in crate::elab) type Var = u32;
 
@@ -27,11 +27,11 @@ pub(in crate::elab) type Var = u32;
 pub(in crate::elab) enum LE {
     Zero,
     Var(Var),
-    Add(Rc<LE>, Rc<LE>),
-    Sub(Rc<LE>, Rc<LE>),
-    Neg(Rc<LE>),
-    NatMul(BigInt, Rc<LE>),
-    IntMul(BigInt, Rc<LE>),
+    Add(Arc<LE>, Arc<LE>),
+    Sub(Arc<LE>, Arc<LE>),
+    Neg(Arc<LE>),
+    NatMul(BigInt, Arc<LE>),
+    IntMul(BigInt, Arc<LE>),
 }
 
 /// `Linarith.Poly`: the greatest variable first.
@@ -78,7 +78,7 @@ impl LE {
     }
     /// The normal form of `a - b`.
     pub fn diff(a: &LE, b: &LE) -> LPoly {
-        LE::Sub(Rc::new(a.clone()), Rc::new(b.clone())).norm()
+        LE::Sub(Arc::new(a.clone()), Arc::new(b.clone())).norm()
     }
 }
 
@@ -173,8 +173,8 @@ pub(in crate::elab) enum RingH {
     /// The (in)equation itself, or the two sides of a (dis)equality.
     Core(Expr, Expr, RE, RE),
     NotCore(Expr, RE, RE),
-    Symm(Rc<RingC>),
-    CancelDen(Rc<RingC>, BigInt, Var, u32),
+    Symm(Arc<RingC>),
+    CancelDen(Arc<RingC>, BigInt, Var, u32),
 }
 
 /// `EqCnstr`.
@@ -188,9 +188,9 @@ pub(in crate::elab) struct LEq {
 pub(in crate::elab) enum LEqH {
     Core(Expr, Expr, LE, LE),
     CoreOfNat(Expr, Expr, usize, LE, LE),
-    Neg(Rc<LEq>),
-    Coeff(BigInt, Rc<LEq>),
-    Subst(Var, Rc<LEq>, Rc<LEq>),
+    Neg(Arc<LEq>),
+    Coeff(BigInt, Arc<LEq>),
+    Subst(Var, Arc<LEq>, Arc<LEq>),
 }
 
 /// `IneqCnstr`.
@@ -205,18 +205,18 @@ pub(in crate::elab) struct Ineq {
 pub(in crate::elab) enum IneqH {
     Core(Expr, LE, LE),
     NotCore(Expr, LE, LE),
-    Ring(Rc<RingC>, LE),
+    Ring(Arc<RingC>, LE),
     CoreOfNat(Expr, usize, LE, LE),
     NotCoreOfNat(Expr, usize, LE, LE),
-    Combine(Rc<Ineq>, Rc<Ineq>),
+    Combine(Arc<Ineq>, Arc<Ineq>),
     Dec(u32),
-    OfDiseqSplit(Rc<Diseq>, u32, Unsat, Vec<u32>),
+    OfDiseqSplit(Arc<Diseq>, u32, Unsat, Vec<u32>),
     OneGtZero,
     OfEq(Expr, Expr, LE, LE),
     OfEqOfNat(Expr, Expr, usize, LE, LE),
-    RingEq(Rc<RingC>, LE),
+    RingEq(Arc<RingC>, LE),
     /// Lean has no proof of it (its `NIY`).
-    Subst(Rc<LEq>, Rc<Ineq>),
+    Subst(Arc<LEq>, Arc<Ineq>),
 }
 
 /// `DiseqCnstr`.
@@ -229,19 +229,19 @@ pub(in crate::elab) struct Diseq {
 #[derive(Debug)]
 pub(in crate::elab) enum DiseqH {
     Core(Expr, Expr, LE, LE),
-    Ring(Rc<RingC>, LE),
+    Ring(Arc<RingC>, LE),
     CoreOfNat(Expr, Expr, usize, LE, LE),
-    Neg(Rc<Diseq>),
-    Subst(BigInt, BigInt, Rc<LEq>, Rc<Diseq>),
-    Subst1(BigInt, Rc<LEq>, Rc<Diseq>),
+    Neg(Arc<Diseq>),
+    Subst(BigInt, BigInt, Arc<LEq>, Arc<Diseq>),
+    Subst1(BigInt, Arc<LEq>, Arc<Diseq>),
     OneNeZero,
 }
 
 /// `UnsatProof`.
 #[derive(Clone, Debug)]
 pub(in crate::elab) enum Unsat {
-    Diseq(Rc<Diseq>),
-    Lt(Rc<Ineq>),
+    Diseq(Arc<Diseq>),
+    Lt(Arc<Ineq>),
 }
 
 /// The part of `Struct` that never changes.
@@ -278,17 +278,17 @@ pub(in crate::elab) struct SInfo {
 /// `Struct`.
 #[derive(Clone, Debug)]
 pub(in crate::elab) struct Struct {
-    pub i: Rc<SInfo>,
+    pub i: Arc<SInfo>,
     pub vars: Vec<Expr>,
     pub var_of: FxHashMap<Expr, Var>,
-    lowers: Vec<Vec<Rc<Ineq>>>,
-    uppers: Vec<Vec<Rc<Ineq>>>,
-    diseqs: Vec<Vec<Rc<Diseq>>>,
+    lowers: Vec<Vec<Arc<Ineq>>>,
+    uppers: Vec<Vec<Arc<Ineq>>>,
+    diseqs: Vec<Vec<Arc<Diseq>>>,
     pub assignment: Vec<Rat>,
     case_splits: bool,
     conflict: Option<Unsat>,
     diseq_splits: FxHashMap<LPoly, u32>,
-    elim_eqs: Vec<Option<Rc<LEq>>>,
+    elim_eqs: Vec<Option<Arc<LEq>>>,
     /// The newest last.
     elim_stack: Vec<Var>,
     occurs: Vec<BTreeSet<Var>>,
@@ -322,7 +322,7 @@ pub(in crate::elab) struct LinState {
     type_id: FxHashMap<Expr, Option<usize>>,
     pub struct_of: FxHashMap<Expr, usize>,
     forbidden: FxHashSet<Expr>,
-    pub nats: Vec<Rc<NatInfo>>,
+    pub nats: Vec<Arc<NatInfo>>,
     nat_type_id: FxHashMap<Expr, Option<usize>>,
     nat_struct_of: FxHashMap<Expr, usize>,
     /// `termMap` of each `NatStruct`.
@@ -331,7 +331,7 @@ pub(in crate::elab) struct LinState {
 
 /// `Case`.
 struct Case {
-    c: Rc<Diseq>,
+    c: Arc<Diseq>,
     fvar: u32,
     saved: Struct,
 }
@@ -363,14 +363,14 @@ fn eval(p: &[(BigInt, Var)], a: &[Rat]) -> Option<Rat> {
     Some(v)
 }
 
-fn in_values(v: &Rat, d: &[(Rat, Rc<Diseq>)]) -> bool {
+fn in_values(v: &Rat, d: &[(Rat, Arc<Diseq>)]) -> bool {
     d.iter().any(|t| t.0 == *v)
 }
 
 impl Struct {
     fn new(i: SInfo) -> Struct {
         Struct {
-            i: Rc::new(i),
+            i: Arc::new(i),
             vars: vec![],
             var_of: FxHashMap::default(),
             lowers: vec![],
@@ -393,12 +393,12 @@ impl Struct {
         }
     }
     /// The first eliminated variable of `p`.
-    fn to_subst(&self, p: &LPoly) -> Option<(BigInt, Var, Rc<LEq>)> {
+    fn to_subst(&self, p: &LPoly) -> Option<(BigInt, Var, Arc<LEq>)> {
         p.0.iter().find_map(|(k, x)| self.elim_eqs[*x as usize].as_ref().map(|c| (k.clone(), *x, c.clone())))
     }
     /// `getBestLower?` and `getBestUpper?`.
-    fn best(&self, x: Var, lower: bool) -> Option<(Rat, Rc<Ineq>)> {
-        let mut best: Option<(Rat, Rc<Ineq>)> = None;
+    fn best(&self, x: Var, lower: bool) -> Option<(Rat, Arc<Ineq>)> {
+        let mut best: Option<(Rat, Arc<Ineq>)> = None;
         for c in if lower { &self.lowers[x as usize] } else { &self.uppers[x as usize] } {
             let v = rat_div(&eval(&c.p.0[1..], &self.assignment)?.neg(), &c.p.0[0].0);
             let better = best.as_ref().is_none_or(|(b, d)| match v.cmp(b) {
@@ -411,7 +411,7 @@ impl Struct {
         }
         best
     }
-    fn diseq_values(&self, x: Var) -> Vec<(Rat, Rc<Diseq>)> {
+    fn diseq_values(&self, x: Var) -> Vec<(Rat, Arc<Diseq>)> {
         self.diseqs[x as usize]
             .iter()
             .filter_map(|c| Some((rat_div(&eval(&c.p.0[1..], &self.assignment)?.neg(), &c.p.0[0].0), c.clone())))
@@ -420,7 +420,7 @@ impl Struct {
 }
 
 /// `geAvoiding` and `leAvoiding`.
-fn avoiding(v: BigInt, step: i32, d: &[(Rat, Rc<Diseq>)]) -> Rat {
+fn avoiding(v: BigInt, step: i32, d: &[(Rat, Arc<Diseq>)]) -> Rat {
     let mut v = Rat::int(v);
     while in_values(&v, d) {
         v = v.add(&Rat::int(step.into()));
@@ -429,7 +429,7 @@ fn avoiding(v: BigInt, step: i32, d: &[(Rat, Rc<Diseq>)]) -> Rat {
 }
 
 /// `findInt?`, else `findRat`.
-fn between(lower: &Rat, ls: bool, upper: &Rat, us: bool, d: &[(Rat, Rc<Diseq>)]) -> Rat {
+fn between(lower: &Rat, ls: bool, upper: &Rat, us: bool, d: &[(Rat, Arc<Diseq>)]) -> Rat {
     let mut v = rat_ceil(lower);
     if ls && lower.is_int() {
         v += 1;
@@ -805,9 +805,9 @@ impl<C: Core> Elab<C> {
             let s = &mut g.g.linear.structs[id];
             if ordered {
                 let p = LPoly(vec![(-BigInt::one(), x)]);
-                s.lowers[x as usize].push(Rc::new(Ineq { p, strict: true, h: IneqH::OneGtZero }));
+                s.lowers[x as usize].push(Arc::new(Ineq { p, strict: true, h: IneqH::OneGtZero }));
             }
-            s.diseqs[x as usize].push(Rc::new(Diseq { p: LPoly(vec![(BigInt::one(), x)]), h: DiseqH::OneNeZero }));
+            s.diseqs[x as usize].push(Arc::new(Diseq { p: LPoly(vec![(BigInt::one(), x)]), h: DiseqH::OneNeZero }));
         }
         Ok(Some(id))
     }
@@ -860,7 +860,7 @@ impl<C: Core> Elab<C> {
         let smul_fn = self.lin_fn(g, "HSMul.hSMul", &[Z, u, u], &[nat, ty, ty, i])?;
         let su = self.m.st().lv.succ(u);
         let rfl_q = self.mk_const_app("Eq.refl", &[su], &[q]);
-        g.g.linear.nats.push(Rc::new(NatInfo {
+        g.g.linear.nats.push(Arc::new(NatInfo {
             struct_id,
             ty,
             u,
@@ -916,23 +916,23 @@ impl<C: Core> Elab<C> {
             let n = g.n;
             match a.len() {
                 6 if c == n.hadd && self.lin_is_inst(i.add_fn, a[3]) => {
-                    return Ok(LE::Add(Rc::new(self.lin_reify(g, s, a[4])?), Rc::new(self.lin_reify(g, s, a[5])?)));
+                    return Ok(LE::Add(Arc::new(self.lin_reify(g, s, a[4])?), Arc::new(self.lin_reify(g, s, a[5])?)));
                 }
                 6 if c == n.hsub && self.lin_is_inst(i.sub_fn, a[3]) => {
-                    return Ok(LE::Sub(Rc::new(self.lin_reify(g, s, a[4])?), Rc::new(self.lin_reify(g, s, a[5])?)));
+                    return Ok(LE::Sub(Arc::new(self.lin_reify(g, s, a[4])?), Arc::new(self.lin_reify(g, s, a[5])?)));
                 }
                 6 if c == n.hsmul => {
                     if self.lin_is_inst(i.zsmul_fn, a[3]) {
                         if let Some(k) = self.sym_int_value(&g.sym, a[4]) {
-                            return Ok(LE::IntMul(k, Rc::new(self.lin_reify(g, s, a[5])?)));
+                            return Ok(LE::IntMul(k, Arc::new(self.lin_reify(g, s, a[5])?)));
                         }
                     } else if self.lin_is_inst(i.nsmul_fn, a[3])
                         && let Some(k) = self.sym_nat_value(&g.sym, a[4])
                     {
-                        return Ok(LE::NatMul(k.into(), Rc::new(self.lin_reify(g, s, a[5])?)));
+                        return Ok(LE::NatMul(k.into(), Arc::new(self.lin_reify(g, s, a[5])?)));
                     }
                 }
-                3 if c == n.neg && self.lin_is_inst(i.neg_fn, a[1]) => return Ok(LE::Neg(Rc::new(self.lin_reify(g, s, a[2])?))),
+                3 if c == n.neg && self.lin_is_inst(i.neg_fn, a[1]) => return Ok(LE::Neg(Arc::new(self.lin_reify(g, s, a[2])?))),
                 2 if c == n.zero && self.lin_is_inst(i.zero, a[1]) => return Ok(LE::Zero),
                 3 if c == n.of_nat && self.is_def_eq_d(e, i.of_nat_zero)? => return Ok(LE::Zero),
                 3 if c == n.nat_cast && i.ordered_ring.is_some() => self.lin_nat_cast_nonneg(g, &i, a[2])?,
@@ -997,7 +997,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `cleanupDenominators`.
-    fn lin_cleanup(&mut self, g: &mut Grind, s: usize, mut c: Rc<RingC>) -> R<Rc<RingC>> {
+    fn lin_cleanup(&mut self, g: &mut Grind, s: usize, mut c: Arc<RingC>) -> R<Arc<RingC>> {
         let i = &g.g.linear.structs[s].i;
         let Some(r) = i.ring_id else { return Ok(c) };
         if i.field.is_none() || !i.char_.as_ref().is_some_and(|c| c.1.is_zero()) || c.rel == Rel::Ne && i.no_nat_div.is_none() {
@@ -1020,7 +1020,7 @@ impl<C: Core> Elab<C> {
             let Some((val, x)) = found else { return Ok(c) };
             let n = c.p.max_degree_of(x);
             let p = c.p.mul_const(&val.pow(n)).cancel_var(&val, x);
-            c = Rc::new(RingC { p, rel: c.rel, h: RingH::CancelDen(c, val, x, n) });
+            c = Arc::new(RingC { p, rel: c.rel, h: RingH::CancelDen(c, val, x, n) });
         }
     }
 
@@ -1195,11 +1195,11 @@ impl<C: Core> Elab<C> {
             let nm = g.n;
             match a.len() {
                 6 if c == nm.hadd && self.lin_is_inst(ns.add_fn, a[3]) => {
-                    return Ok(LE::Add(Rc::new(self.lin_nat_re(g, n, a[4], vars)?), Rc::new(self.lin_nat_re(g, n, a[5], vars)?)));
+                    return Ok(LE::Add(Arc::new(self.lin_nat_re(g, n, a[4], vars)?), Arc::new(self.lin_nat_re(g, n, a[5], vars)?)));
                 }
                 6 if c == nm.hsmul && self.lin_is_inst(ns.smul_fn, a[3]) => {
                     if let Some(k) = self.sym_nat_value(&g.sym, a[4]) {
-                        return Ok(LE::NatMul(k.into(), Rc::new(self.lin_nat_re(g, n, a[5], vars)?)));
+                        return Ok(LE::NatMul(k.into(), Arc::new(self.lin_nat_re(g, n, a[5], vars)?)));
                     }
                 }
                 2 if c == nm.zero && self.lin_is_inst(ns.zero, a[1]) => return Ok(LE::Zero),
@@ -1233,12 +1233,12 @@ impl<C: Core> Elab<C> {
     /// `IneqCnstr.assert`.
     fn lin_assert(&mut self, g: &mut Grind, s: usize, c: Ineq) -> R<()> {
         let Some((a, x)) = c.p.0.first().cloned() else {
-            return if c.strict { self.lin_conflict(g, s, Unsat::Lt(Rc::new(c))) } else { Ok(()) };
+            return if c.strict { self.lin_conflict(g, s, Unsat::Lt(Arc::new(c))) } else { Ok(()) };
         };
         let st = &mut g.g.linear.structs[s];
         st.update_occs(&c.p);
         let sat = eval(&c.p.0, &st.assignment).is_none_or(|v| if c.strict { v.num.is_negative() } else { !v.num.is_positive() });
-        let c = Rc::new(c);
+        let c = Arc::new(c);
         if a.is_negative() { &mut st.lowers[x as usize] } else { &mut st.uppers[x as usize] }.push(c);
         if !sat {
             st.assignment.truncate(x as usize);
@@ -1281,7 +1281,7 @@ impl<C: Core> Elab<C> {
                 let p = self.lin_ring_poly(g, r, &d)?;
                 let strict = strict == eq_true;
                 let h = if eq_true { RingH::Core(e, e, x, y) } else { RingH::NotCore(e, x, y) };
-                let c = Rc::new(RingC { p, rel: if strict { Rel::Lt } else { Rel::Le }, h });
+                let c = Arc::new(RingC { p, rel: if strict { Rel::Lt } else { Rel::Le }, h });
                 let c = self.lin_cleanup(g, s, c)?;
                 let l = self.lin_of_ring_poly(g, s, &c.p, gen_)?;
                 return self.lin_assert(g, s, Ineq { p: l.norm(), strict, h: IneqH::Ring(c, l) });
@@ -1350,7 +1350,7 @@ impl<C: Core> Elab<C> {
                 return Ok(());
             }
             if i.ordered_add.is_none() {
-                return self.lin_assert_eq(g, s, Rc::new(LEq { p, h: LEqH::Core(a, b, x, y) }));
+                return self.lin_assert_eq(g, s, Arc::new(LEq { p, h: LEqH::Core(a, b, x, y) }));
             }
             let q = p.neg();
             self.lin_assert(g, s, Ineq { p, strict: false, h: IneqH::OfEq(a, b, x.clone(), y.clone()) })?;
@@ -1368,7 +1368,7 @@ impl<C: Core> Elab<C> {
                 return Ok(());
             }
             if ns.ordered_add.is_none() {
-                return self.lin_assert_eq(g, s, Rc::new(LEq { p, h: LEqH::CoreOfNat(a, b, n, x, y) }));
+                return self.lin_assert_eq(g, s, Arc::new(LEq { p, h: LEqH::CoreOfNat(a, b, n, x, y) }));
             }
             let q = p.neg();
             self.lin_assert(g, s, Ineq { p, strict: false, h: IneqH::OfEqOfNat(a, b, n, x.clone(), y.clone()) })?;
@@ -1384,7 +1384,7 @@ impl<C: Core> Elab<C> {
         let Some(y) = self.ga_reify(g, alg, b, false)? else { return Ok(()) };
         let gen_ = g.g.generation(a).max(g.g.generation(b));
         let p = self.lin_ring_poly(g, r, &RE::sub(&x, &y))?;
-        let c = self.lin_cleanup(g, s, Rc::new(RingC { p, rel: Rel::Eq, h: RingH::Core(a, b, x, y) }))?;
+        let c = self.lin_cleanup(g, s, Arc::new(RingC { p, rel: Rel::Eq, h: RingH::Core(a, b, x, y) }))?;
         let l = self.lin_of_ring_poly(g, s, &c.p, gen_)?;
         let p = l.norm();
         if p.is_nil() {
@@ -1392,18 +1392,18 @@ impl<C: Core> Elab<C> {
         }
         let q = p.neg();
         self.lin_assert(g, s, Ineq { p, strict: false, h: IneqH::RingEq(c.clone(), l) })?;
-        let c = Rc::new(RingC { p: c.p.mul_const(&-BigInt::one()), rel: Rel::Eq, h: RingH::Symm(c) });
+        let c = Arc::new(RingC { p: c.p.mul_const(&-BigInt::one()), rel: Rel::Eq, h: RingH::Symm(c) });
         let l = self.lin_of_ring_poly(g, s, &c.p, gen_)?;
         self.lin_assert(g, s, Ineq { p: q, strict: false, h: IneqH::RingEq(c, l) })
     }
 
     /// `EqCnstr.assert`.
-    fn lin_assert_eq(&mut self, g: &mut Grind, s: usize, mut c: Rc<LEq>) -> R<()> {
+    fn lin_assert_eq(&mut self, g: &mut Grind, s: usize, mut c: Arc<LEq>) -> R<()> {
         // `applySubsts`.
         while let Some((a, x, c1)) = g.g.linear.structs[s].to_subst(&c.p) {
             let b = c1.p.coeff(x);
             let p = c.p.mul(&b).combine(&c1.p.mul(&-a));
-            c = Rc::new(LEq { p, h: LEqH::Subst(x, c1, c) });
+            c = Arc::new(LEq { p, h: LEqH::Subst(x, c1, c) });
         }
         if c.p.is_nil() {
             return Ok(());
@@ -1412,12 +1412,12 @@ impl<C: Core> Elab<C> {
         if g.g.linear.structs[s].i.no_nat_div.is_some() {
             let k = c.p.gcd_coeffs();
             if !k.is_one() {
-                c = Rc::new(LEq { p: c.p.div(&k), h: LEqH::Coeff(k, c) });
+                c = Arc::new(LEq { p: c.p.div(&k), h: LEqH::Coeff(k, c) });
             }
         }
         let Some((k, x)) = c.p.pick() else { return Ok(()) };
         if k.is_negative() {
-            c = Rc::new(LEq { p: c.p.neg(), h: LEqH::Neg(c) });
+            c = Arc::new(LEq { p: c.p.neg(), h: LEqH::Neg(c) });
         }
         let a = k.abs();
         let st = &g.g.linear.structs[s];
@@ -1428,7 +1428,7 @@ impl<C: Core> Elab<C> {
         {
             let (u, v) = (st.vars[*x1 as usize], st.vars[*x2 as usize]);
             if !g.g.eqv(u, v) {
-                let c = if k1.is_negative() { Rc::new(LEq { p: c.p.neg(), h: LEqH::Neg(c.clone()) }) } else { c.clone() };
+                let c = if k1.is_negative() { Arc::new(LEq { p: c.p.neg(), h: LEqH::Neg(c.clone()) }) } else { c.clone() };
                 self.lin_imp_eq(g, s, &c, u, v)?;
             }
         }
@@ -1443,7 +1443,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `updateOccsAt`.
-    fn lin_update_occs(&mut self, g: &mut Grind, s: usize, a: &BigInt, x: Var, c: &Rc<LEq>, y: Var) -> R<()> {
+    fn lin_update_occs(&mut self, g: &mut Grind, s: usize, a: &BigInt, x: Var, c: &Arc<LEq>, y: Var) -> R<()> {
         for lower in [true, false] {
             if self.lin_done(g, s) {
                 return Ok(());
@@ -1480,21 +1480,21 @@ impl<C: Core> Elab<C> {
     }
 
     /// `DiseqCnstr.applyEq?`.
-    fn lin_diseq_subst(&self, g: &Grind, s: usize, a: &BigInt, c1: &Rc<LEq>, b: &BigInt, c2: &Rc<Diseq>) -> Option<Rc<Diseq>> {
+    fn lin_diseq_subst(&self, g: &Grind, s: usize, a: &BigInt, c1: &Arc<LEq>, b: &BigInt, c2: &Arc<Diseq>) -> Option<Arc<Diseq>> {
         if int_mod(b, a).is_zero() {
             let k = int_div(&-b, a);
             let p = c1.p.mul(&k).combine(&c2.p);
-            Some(Rc::new(Diseq { p, h: DiseqH::Subst1(k, c1.clone(), c2.clone()) }))
+            Some(Arc::new(Diseq { p, h: DiseqH::Subst1(k, c1.clone(), c2.clone()) }))
         } else if g.g.linear.structs[s].i.no_nat_div.is_some() {
             let p = c1.p.mul(b).combine(&c2.p.mul(&-a));
-            Some(Rc::new(Diseq { p, h: DiseqH::Subst(-a, b.clone(), c1.clone(), c2.clone()) }))
+            Some(Arc::new(Diseq { p, h: DiseqH::Subst(-a, b.clone(), c1.clone(), c2.clone()) }))
         } else {
             None
         }
     }
 
     /// `DiseqCnstr.assert`.
-    fn lin_assert_diseq(&mut self, g: &mut Grind, s: usize, mut c: Rc<Diseq>) -> R<()> {
+    fn lin_assert_diseq(&mut self, g: &mut Grind, s: usize, mut c: Arc<Diseq>) -> R<()> {
         while let Some((b, x, c1)) = g.g.linear.structs[s].to_subst(&c.p) {
             let a = c1.p.coeff(x);
             match self.lin_diseq_subst(g, s, &a, &c1, &b, &c) {
@@ -1523,7 +1523,7 @@ impl<C: Core> Elab<C> {
                 let Some(x) = self.ga_reify(g, alg, a, false)? else { return Ok(()) };
                 let Some(y) = self.ga_reify(g, alg, b, false)? else { return Ok(()) };
                 let p = self.lin_ring_poly(g, r, &RE::sub(&x, &y))?;
-                let c = self.lin_cleanup(g, s, Rc::new(RingC { p, rel: Rel::Ne, h: RingH::Core(a, b, x, y) }))?;
+                let c = self.lin_cleanup(g, s, Arc::new(RingC { p, rel: Rel::Ne, h: RingH::Core(a, b, x, y) }))?;
                 let gen_ = g.g.generation(a).max(g.g.generation(b));
                 let l = self.lin_of_ring_poly(g, s, &c.p, gen_)?;
                 Diseq { p: l.norm(), h: DiseqH::Ring(c, l) }
@@ -1531,7 +1531,7 @@ impl<C: Core> Elab<C> {
                 let (x, y) = (self.lin_reify(g, s, a)?, self.lin_reify(g, s, b)?);
                 Diseq { p: LE::diff(&x, &y), h: DiseqH::Core(a, b, x, y) }
             };
-            return self.lin_assert_diseq(g, s, Rc::new(c));
+            return self.lin_assert_diseq(g, s, Arc::new(c));
         }
         if let (Some(&n), Some(&m)) = (st.nat_struct_of.get(&a), st.nat_struct_of.get(&b))
             && n == m
@@ -1544,7 +1544,7 @@ impl<C: Core> Elab<C> {
             let (l, r) = (self.lin_of_nat(g, n, a)?.0, self.lin_of_nat(g, n, b)?.0);
             let (x, y) = (self.lin_reify(g, s, l)?, self.lin_reify(g, s, r)?);
             let c = Diseq { p: LE::diff(&x, &y), h: DiseqH::CoreOfNat(a, b, n, x, y) };
-            return self.lin_assert_diseq(g, s, Rc::new(c));
+            return self.lin_assert_diseq(g, s, Arc::new(c));
         }
         Ok(())
     }
@@ -1552,14 +1552,14 @@ impl<C: Core> Elab<C> {
     // `Search`.
 
     /// `resolveLowerUpperConflict`.
-    fn lin_resolve(&mut self, g: &mut Grind, s: usize, c1: Rc<Ineq>, c2: Rc<Ineq>) -> R<()> {
+    fn lin_resolve(&mut self, g: &mut Grind, s: usize, c1: Arc<Ineq>, c2: Arc<Ineq>) -> R<()> {
         let p = c1.p.mul(&c2.p.lead().abs()).combine(&c2.p.mul(&c1.p.lead().abs()));
         let strict = c1.strict || c2.strict;
         self.lin_assert(g, s, Ineq { p, strict, h: IneqH::Combine(c1, c2) })
     }
 
     /// `DiseqCnstr.split`.
-    fn lin_split(&mut self, g: &mut Grind, s: usize, search: &mut Search, c: Rc<Diseq>) -> R<Rc<Ineq>> {
+    fn lin_split(&mut self, g: &mut Grind, s: usize, search: &mut Search, c: Arc<Diseq>) -> R<Arc<Ineq>> {
         let fvar = match g.g.linear.structs[s].diseq_splits.get(&c.p) {
             Some(&x) => x,
             None => {
@@ -1578,7 +1578,7 @@ impl<C: Core> Elab<C> {
                 x
             }
         };
-        Ok(Rc::new(Ineq { p: c.p.clone(), strict: true, h: IneqH::Dec(fvar) }))
+        Ok(Arc::new(Ineq { p: c.p.clone(), strict: true, h: IneqH::Dec(fvar) }))
     }
 
     /// `processVar`.
@@ -1598,7 +1598,7 @@ impl<C: Core> Elab<C> {
                         && st.i.lawful_lt.is_some()
                     {
                         // `resolveLowerDiseqConflict`.
-                        let c = if c.p.lead().is_negative() { Rc::new(Diseq { p: c.p.neg(), h: DiseqH::Neg(c.clone()) }) } else { c.clone() };
+                        let c = if c.p.lead().is_negative() { Arc::new(Diseq { p: c.p.neg(), h: DiseqH::Neg(c.clone()) }) } else { c.clone() };
                         let c2 = self.lin_split(g, s, search, c)?;
                         return self.lin_resolve(g, s, c1, c2);
                     }
@@ -1851,8 +1851,8 @@ fn lin_dec_vars(h: &Unsat, dec: &BTreeSet<u32>) -> BTreeSet<u32> {
     let mut found = BTreeSet::new();
     let mut seen: FxHashSet<*const ()> = FxHashSet::default();
     enum N {
-        I(Rc<Ineq>),
-        D(Rc<Diseq>),
+        I(Arc<Ineq>),
+        D(Arc<Diseq>),
     }
     let of = |h: &Unsat| match h {
         Unsat::Diseq(c) => N::D(c.clone()),
@@ -1862,7 +1862,7 @@ fn lin_dec_vars(h: &Unsat, dec: &BTreeSet<u32>) -> BTreeSet<u32> {
     while let Some(n) = todo.pop() {
         match n {
             N::I(c) => {
-                if !seen.insert(Rc::as_ptr(&c).cast()) {
+                if !seen.insert(Arc::as_ptr(&c).cast()) {
                     continue;
                 }
                 match &c.h {
@@ -1876,7 +1876,7 @@ fn lin_dec_vars(h: &Unsat, dec: &BTreeSet<u32>) -> BTreeSet<u32> {
                 }
             }
             N::D(c) => {
-                if !seen.insert(Rc::as_ptr(&c).cast()) {
+                if !seen.insert(Arc::as_ptr(&c).cast()) {
                     continue;
                 }
                 match &c.h {

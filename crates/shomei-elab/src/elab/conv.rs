@@ -12,7 +12,7 @@ use crate::meta::{MKind, R, Transparency as T, err};
 use crate::name::Name;
 use crate::syntax::Syntax;
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// The search of the conv tactic `pattern` (`PatternMatchState`).
 pub(super) struct PatternSearch {
@@ -144,7 +144,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// Lean's `applySimpResult`.
-    fn conv_apply_simp(&mut self, r: SRes, goals: &mut Goals) -> R<()> {
+    pub(super) fn conv_apply_simp(&mut self, r: SRes, goals: &mut Goals) -> R<()> {
         match r.proof {
             None => self.conv_change_lhs(r.expr, goals),
             Some(h) => self.conv_update_lhs(r.expr, h, goals),
@@ -382,6 +382,7 @@ impl<C: Core> Elab<C> {
                 return err("no alternative of `first`");
             }
             "Lean.Parser.Tactic.Conv.pattern" => return self.conv_pattern(&stx.arg(1), &stx.arg(2), goals),
+            "Mathlib.Tactic.RingNF.ringNFConv" => return self.conv_ring_nf(stx, goals),
             "Mathlib.Tactic.normNumConv" => {
                 // `elabNormNumConv`: `"norm_num" cfg only? args?`.
                 let g = self.main_goal(goals)?;
@@ -448,7 +449,7 @@ impl<C: Core> Elab<C> {
         let cfg = super::simp::SimpCfg { memoize: occs.is_none(), fail_if_unchanged: false, ..super::simp::SimpCfg::neutral() };
         let mut ctx = super::simp::SimpCtx::new(Vec::new(), cfg);
         ctx.simprocs = false;
-        let search = Rc::new(RefCell::new(PatternSearch { pattern, occs, seen: 0, found: Vec::new() }));
+        let search = Arc::new(RefCell::new(PatternSearch { pattern, occs, seen: 0, found: Vec::new() }));
         ctx.set_tool(super::simp::ToolStep::Pattern(search.clone()));
         let r = self.simp_main(&mut ctx, lhs)?;
         let mut search = search.borrow_mut();

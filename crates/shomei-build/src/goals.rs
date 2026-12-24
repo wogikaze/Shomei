@@ -200,6 +200,7 @@ pub fn check_goals(host: &Host, workspace: &Workspace, options: &StatementOption
                 optimistic: None,
                 proofs: compare,
                 ahead: &[],
+                parts: None,
             };
             let mut statements = StatementReport::default();
             if compare {

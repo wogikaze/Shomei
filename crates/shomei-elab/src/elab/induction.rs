@@ -1020,7 +1020,7 @@ impl<C: Core> Elab<C> {
                 return Ok(());
             }
             // `closeUsingOrAdmit (withInfo (evalTactic rhs))`.
-            me.close_using_or_admit(&mut gs, |me, gs| me.with_tactic_info(info_stx, kind, gs, |me, gs| {
+            me.close_using_or_admit(rhs, &mut gs, |me, gs| me.with_tactic_info(info_stx, kind, gs, |me, gs| {
                 add_info(me)?;
                 me.eval_tactic(rhs, gs)
             }))

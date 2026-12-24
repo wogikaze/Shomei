@@ -203,7 +203,7 @@ pub type ConstThm = (LocalProof, Vec<crate::meta::discr::Key>, bool);
 /// constants' theorems they were made of (`simp_const_thms` entries) and the auxiliary lemmas of their preprocessed
 /// forms in the context (`private`) they were made in, to check that those still hold.
 pub struct LocalBlock {
-    consts: Vec<std::rc::Rc<Vec<ConstThm>>>,
+    consts: Vec<std::sync::Arc<Vec<ConstThm>>>,
     aux: Vec<Name>,
     private: bool,
     local: Vec<LocalThm>,
@@ -297,24 +297,24 @@ pub(super) enum ToolStep {
     /// `norm_num`'s evaluation, after simp's steps of both phases (`true`) or alone (`norm_num1`).
     NormNum(bool),
     /// `ring_nf`'s evaluation in place of simp's steps before the parts.
-    Ring(std::rc::Rc<super::ring::nf::RingStep>),
+    Ring(std::sync::Arc<super::ring::nf::RingStep>),
     /// `push`'s step, in place of all of simp's.
     Push(super::push::PushStep),
     /// `field_simp`'s step in place of simp's steps before the parts.
-    Field(std::rc::Rc<super::field_simp::FieldStep>),
+    Field(std::sync::Arc<super::field_simp::FieldStep>),
     /// `abel_nf`'s evaluation, likewise.
-    Abel(std::rc::Rc<super::abel::AbelStep>),
+    Abel(std::sync::Arc<super::abel::AbelStep>),
     /// `aesop`'s unfolding, in place of all of simp's: the definitions with the theorems that unfold them.
-    Unfold(std::rc::Rc<FxHashMap<Name, Option<Name>>>),
+    Unfold(std::sync::Arc<FxHashMap<Name, Option<Name>>>),
     /// The search of the conv tactic `pattern`, in place of all of simp's.
-    Pattern(std::rc::Rc<std::cell::RefCell<super::conv::PatternSearch>>),
+    Pattern(std::sync::Arc<std::cell::RefCell<super::conv::PatternSearch>>),
 }
 
 /// What `simp` rewrites with, and its state during one call.
 #[derive(Clone)]
 pub struct SimpCtx {
     /// `grind`'s normalizer (its simprocs and discharger), and the names and settings it runs with.
-    pub(super) grind: Option<std::rc::Rc<(super::grind::names::GNames, super::sym::SymState)>>,
+    pub(super) grind: Option<std::sync::Arc<(super::grind::names::GNames, super::sym::SymState)>>,
     /// Simp sets, in order (`@[simp]` first unless `only`).
     pub sets: Vec<Name>,
     /// The call's first theorem set's simp set (Lean's `thmsArray[0]`, which also holds the arguments): `@[simp]`
@@ -410,7 +410,7 @@ pub struct SimpCtx {
     /// The simprocs of the run's tables, which `lean_simproc_pre`/`post` index by their keys: those leap-elab does not
     /// implement run from IR after the native ones, and the native and erased ones only take part in the match. A
     /// context shares the table of the simprocs it took first.
-    pub lean_simprocs: std::rc::Rc<Vec<super::lean_meta::LeanSimproc>>,
+    pub lean_simprocs: std::sync::Arc<Vec<super::lean_meta::LeanSimproc>>,
     pub lean_simproc_pre: Trie,
     pub lean_simproc_post: Trie,
     /// `WF.preprocess`'s dsimprocs `paramMatcher`, `paramProj` and `paramLet` on `wfParam` markers.
@@ -428,7 +428,7 @@ pub struct SimpCtx {
     /// `Simp.State.dsimpCache`: structural transformation results shared by this simp run.
     dsimp_cache: FxHashMap<Expr, Expr>,
     /// Simp's automatically generated congruence theorems, keyed by their function.
-    congr_cache: FxHashMap<Expr, Option<std::rc::Rc<SimpCongrTheorem>>>,
+    congr_cache: FxHashMap<Expr, Option<std::sync::Arc<SimpCongrTheorem>>>,
     /// Each term's key in `cache`, invariant across mid-declaration persistent promotion.
     alpha_keys: crate::meta::termcache::ShapeKeys<true>,
     /// The number of local declarations when the current run started (Lean's `Context.lctxInitIndices`, which
@@ -444,7 +444,7 @@ pub struct SimpCtx {
 pub(crate) struct SimpCaches {
     cache: SimpCache,
     dsimp_cache: FxHashMap<Expr, Expr>,
-    congr_cache: FxHashMap<Expr, Option<std::rc::Rc<SimpCongrTheorem>>>,
+    congr_cache: FxHashMap<Expr, Option<std::sync::Arc<SimpCongrTheorem>>>,
     alpha_keys: crate::meta::termcache::ShapeKeys<true>,
 }
 
@@ -490,7 +490,7 @@ impl SimpCtx {
     pub fn add_lean_simproc(&mut self, sp: super::lean_meta::LeanSimproc) {
         let i = self.lean_simprocs.len() as u32;
         if sp.post { self.lean_simproc_post.insert(&sp.keys, i) } else { self.lean_simproc_pre.insert(&sp.keys, i) }
-        std::rc::Rc::make_mut(&mut self.lean_simprocs).push(sp);
+        std::sync::Arc::make_mut(&mut self.lean_simprocs).push(sp);
     }
 
     /// `NormNum.methods`: evaluation in both phases, `dsimp`'s methods Lean's defaults, which change nothing.
@@ -1829,7 +1829,7 @@ impl<C: Core> Elab<C> {
         let Some(c) = self.m.st_ref().const_name(f) else { return Ok(None) };
         let thms = match &ctx.congr_view {
             Some(view) => view.get(&c).cloned(),
-            None => self.m.info().congr_theorems(c).map(std::rc::Rc::<[_]>::from),
+            None => self.m.info().congr_theorems(c).map(std::sync::Arc::<[_]>::from),
         };
         let Some(thms) = thms else { return Ok(None) };
         for t in thms.iter() {
@@ -2007,7 +2007,7 @@ impl<C: Core> Elab<C> {
     /// The parameters of `f` applied to `n` arguments (Lean's `FunInfo`). A constant's is the environment's
     /// (`realizeValue`), made in a fresh `Meta.Context`: at default transparency, without the caller's unfolding
     /// predicate.
-    pub(super) fn param_deps(&mut self, f: Expr, n: usize) -> R<std::rc::Rc<Vec<ParamDeps>>> {
+    pub(super) fn param_deps(&mut self, f: Expr, n: usize) -> R<std::sync::Arc<Vec<ParamDeps>>> {
         if self.m.st_ref().ex.has_any_mvar(f) {
             return Ok(self.param_deps_core(f, n)?.into());
         }
@@ -2018,7 +2018,7 @@ impl<C: Core> Elab<C> {
         if let Some(r) = self.simp_param_deps.get(&key) {
             return Ok(r.clone());
         }
-        let r: std::rc::Rc<Vec<ParamDeps>> = if constant {
+        let r: std::sync::Arc<Vec<ParamDeps>> = if constant {
             let outer = self.m.transparency();
             self.m.set_transparency(T::Default);
             let suspended = self.m.suspend_can_unfold();
@@ -2148,7 +2148,7 @@ impl<C: Core> Elab<C> {
         let theorem = if let Some(thm) = ctx.congr_cache.get(&f) {
             thm.clone()
         } else {
-            let thm = self.simp_congr_theorem(f, ctx.cfg.congr_consts)?.map(std::rc::Rc::new);
+            let thm = self.simp_congr_theorem(f, ctx.cfg.congr_consts)?.map(std::sync::Arc::new);
             ctx.congr_cache.insert(f, thm.clone());
             thm
         };
@@ -4897,8 +4897,8 @@ impl<C: Core> Elab<C> {
             && let Some(b) = self.simp_local_blocks.get(decls)
             && b.private == private
             && decls.iter().zip(&b.consts).all(|(&(c, inv, _, _), t)| {
-                self.simp_const_thms.get(&(c, inv)).is_some_and(|(t2, found)| std::rc::Rc::ptr_eq(t, t2) && self.const_thms_readable(found, &current))
-                    || self.simp_const_thms_decl.get(&(c, inv)).is_some_and(|t2| std::rc::Rc::ptr_eq(t, t2))
+                self.simp_const_thms.get(&(c, inv)).is_some_and(|(t2, found)| std::sync::Arc::ptr_eq(t, t2) && self.const_thms_readable(found, &current))
+                    || self.simp_const_thms_decl.get(&(c, inv)).is_some_and(|t2| std::sync::Arc::ptr_eq(t, t2))
             })
             && b.aux.iter().all(|&n| self.module_aux_lemmas.iter().any(|l| l.name == n) && self.m.find(n).is_some())
         {
@@ -4938,7 +4938,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// The theorems of constant `c` (in direction `inv`) this declaration may read: shared ones, or its own.
-    fn cached_const_thms(&mut self, c: Name, inv: bool) -> Option<std::rc::Rc<Vec<ConstThm>>> {
+    fn cached_const_thms(&mut self, c: Name, inv: bool) -> Option<std::sync::Arc<Vec<ConstThm>>> {
         self.sync_simp_reducibility();
         let current = self.current_found();
         match self.simp_const_thms.get(&(c, inv)) {
@@ -4959,7 +4959,7 @@ impl<C: Core> Elab<C> {
     /// here. Their computation read no auxiliary declaration of the declaration that made them (it would not have
     /// shared them), so one that declaration read later does not matter.
     fn const_thms_readable(&self, found: &crate::meta::Found, current: &Option<crate::meta::Found>) -> bool {
-        current.as_ref().is_some_and(|c| std::rc::Rc::ptr_eq(c, found)) || self.m.shared_readable_without_aux(found)
+        current.as_ref().is_some_and(|c| std::sync::Arc::ptr_eq(c, found)) || self.m.shared_readable_without_aux(found)
     }
 
     /// The theorems of constant `c` added to `ctx` (`uneraseSimpEntry`, `addSimpEntry`).
@@ -4980,7 +4980,7 @@ impl<C: Core> Elab<C> {
                 let mark = self.m.shared_begin();
                 let t = self.const_thms(c, inv);
                 let found = self.m.shared_end(mark);
-                let t = std::rc::Rc::new(t?);
+                let t = std::sync::Arc::new(t?);
                 if let Some(found) = found {
                     self.simp_const_thms.insert((c, inv), (t.clone(), found));
                 } else {

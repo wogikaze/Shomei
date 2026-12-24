@@ -4,7 +4,6 @@
 
 use std::fs::File;
 use std::path::Path;
-use std::rc::Rc;
 use std::sync::Arc;
 
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -293,7 +292,7 @@ pub(super) struct FlatMeta {
 /// Borrowed slice of strings from either a dynamic `P` node or a flat `FlatParsers` archive.
 #[derive(Clone, Copy)]
 pub enum StrSlice<'a> {
-    Owned(&'a [Rc<str>]),
+    Owned(&'a [Arc<str>]),
     Flat(&'a FlatParsers, &'a [FlatStr]),
 }
 
@@ -306,10 +305,10 @@ impl<'a> StrSlice<'a> {
         }
     }
 
-    pub fn to_rc_vec(&self) -> Vec<Rc<str>> {
+    pub fn to_rc_vec(&self) -> Vec<Arc<str>> {
         match self {
             Self::Owned(s) => s.to_vec(),
-            Self::Flat(f, s) => s.iter().map(|r| Rc::from(f.str_at(r.off, r.len))).collect(),
+            Self::Flat(f, s) => s.iter().map(|r| Arc::from(f.str_at(r.off, r.len))).collect(),
         }
     }
 
@@ -332,15 +331,15 @@ impl<'a> StrSlice<'a> {
 /// Borrowed reference to a `PInfo` attached to a `P::Lean` or `P::Mk` node.
 #[derive(Clone, Copy)]
 pub enum PInfoRef<'a> {
-    Owned(&'a Rc<PInfo>),
+    Owned(&'a Arc<PInfo>),
     Flat(&'a FlatParsers, u32),
 }
 
 impl PInfoRef<'_> {
-    pub fn to_rc(self) -> Rc<PInfo> {
+    pub fn to_rc(self) -> Arc<PInfo> {
         match self {
             Self::Owned(r) => r.clone(),
-            Self::Flat(f, idx) => Rc::new(f.decode_pinfo(idx)),
+            Self::Flat(f, idx) => Arc::new(f.decode_pinfo(idx)),
         }
     }
 }
@@ -1057,8 +1056,8 @@ impl FlatParsers {
             }
             if s.pid == id {
                 return Some(Written {
-                    sym: Rc::from(self.str_at(s.sym_off, s.sym_len)),
-                    ascii: (s.flags & 1 != 0).then(|| Rc::from(self.str_at(s.ascii_off, s.ascii_len))),
+                    sym: Arc::from(self.str_at(s.sym_off, s.sym_len)),
+                    ascii: (s.flags & 1 != 0).then(|| Arc::from(self.str_at(s.ascii_off, s.ascii_len))),
                     preserve: s.flags & 2 != 0,
                 });
             }
@@ -1158,7 +1157,7 @@ impl FlatParsers {
         false
     }
 
-    /// Apply a flat-backed module's entries directly into `scope`, avoiding `Rc<Vec<_>>` and `First::Tokens`
+    /// Apply a flat-backed module's entries directly into `scope`, avoiding `Arc<Vec<_>>` and `First::Tokens`
     /// allocations for global entries.
     pub(super) fn apply_flat_module(&self, entries: &[FlatScoped], scope: &mut Scope) {
         let ranges = self.str_ranges();
@@ -1251,8 +1250,8 @@ impl FlatParsers {
         }
     }
 
-    pub(super) fn materialize_module(&self, entries: &[FlatScoped]) -> Rc<Vec<(Option<Name>, Scoped)>> {
-        Rc::new(
+    pub(super) fn materialize_module(&self, entries: &[FlatScoped]) -> Arc<Vec<(Option<Name>, Scoped)>> {
+        Arc::new(
             entries
                 .iter()
                 .map(|&e| {
@@ -1302,7 +1301,7 @@ impl FlatParsers {
             let mut leading_table = im::HashMap::default();
             for row in &rows[fc.lead_tbl_start as usize..fc.lead_tbl_start as usize + fc.lead_tbl_len as usize] {
                 let tk = TokenStr::new(self.str_at(row.tok_off, row.tok_len));
-                let slice: Rc<[(Pid, u32)]> = cands[row.cand_start as usize..row.cand_start as usize + row.cand_len as usize]
+                let slice: Arc<[(Pid, u32)]> = cands[row.cand_start as usize..row.cand_start as usize + row.cand_len as usize]
                     .iter()
                     .map(|kv| (kv.key, kv.val))
                     .collect();
@@ -1315,7 +1314,7 @@ impl FlatParsers {
             let mut trailing_table = im::HashMap::default();
             for row in &rows[fc.trail_tbl_start as usize..fc.trail_tbl_start as usize + fc.trail_tbl_len as usize] {
                 let tk = TokenStr::new(self.str_at(row.tok_off, row.tok_len));
-                let slice: Rc<[(Pid, u32)]> = cands[row.cand_start as usize..row.cand_start as usize + row.cand_len as usize]
+                let slice: Arc<[(Pid, u32)]> = cands[row.cand_start as usize..row.cand_start as usize + row.cand_len as usize]
                     .iter()
                     .map(|kv| (kv.key, kv.val))
                     .collect();
@@ -1379,7 +1378,7 @@ impl FlatParsers {
             meta.k,
             meta.c,
             builtin,
-            Rc::new(meta.alias_info),
+            Arc::new(meta.alias_info),
             antiquot_expr,
             header,
             header_tokens,
@@ -1507,12 +1506,12 @@ impl PInfoPool {
 
     fn intern_rc(
         &mut self,
-        info: &Rc<PInfo>,
+        info: &Arc<PInfo>,
         strs: &mut StrPool,
         str_ranges: &mut Vec<FlatStr>,
         name_pool: &mut Vec<u32>,
     ) -> u32 {
-        let ptr = Rc::as_ptr(info) as usize;
+        let ptr = Arc::as_ptr(info) as usize;
         if let Some(&id) = self.by_ptr.get(&ptr) {
             return id;
         }

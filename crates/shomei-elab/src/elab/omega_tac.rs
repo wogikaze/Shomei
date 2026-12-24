@@ -14,7 +14,7 @@ use crate::level::{Level, LevelStore};
 use crate::meta::{MKind, R, Transparency as T, err};
 use crate::name::Name;
 use num_traits::{One, Signed, ToPrimitive, Zero};
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// Lean's `LinearCombo`.
 #[derive(Clone, Debug)]
@@ -55,12 +55,12 @@ enum Prf {
     /// `e = (coordinate i).eval atoms` for the atom `e` at `i` (`mkCoordinateEvalAtomsEq`).
     Atom(Expr, usize),
     /// A sum (`true`) or difference of two combinations, from the proofs for the parts.
-    AddSub(bool, Lc, Lc, Rc<Prf>, Rc<Prf>),
-    Neg(Lc, Rc<Prf>),
+    AddSub(bool, Lc, Lc, Arc<Prf>, Arc<Prf>),
+    Neg(Lc, Arc<Prf>),
     /// A product of two combinations one of which is constant.
-    Mul(Lc, Lc, Rc<Prf>, Rc<Prf>),
+    Mul(Lc, Lc, Arc<Prf>, Arc<Prf>),
     /// `rw.trans p` for a rewrite `rw : e = e'` and the proof for `e'`.
-    Rewrite(Expr, Rc<Prf>),
+    Rewrite(Expr, Arc<Prf>),
 }
 
 /// An assumption `h : x = 0` (`exact`) or `h : 0 ≤ x` of the problem, with the proof for `x`'s linear
@@ -70,7 +70,7 @@ struct Assumption {
     h: Expr,
     exact: bool,
     lc: Lc,
-    prf: Rc<Prf>,
+    prf: Arc<Prf>,
 }
 
 /// Lean's `Lean.Meta.Omega.OmegaConfig`.
@@ -104,7 +104,7 @@ struct State {
     processed: Vec<Expr>,
     /// Lean's `Canonicalizer` state (`CanonM`, below `OmegaM`'s state, so the cases of a split share it): the
     /// terms canonicalized so far by key, the latest first.
-    canon: std::rc::Rc<std::cell::RefCell<rustc_hash::FxHashMap<u64, Vec<Expr>>>>,
+    canon: std::sync::Arc<std::cell::RefCell<rustc_hash::FxHashMap<u64, Vec<Expr>>>>,
 }
 
 /// `dealWithHardEquality`'s new atom `bmod_div_term m c atoms`, over the atoms so far (`atomsCoeffs`), looked up as
@@ -134,7 +134,7 @@ impl<C: Core> omega::Atoms for BmodAtoms<'_, C> {
 }
 
 /// The displayed name of a head constant, rendered once per name and declaration.
-pub(super) struct Head(std::rc::Rc<str>);
+pub(super) struct Head(std::sync::Arc<str>);
 
 impl Head {
     fn as_str(&self) -> &str {
@@ -315,11 +315,11 @@ impl<C: Core> Elab<C> {
     fn head_args(&mut self, e: Expr) -> (Head, Vec<Expr>) {
         let (f, args) = self.m.st_ref().app_args(e);
         let args = args.to_vec();
-        let Some(c) = self.m.st_ref().const_name(f) else { return (Head(std::rc::Rc::from("")), args) };
+        let Some(c) = self.m.st_ref().const_name(f) else { return (Head(std::sync::Arc::from("")), args) };
         if let Some(h) = self.omega_heads.get(&c) {
             return (Head(h.clone()), args);
         }
-        let h: std::rc::Rc<str> = std::rc::Rc::from(self.m.st_ref().names.display(c));
+        let h: std::sync::Arc<str> = std::sync::Arc::from(self.m.st_ref().names.display(c));
         self.omega_heads.insert(c, h.clone());
         (Head(h), args)
     }
@@ -697,11 +697,11 @@ impl<C: Core> Elab<C> {
                 let l = if add { l1.add(&l2) } else { l1.sub(&l2) };
                 let mut f = f1;
                 f.extend(f2);
-                Ok((l, Prf::AddSub(add, l1, l2, Rc::new(p1), Rc::new(p2)), f))
+                Ok((l, Prf::AddSub(add, l1, l2, Arc::new(p1), Arc::new(p2)), f))
             }
             ("Neg.neg", 3) => {
                 let (l, p, f) = self.as_lc(st, a[2], depth + 1)?;
-                Ok((l.neg(), Prf::Neg(l, Rc::new(p)), f))
+                Ok((l.neg(), Prf::Neg(l, Arc::new(p)), f))
             }
             ("HMul.hMul", 6) => {
                 let saved = st.clone();
@@ -711,7 +711,7 @@ impl<C: Core> Elab<C> {
                 if omega::is_zero(&l1.coeffs) || omega::is_zero(&l2.coeffs) {
                     let mut f = f1;
                     f.extend(f2);
-                    Ok((l1.mul(&l2), Prf::Mul(l1, l2, Rc::new(p1), Rc::new(p2)), f))
+                    Ok((l1.mul(&l2), Prf::Mul(l1, l2, Arc::new(p1), Arc::new(p2)), f))
                 } else {
                     *st = saved;
                     self.m.restore(s0);
@@ -804,7 +804,7 @@ impl<C: Core> Elab<C> {
         let t = self.m.infer(rw)?;
         let Some((_, _, rhs)) = self.match_eq(t)? else { return err("omega: invalid rewrite rule") };
         let (lc, p, f) = self.as_lc(st, rhs, depth + 1)?;
-        Ok((lc, Prf::Rewrite(rw, Rc::new(p)), f))
+        Ok((lc, Prf::Rewrite(rw, Arc::new(p)), f))
     }
 
     /// `handleNatCast`: push the cast through `+`, `*`, `/`, `%`, numerals, and others.
@@ -914,7 +914,7 @@ impl<C: Core> Elab<C> {
         let new: Vec<Expr> = facts.into_iter().filter(|f| !st.processed.contains(f)).collect();
         st.facts.splice(0..0, new);
         let i = st.assumptions.len();
-        st.assumptions.push(Assumption { h, exact, lc: lc.clone(), prf: Rc::new(prf) });
+        st.assumptions.push(Assumption { h, exact, lc: lc.clone(), prf: Arc::new(prf) });
         st.problem.add_assumption(&lc.constant, lc.coeffs, exact, i);
         self.omega_solve(st);
         Ok(())
@@ -1137,7 +1137,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// The proof of `s.sat' x atoms` a fact's justification makes.
-    fn just_proof(&mut self, st: &State, f: &Rc<Fact>, atoms: Expr) -> R<Expr> {
+    fn just_proof(&mut self, st: &State, f: &Arc<Fact>, atoms: Expr) -> R<Expr> {
         Ok(match &f.just {
             Just::Assumption(i) => {
                 if let Some(&p) = st.built.borrow().get(i) {

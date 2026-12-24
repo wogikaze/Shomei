@@ -8,7 +8,7 @@ use crate::expr::{BI, Expr};
 use crate::meta::{MKind, R, err};
 use crate::name::Name;
 use crate::syntax::Syntax;
-use std::rc::Rc;
+use std::sync::Arc;
 
 impl<C: Core> Elab<C> {
     /// The state tuple's components (`useLoopMutVars`): the early return value `e` (`none` for none) when the body
@@ -69,7 +69,7 @@ impl<C: Core> Elab<C> {
         let info = self.control_info_seq(&body)?;
         let old_ret = ctx.ci.ret.clone();
         let ret_name = self.fresh_user_name("__r");
-        let loop_muts: Rc<Vec<MutVar>> = Rc::new(ctx.muts.iter().filter(|v| info.reassigns.contains(&v.name)).cloned().collect());
+        let loop_muts: Arc<Vec<MutVar>> = Arc::new(ctx.muts.iter().filter(|v| info.reassigns.contains(&v.name)).cloned().collect());
         let mut names: Vec<Name> = Vec::new();
         if info.returns_early {
             names.push(ret_name);
@@ -111,8 +111,8 @@ impl<C: Core> Elab<C> {
             bs.push(ls);
             let inner = self.bind_mut_vars_from_tuple(ctx, &names, ls, |me| {
                 // A step of the loop: `ForInStep.yield` or `.done` of the state tuple.
-                let step = |done: bool, loop_muts: Rc<Vec<MutVar>>, ret_ty: Expr| -> DoK<C> {
-                    Rc::new(move |me: &mut Self, ctx: &DoCtx<C>| {
+                let step = |done: bool, loop_muts: Arc<Vec<MutVar>>, ret_ty: Expr| -> DoK<C> {
+                    Arc::new(move |me: &mut Self, ctx: &DoCtx<C>| {
                         let st = me.loop_state(ctx, re, ret_ty, &loop_muts, None)?;
                         let (tuple, _) = me.mk_prod_mk_n(&st, ctx.mi.u)?;
                         let c = if done { "ForInStep.done" } else { "ForInStep.yield" };
@@ -126,7 +126,7 @@ impl<C: Core> Elab<C> {
                 let ret_ty = old_ret.ty;
                 let ret = ReturnCont {
                     ty: old_ret.ty,
-                    k: Rc::new(move |me: &mut Self, ctx: &DoCtx<C>, e: Expr| {
+                    k: Arc::new(move |me: &mut Self, ctx: &DoCtx<C>, e: Expr| {
                         let st = me.loop_state(ctx, re, ret_ty, &lm, Some(e))?;
                         let (tuple, _) = me.mk_prod_mk_n(&st, ctx.mi.u)?;
                         let v = me.mk_const_app("ForInStep.done", &[ctx.mi.u], &[sigma, tuple]);
@@ -134,7 +134,7 @@ impl<C: Core> Elab<C> {
                     }),
                 };
                 let ci = ContInfo { ret, brk: Some(brk), cont: Some(cont.clone()) };
-                let ctx2 = DoCtx { block_ty: step_ty, ci: Rc::new(ci), ..ctx.clone() };
+                let ctx2 = DoCtx { block_ty: step_ty, ci: Arc::new(ci), ..ctx.clone() };
                 me.elab_do_seq(&ctx2, &body, DoCont { k: cont, dup: true, ..dec.clone() }, true)
             })?;
             self.m.mk_lambda(&bs, inner)

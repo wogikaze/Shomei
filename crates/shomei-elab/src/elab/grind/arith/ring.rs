@@ -16,7 +16,7 @@ use num_traits::{One, Signed, Zero};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// `EqCnstr`: the polynomial is zero.
 #[derive(Debug)]
@@ -33,20 +33,20 @@ pub(in crate::elab) enum EqH {
     Core(Expr, Expr, RE, RE),
     /// The equation of a semiring, and both sides in its envelope.
     CoreS(Expr, Expr, RE, RE, RE, RE),
-    Superpose(BigInt, Mon, Rc<EqC>, BigInt, Mon, Rc<EqC>),
-    Simp(BigInt, Rc<EqC>, BigInt, Mon, Rc<EqC>),
-    Mul(BigInt, Rc<EqC>),
-    Div(BigInt, Rc<EqC>),
-    Gcd(BigInt, BigInt, Rc<EqC>, Rc<EqC>),
-    NumEq0(BigInt, Rc<EqC>, Rc<EqC>),
+    Superpose(BigInt, Mon, Arc<EqC>, BigInt, Mon, Arc<EqC>),
+    Simp(BigInt, Arc<EqC>, BigInt, Mon, Arc<EqC>),
+    Mul(BigInt, Arc<EqC>),
+    Div(BigInt, Arc<EqC>),
+    Gcd(BigInt, BigInt, Arc<EqC>, Arc<EqC>),
+    NumEq0(BigInt, Arc<EqC>, Arc<EqC>),
 }
 
 /// `PolyDerivation`: how a polynomial was simplified.
 #[derive(Clone, Debug)]
 pub(in crate::elab) enum Deriv {
     Input(Poly),
-    Step(Poly, BigInt, Rc<Deriv>, BigInt, Mon, Rc<EqC>),
-    NormEq0(Poly, Rc<Deriv>, Rc<EqC>),
+    Step(Poly, BigInt, Arc<Deriv>, BigInt, Mon, Arc<EqC>),
+    NormEq0(Poly, Arc<Deriv>, Arc<EqC>),
 }
 
 impl Deriv {
@@ -79,7 +79,7 @@ pub(in crate::elab) struct Diseq {
     pub rhs: Expr,
     pub rl: RE,
     pub rr: RE,
-    pub d: Rc<Deriv>,
+    pub d: Arc<Deriv>,
     pub semiring: Option<(RE, RE)>,
 }
 
@@ -97,13 +97,13 @@ pub(in crate::elab) struct Ring {
     pub v: Vars,
     entries: Vec<(Expr, RE)>,
     next_id: u32,
-    queue: BTreeMap<(u64, u64, u32), Rc<EqC>>,
-    basis: Vec<Rc<EqC>>,
+    queue: BTreeMap<(u64, u64, u32), Arc<EqC>>,
+    basis: Vec<Arc<EqC>>,
     diseqs: Vec<Diseq>,
     recheck: bool,
     inv_set: FxHashSet<Expr>,
     pow_identity_vars: usize,
-    num_eq0: Option<Rc<EqC>>,
+    num_eq0: Option<Arc<EqC>>,
     num_eq0_updated: bool,
 }
 
@@ -382,7 +382,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `Poly.findSimp?`.
-    fn ring_find(&self, g: &Grind, r: usize, p: &Poly, check: bool) -> Option<Rc<EqC>> {
+    fn ring_find(&self, g: &Grind, r: usize, p: &Poly, check: bool) -> Option<Arc<EqC>> {
         let any = !check || self.ring_no_zero_div(g, r);
         let basis = &g.g.ring.rings[r].basis;
         p.terms.iter().find_map(|(k, m)| basis.iter().find(|c| (any || (k % c.p.lc()).is_zero()) && c.p.divides(m)).cloned())
@@ -394,14 +394,14 @@ impl<C: Core> Elab<C> {
     }
 
     /// `PolyDerivation.simplify`.
-    fn ring_simplify_deriv(&mut self, g: &mut Grind, r: usize, mut d: Rc<Deriv>, check: bool) -> R<Rc<Deriv>> {
+    fn ring_simplify_deriv(&mut self, g: &mut Grind, r: usize, mut d: Arc<Deriv>, check: bool) -> R<Arc<Deriv>> {
         loop {
             if let Some(c) = g.g.ring.ring(r).num_eq0.clone()
                 && let Some(k) = c.p.as_num()
             {
                 let p = d.p().norm_eq0(&k.abs());
                 if p != *d.p() {
-                    d = Rc::new(Deriv::NormEq0(p, d, c));
+                    d = Arc::new(Deriv::NormEq0(p, d, c));
                 }
             }
             if self.ring_max_steps(g) {
@@ -410,7 +410,7 @@ impl<C: Core> Elab<C> {
             let Some(c) = self.ring_find(g, r, d.p(), check) else { return Ok(d) };
             let Some(s) = self.ring_simp(g, r, d.p(), &c.p, check)? else { return Ok(d) };
             self.cring_tick(g, &s.p)?;
-            d = Rc::new(Deriv::Step(s.p, s.k1, d, s.k2, s.m2, c));
+            d = Arc::new(Deriv::Step(s.p, s.k1, d, s.k2, s.m2, c));
         }
     }
 
@@ -423,14 +423,14 @@ impl<C: Core> Elab<C> {
     }
 
     /// `simplifyWithCore`.
-    fn ring_simplify_with(&mut self, g: &mut Grind, r: usize, c: &Rc<EqC>, d: &Rc<EqC>, check: bool) -> R<Option<Rc<EqC>>> {
+    fn ring_simplify_with(&mut self, g: &mut Grind, r: usize, c: &Arc<EqC>, d: &Arc<EqC>, check: bool) -> R<Option<Arc<EqC>>> {
         let Some(s) = self.ring_simp(g, r, &c.p, &d.p, check)? else { return Ok(None) };
         self.cring_tick(g, &s.p)?;
-        Ok(Some(Rc::new(EqC { p: s.p, h: EqH::Simp(s.k1, c.clone(), s.k2, s.m2, d.clone()), sugar: c.sugar, id: c.id })))
+        Ok(Some(Arc::new(EqC { p: s.p, h: EqH::Simp(s.k1, c.clone(), s.k2, s.m2, d.clone()), sugar: c.sugar, id: c.id })))
     }
 
     /// `EqCnstr.simplify`.
-    fn ring_simplify(&mut self, g: &mut Grind, r: usize, mut c: Rc<EqC>) -> R<Rc<EqC>> {
+    fn ring_simplify(&mut self, g: &mut Grind, r: usize, mut c: Arc<EqC>) -> R<Arc<EqC>> {
         loop {
             if let Some(n) = g.g.ring.ring(r).num_eq0.clone()
                 && let Some(k) = n.p.as_num()
@@ -438,7 +438,7 @@ impl<C: Core> Elab<C> {
                 let k = k.abs();
                 let p = c.p.norm_eq0(&k);
                 if p != c.p {
-                    c = Rc::new(EqC { p, sugar: c.sugar, id: c.id, h: EqH::NumEq0(k, n, c) });
+                    c = Arc::new(EqC { p, sugar: c.sugar, id: c.id, h: EqH::NumEq0(k, n, c) });
                 }
             }
             if self.ring_max_steps(g) {
@@ -453,7 +453,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `EqCnstr.checkConstant`.
-    fn ring_check_constant(&mut self, g: &mut Grind, r: usize, c: &Rc<EqC>) -> R<bool> {
+    fn ring_check_constant(&mut self, g: &mut Grind, r: usize, c: &Arc<EqC>) -> R<bool> {
         let Some(n) = c.p.as_num() else { return Ok(false) };
         if n.is_zero() {
             return Ok(true);
@@ -467,7 +467,7 @@ impl<C: Core> Elab<C> {
         let mut c = c.clone();
         if n.is_negative() {
             n = -n;
-            c = Rc::new(EqC { p: Poly::num(n.clone()), sugar: c.sugar, id: c.id, h: EqH::Mul(-BigInt::one(), c) });
+            c = Arc::new(EqC { p: Poly::num(n.clone()), sugar: c.sugar, id: c.id, h: EqH::Mul(-BigInt::one(), c) });
         }
         if let Some(d) = g.g.ring.ring(r).num_eq0.clone() {
             let m = d.p.k.clone();
@@ -475,7 +475,7 @@ impl<C: Core> Elab<C> {
             if q == m {
                 return Ok(true);
             }
-            c = Rc::new(EqC { p: Poly::num(q), sugar: c.sugar, id: c.id, h: EqH::Gcd(a, b, c, d) });
+            c = Arc::new(EqC { p: Poly::num(q), sugar: c.sugar, id: c.id, h: EqH::Gcd(a, b, c, d) });
         }
         let st = g.g.ring.ring(r);
         st.num_eq0 = Some(c);
@@ -484,13 +484,13 @@ impl<C: Core> Elab<C> {
     }
 
     /// `simplifyAndCheck`.
-    fn ring_simplify_check(&mut self, g: &mut Grind, r: usize, c: Rc<EqC>) -> R<Option<Rc<EqC>>> {
+    fn ring_simplify_check(&mut self, g: &mut Grind, r: usize, c: Arc<EqC>) -> R<Option<Arc<EqC>>> {
         let c = self.ring_simplify(g, r, c)?;
         Ok(if self.ring_check_constant(g, r, &c)? { None } else { Some(c) })
     }
 
     /// `addToQueue`.
-    fn ring_queue(&mut self, g: &mut Grind, r: usize, c: Rc<EqC>) -> R<()> {
+    fn ring_queue(&mut self, g: &mut Grind, r: usize, c: Arc<EqC>) -> R<()> {
         if self.ring_max_steps(g) || self.ring_check_constant(g, r, &c)? || c.p.degree() >= g.cfg.ring_max_degree as u64 {
             return Ok(());
         }
@@ -499,7 +499,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `superposeWith`.
-    fn ring_superpose(&mut self, g: &mut Grind, r: usize, c: &Rc<EqC>) -> R<()> {
+    fn ring_superpose(&mut self, g: &mut Grind, r: usize, c: &Arc<EqC>) -> R<()> {
         if self.ring_max_steps(g) || c.p.terms.is_empty() {
             return Ok(());
         }
@@ -510,18 +510,18 @@ impl<C: Core> Elab<C> {
             }
             let s = cx.spol(&c.p, &d.p).ok_or_else(depth_error)?;
             let e = self.ring_mk(g, r, s.spol, EqH::Superpose(s.k1, s.m1, c.clone(), s.k2, s.m2, d));
-            self.ring_queue(g, r, Rc::new(e))?;
+            self.ring_queue(g, r, Arc::new(e))?;
         }
         Ok(())
     }
 
     /// `toMonic`.
-    fn ring_monic(&mut self, g: &Grind, r: usize, c: Rc<EqC>) -> Rc<EqC> {
+    fn ring_monic(&mut self, g: &Grind, r: usize, c: Arc<EqC>) -> Arc<EqC> {
         let k = c.p.lc().clone();
         if k.is_one() {
             return c;
         }
-        let new = |p: Poly, h: EqH| Rc::new(EqC { p, h, sugar: c.sugar, id: c.id });
+        let new = |p: Poly, h: EqH| Arc::new(EqC { p, h, sugar: c.sugar, id: c.id });
         if let Some((_, ch)) = g.arith.rings[r].nonzero_char() {
             let (q, a, _) = gcd_ext(&k, ch);
             if q.is_one() {
@@ -544,7 +544,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `simplifyBasis`.
-    fn ring_simplify_basis(&mut self, g: &mut Grind, r: usize, c: &Rc<EqC>) -> R<()> {
+    fn ring_simplify_basis(&mut self, g: &mut Grind, r: usize, c: &Arc<EqC>) -> R<()> {
         let Some((_, m)) = c.p.terms.first() else { return Ok(()) };
         let basis = g.g.ring.ring(r).basis.clone();
         let mut kept = Vec::with_capacity(basis.len());
@@ -567,7 +567,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `addToBasisAfterSimp`.
-    fn ring_add_basis(&mut self, g: &mut Grind, r: usize, c: Rc<EqC>) -> R<()> {
+    fn ring_add_basis(&mut self, g: &mut Grind, r: usize, c: Arc<EqC>) -> R<()> {
         let c = self.ring_monic(g, r, c);
         self.ring_simplify_basis(g, r, &c)?;
         self.ring_superpose(g, r, &c)?;
@@ -594,7 +594,7 @@ impl<C: Core> Elab<C> {
     /// `addNewEq`.
     fn ring_add_eq(&mut self, g: &mut Grind, r: usize, c: EqC) -> R<()> {
         let done = (|| {
-            let Some(c) = self.ring_simplify_check(g, r, Rc::new(c))? else { return Ok(()) };
+            let Some(c) = self.ring_simplify_check(g, r, Arc::new(c))? else { return Ok(()) };
             if c.p.degree() == 1 { self.ring_add_basis(g, r, c) } else { self.ring_queue(g, r, c) }
         })();
         self.ring_num_updated(g, r)?;
@@ -602,7 +602,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `EqCnstr.addToBasis`.
-    fn ring_add_queued(&mut self, g: &mut Grind, r: usize, c: Rc<EqC>) -> R<()> {
+    fn ring_add_queued(&mut self, g: &mut Grind, r: usize, c: Arc<EqC>) -> R<()> {
         if c.p.degree() >= g.cfg.ring_max_degree as u64 {
             return Ok(());
         }
@@ -755,11 +755,11 @@ impl<C: Core> Elab<C> {
                 if rec.field.is_some() && (p.as_num().is_none() || rec.char_.is_none()) {
                     return self.ring_diseq_to_eq(g, r, a, b, rb == RE::num(0));
                 }
-                self.ring_add_diseq(g, r, Diseq { lhs: a, rhs: b, rl: ra, rr: rb, d: Rc::new(Deriv::Input(p)), semiring: None })
+                self.ring_add_diseq(g, r, Diseq { lhs: a, rhs: b, rl: ra, rr: rb, d: Arc::new(Deriv::Input(p)), semiring: None })
             }
             Alg::CommSemiring(s) if self.ga_add_right_cancel(g, s)?.is_some() => {
                 let Some((r, sa, sb, ra, rb, p)) = self.ring_lift(g, s, a, b)? else { return Ok(()) };
-                self.ring_add_diseq(g, r, Diseq { lhs: a, rhs: b, rl: ra, rr: rb, d: Rc::new(Deriv::Input(p)), semiring: Some((sa, sb)) })
+                self.ring_add_diseq(g, r, Diseq { lhs: a, rhs: b, rl: ra, rr: rb, d: Arc::new(Deriv::Input(p)), semiring: Some((sa, sb)) })
             }
             _ => {
                 let (Some(x), Some(y)) = (self.ring_re(g, alg, a), self.ring_re(g, alg, b)) else { return Ok(()) };
@@ -796,7 +796,7 @@ impl<C: Core> Elab<C> {
             let Some(ra) = ra.or_else(|| self.ring_re(g, Alg::CommRing(r), a)) else { continue };
             let cx = self.ga_cx(g, Alg::CommRing(r));
             let Some(p) = cx.of_re(&ra) else { continue };
-            let d = self.ring_simplify_deriv(g, r, Rc::new(Deriv::Input(p)), false)?;
+            let d = self.ring_simplify_deriv(g, r, Arc::new(Deriv::Input(p)), false)?;
             let key = (d.multiplier(), d.p().clone());
             let Some((b, rb)) = seen.get(&key).cloned() else {
                 seen.insert(key, (a, ra));
@@ -806,7 +806,7 @@ impl<C: Core> Elab<C> {
                 continue;
             }
             let Some(p) = cx.of_re(&RE::sub(&ra, &rb)) else { continue };
-            let d = self.ring_simplify_deriv(g, r, Rc::new(Deriv::Input(p)), false)?;
+            let d = self.ring_simplify_deriv(g, r, Arc::new(Deriv::Input(p)), false)?;
             if !d.p().is_zero() {
                 continue;
             }

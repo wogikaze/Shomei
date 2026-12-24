@@ -14,7 +14,7 @@ use num_bigint::BigInt;
 use num_traits::{One, Signed, Zero};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::{BTreeMap, BTreeSet};
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// The variables of a proof, by their places in its context.
 #[derive(Default)]
@@ -37,7 +37,7 @@ impl Ren {
         Poly { terms: p.terms.iter().map(|(k, m)| (k.clone(), self.mon(m))).collect(), k: p.k.clone() }
     }
     pub fn re(&self, e: &RE) -> RE {
-        let go = |a: &RE| Rc::new(self.re(a));
+        let go = |a: &RE| Arc::new(self.re(a));
         match e {
             RE::Var(x) => RE::Var(self.var(*x)),
             RE::Neg(a) => RE::Neg(go(a)),
@@ -77,10 +77,10 @@ impl Used {
             self.vars.insert(x);
         });
     }
-    fn eq(&mut self, c: &Rc<EqC>) {
+    fn eq(&mut self, c: &Arc<EqC>) {
         let mut todo = vec![c.clone()];
         while let Some(c) = todo.pop() {
-            if !self.seen.insert(Rc::as_ptr(&c)) {
+            if !self.seen.insert(Arc::as_ptr(&c)) {
                 continue;
             }
             self.poly(&c.p);
@@ -109,7 +109,7 @@ impl Used {
             }
         }
     }
-    fn deriv(&mut self, d: &Rc<Deriv>) {
+    fn deriv(&mut self, d: &Arc<Deriv>) {
         let mut d = d;
         loop {
             self.poly(d.p());
@@ -212,16 +212,16 @@ impl<C: Core> Elab<C> {
     }
 
     /// `EqCnstr.toExprProof`.
-    fn rp_eq(&mut self, g: &mut Grind, cx: &mut Cx, c: &Rc<EqC>) -> R<Expr> {
-        if let Some(&h) = cx.memo.get(&Rc::as_ptr(c)) {
+    fn rp_eq(&mut self, g: &mut Grind, cx: &mut Cx, c: &Arc<EqC>) -> R<Expr> {
+        if let Some(&h) = cx.memo.get(&Arc::as_ptr(c)) {
             return Ok(h);
         }
         let h = self.with_inc_rec_depth(|me| me.rp_eq_go(g, cx, c))?;
-        cx.memo.insert(Rc::as_ptr(c), h);
+        cx.memo.insert(Arc::as_ptr(c), h);
         Ok(h)
     }
 
-    fn rp_eq_go(&mut self, g: &mut Grind, cx: &mut Cx, c: &Rc<EqC>) -> R<Expr> {
+    fn rp_eq_go(&mut self, g: &mut Grind, cx: &mut Cx, c: &Arc<EqC>) -> R<Expr> {
         let rfl = self.gr_eager_true();
         let p = self.rp_poly(cx, &c.p);
         Ok(match &c.h {
@@ -279,7 +279,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `derivToExprProof`: the multiplier, the first polynomial, and that it is so many times the last.
-    fn rp_deriv(&mut self, g: &mut Grind, cx: &mut Cx, d: &Rc<Deriv>) -> R<(BigInt, Expr, Expr)> {
+    fn rp_deriv(&mut self, g: &mut Grind, cx: &mut Cx, d: &Arc<Deriv>) -> R<(BigInt, Expr, Expr)> {
         let mut steps = vec![];
         let mut e = d;
         let p0 = loop {
@@ -322,7 +322,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `mkImpEqExprProof`.
-    fn rp_imp_eq(&mut self, g: &mut Grind, cx: &mut Cx, lhs: &RE, rhs: &RE, d: &Rc<Deriv>) -> R<Expr> {
+    fn rp_imp_eq(&mut self, g: &mut Grind, cx: &mut Cx, lhs: &RE, rhs: &RE, d: &Arc<Deriv>) -> R<Expr> {
         let (k, p0, h) = self.rp_deriv(g, cx, d)?;
         let (lhs, rhs) = (self.rp_re(cx, lhs), self.rp_re(cx, rhs));
         let p = self.rp_poly(cx, d.p());
@@ -336,7 +336,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `EqCnstr.setUnsat`.
-    pub(in crate::elab) fn ring_unsat(&mut self, g: &mut Grind, r: usize, c: &Rc<EqC>) -> R<()> {
+    pub(in crate::elab) fn ring_unsat(&mut self, g: &mut Grind, r: usize, c: &Arc<EqC>) -> R<()> {
         let mut used = Used::default();
         used.eq(c);
         let cx = &mut self.rp_cx(g, r, used)?;
@@ -393,7 +393,7 @@ impl<C: Core> Elab<C> {
 
     /// `propagateEq`.
     #[expect(clippy::too_many_arguments)]
-    pub(in crate::elab) fn ring_propagate_eq(&mut self, g: &mut Grind, r: usize, a: Expr, b: Expr, ra: &RE, rb: &RE, d: &Rc<Deriv>) -> R<()> {
+    pub(in crate::elab) fn ring_propagate_eq(&mut self, g: &mut Grind, r: usize, a: Expr, b: Expr, ra: &RE, rb: &RE, d: &Arc<Deriv>) -> R<()> {
         let mut used = Used::default();
         used.re(ra);
         used.re(rb);

@@ -2,13 +2,13 @@
 //! changes the visible layers, and the engine replays their registrations from the enclosing overlay's base.
 use super::Meta;
 use crate::record::{MODULE_LAYER, Record, RecordLayer, RecordLayerMask};
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// The engine's entries before the first record a Lean environment layer took at overlay depth `depth`, and every
 /// change to them at that depth since, with its layer.
 pub struct EntryJournal {
     depth: usize,
-    base: Rc<super::localinst::EntriesSnapshot>,
+    base: Arc<super::localinst::EntriesSnapshot>,
     takes: im::Vector<(RecordLayer, Take)>,
     hidden: RecordLayerMask,
     /// Outer `xcache` stashed when a non-module Lean layer first alters instances, reducibility or unification hints,
@@ -46,7 +46,7 @@ fn take_affects_synth(t: &Take) -> bool {
 pub enum Take {
     Entry(Record),
     LocalSimp(Record, usize),
-    EraseSimp { set: crate::name::Name, origins: std::rc::Rc<[(crate::name::Name, bool)]>, depth: usize },
+    EraseSimp { set: crate::name::Name, origins: std::sync::Arc<[(crate::name::Name, bool)]>, depth: usize },
     LeaveSimpScope(usize),
 }
 
@@ -97,7 +97,7 @@ impl Meta {
                 self.layer_used = true;
             }
             if !journaled {
-                let base = Rc::new(self.save_entries());
+                let base = Arc::new(self.save_entries());
                 self.entry_journals.push(EntryJournal {
                     depth, base, takes: im::Vector::new(), hidden: RecordLayerMask::default(),
                     base_xcache: None, base_xcache_dirty: false,

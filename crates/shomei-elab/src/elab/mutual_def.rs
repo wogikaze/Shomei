@@ -190,7 +190,7 @@ impl<C: Core> Elab<C> {
     /// others added as auxiliary declarations in the order `addPreDefinitions` adds them.
     pub(super) fn elab_mutual_defs(&mut self, views: &mut [MutualView], vars: &[Var]) -> R<Elaborated> {
         self.decl_short = Name::ANON;
-        std::rc::Rc::make_mut(&mut self.aux_rec_decls).clear();
+        std::sync::Arc::make_mut(&mut self.aux_rec_decls).clear();
         self.section_fvars.clear();
         self.decl_doc_lctx = None;
         self.let_recs_to_lift.clear();
@@ -351,7 +351,7 @@ impl<C: Core> Elab<C> {
                 let ty = me.m.st().instantiate_rev(rest, &xs);
                 let (kind, val, unsafe_) = (v.kind, v.val.clone(), v.unsafe_);
                 let body = me.with_reuse_context(&val, |me| me.with_deprecation_attrs(&v.modifiers.attrs, |me| me.with_aux_name_base(v.name, |me| me.with_fresh_aux_names(Vec::new(), |me| {
-                    me.elab_fun_value(kind, &val, unsafe_, header, ty)
+                    me.with_parts_of(v.name, &val, kind == super::decl::DeclKind::Theorem, |me| me.elab_fun_value(kind, &val, unsafe_, header, ty))
                 }))))?;
                 let value = me.m.mk_lambda(&xs, body)?;
                 if infer_types[i] {

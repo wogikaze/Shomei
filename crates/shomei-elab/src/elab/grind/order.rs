@@ -14,7 +14,7 @@ use num_bigint::BigInt;
 use num_traits::{Signed, Zero};
 use rustc_hash::FxHashMap;
 use std::cmp::Ordering;
-use std::rc::Rc;
+use std::sync::Arc;
 
 pub(in crate::elab) type NodeId = usize;
 
@@ -73,7 +73,7 @@ pub(in crate::elab) struct Step {
 #[derive(Clone, Debug)]
 enum ToPropagate {
     /// The value of a constraint, by a path from `u` to `v` of the weight `k`.
-    Value(bool, Rc<Cnstr>, NodeId, NodeId, Weight),
+    Value(bool, Arc<Cnstr>, NodeId, NodeId, Weight),
     Eq(NodeId, NodeId),
 }
 
@@ -82,10 +82,10 @@ enum ToPropagate {
 pub(in crate::elab) struct OrderStruct {
     nodes: Vec<Expr>,
     node_of: FxHashMap<Expr, NodeId>,
-    cnstrs_of: FxHashMap<(NodeId, NodeId), Vec<Rc<Cnstr>>>,
+    cnstrs_of: FxHashMap<(NodeId, NodeId), Vec<Arc<Cnstr>>>,
     sources: Vec<Vec<(NodeId, Weight)>>,
     targets: Vec<Vec<(NodeId, Weight)>>,
-    proofs: Vec<FxHashMap<NodeId, Rc<Step>>>,
+    proofs: Vec<FxHashMap<NodeId, Arc<Step>>>,
     propagate: Vec<ToPropagate>,
 }
 
@@ -105,7 +105,7 @@ pub(in crate::elab) struct OrderState {
     struct_of: FxHashMap<Expr, usize>,
     /// The constraints, by their proposition and whether it is an image: Lean tells an image made here from the same
     /// proposition of the goal, which is another object.
-    cnstrs: FxHashMap<(Expr, bool), (usize, Rc<Cnstr>)>,
+    cnstrs: FxHashMap<(Expr, bool), (usize, Arc<Cnstr>)>,
     images: FxHashMap<Expr, Image>,
     /// `termMapInv`, of the terms.
     originals: FxHashMap<Expr, (Expr, Expr)>,
@@ -136,7 +136,7 @@ impl OrderStruct {
     fn is_shorter(&self, u: NodeId, v: NodeId, k: &Weight) -> bool {
         self.dist(u, v).is_none_or(|d| k.cmp(d).is_lt())
     }
-    fn set(&mut self, u: NodeId, v: NodeId, k: &Weight, p: Rc<Step>) {
+    fn set(&mut self, u: NodeId, v: NodeId, k: &Weight, p: Arc<Step>) {
         put(&mut self.targets[u], v, k);
         put(&mut self.sources[v], u, k);
         self.proofs[u].insert(v, p);
@@ -239,7 +239,7 @@ impl<C: Core> Elab<C> {
         self.ord_thm(g, s, &format!("{thm}_k"), pre, &[u, w, v, k1, k2, k, h1, h2, rfl])
     }
 
-    fn ord_step(&self, g: &Grind, s: usize, u: NodeId, v: NodeId) -> R<Rc<Step>> {
+    fn ord_step(&self, g: &Grind, s: usize, u: NodeId, v: NodeId) -> R<Arc<Step>> {
         match g.g.order.structs[s].proofs[u].get(&v) {
             Some(p) => Ok(p.clone()),
             None => err("internal `grind` error, failed to construct proof for a path of `order`"),
@@ -254,7 +254,7 @@ impl<C: Core> Elab<C> {
             let ns = &g.g.order.structs[s].nodes;
             let xs = [ns[q.w], ns[p.w], ns[v]];
             let proof = self.ord_trans(g, s, xs, &q.k, &p.k, q.proof, p.proof)?;
-            p = Rc::new(Step { w: q.w, k: q.k.add(&p.k), proof });
+            p = Arc::new(Step { w: q.w, k: q.k.add(&p.k), proof });
         }
         Ok(p.proof)
     }
@@ -437,7 +437,7 @@ impl<C: Core> Elab<C> {
         if !st.is_shorter(u, v, &k) {
             return Ok(());
         }
-        g.g.order.at(s).set(u, v, &k, Rc::new(Step { w: u, k: k.clone(), proof: h }));
+        g.g.order.at(s).set(u, v, &k, Arc::new(Step { w: u, k: k.clone(), proof: h }));
         self.ord_check(g, s, u, v, &k);
         for (j, k2) in g.g.order.structs[s].targets[v].clone().into_iter().rev() {
             self.ord_update(g, s, u, j, &k.add(&k2), v)?;
@@ -702,7 +702,7 @@ impl<C: Core> Elab<C> {
         };
         let u = self.ord_node(g, s, ue)?;
         let v = self.ord_node(g, s, ve)?;
-        let c = Rc::new(Cnstr { u, v, w: Weight::new(k, strict), src: e, orig, norm });
+        let c = Arc::new(Cnstr { u, v, w: Weight::new(k, strict), src: e, orig, norm });
         if u == v {
             // `propagateSelfEqTrue` and `propagateSelfEqFalse`.
             let value = !c.w.is_neg();

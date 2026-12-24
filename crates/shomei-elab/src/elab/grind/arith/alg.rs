@@ -13,7 +13,7 @@ use crate::name::Name;
 use num_bigint::{BigInt, Sign};
 use num_traits::{One, Signed, Zero};
 use rustc_hash::FxHashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// `ClassifyResult`: the class of a type and the index of its record.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -623,11 +623,11 @@ impl<C: Core> Elab<C> {
     fn ga_reify_node(&mut self, g: &mut Grind, a: Alg, n: Node) -> R<RE> {
         Ok(match n {
             Node::Lit(r) => r,
-            Node::Neg(x) => RE::Neg(Rc::new(self.ga_reify_go(g, a, x)?)),
-            Node::Pow(x, k) => RE::Pow(Rc::new(self.ga_reify_go(g, a, x)?), k),
+            Node::Neg(x) => RE::Neg(Arc::new(self.ga_reify_go(g, a, x)?)),
+            Node::Pow(x, k) => RE::Pow(Arc::new(self.ga_reify_go(g, a, x)?), k),
             Node::Bin(op, x, y) => {
-                let x = Rc::new(self.ga_reify_go(g, a, x)?);
-                let y = Rc::new(self.ga_reify_go(g, a, y)?);
+                let x = Arc::new(self.ga_reify_go(g, a, x)?);
+                let y = Arc::new(self.ga_reify_go(g, a, y)?);
                 match op {
                     Op::Add => RE::Add(x, y),
                     Op::Mul => RE::Mul(x, y),
