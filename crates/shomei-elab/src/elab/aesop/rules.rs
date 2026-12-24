@@ -77,7 +77,9 @@ impl<C: Core> Elab<C> {
                 out
             }
             Tac::Decl(name) => {
-                let name = self.m.st_ref().names.display(*name).to_string();
+                let shown = self.m.st_ref().names.display(*name).to_string();
+                self.builtin_known(*name, || format!("the rule `{shown}` of `aesop`, whose definition is code"))?;
+                let name = shown;
                 match name.as_str() {
                     "Aesop.BuiltinRules.applyHyps" => {
                         let mut out = Vec::new();

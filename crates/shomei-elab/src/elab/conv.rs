@@ -367,7 +367,9 @@ impl<C: Core> Elab<C> {
             let (lhs2, prf) = self.conv_convert(lhs, |me, gs| me.eval_conv(&seq, gs))?;
             return self.conv_update_lhs(lhs2, prf, goals);
         }
+        let known = self.m.st_ref().names.builtin_in_force(k);
         match self.m.st_ref().names.display(k).to_string().as_str() {
+            _ if !known => {}
             "Lean.Parser.Tactic.Conv.first" => {
                 let alternatives = stx.arg(1).args().to_vec();
                 for (i, alternative) in alternatives.iter().enumerate() {

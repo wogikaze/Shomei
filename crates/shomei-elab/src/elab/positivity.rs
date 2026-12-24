@@ -307,10 +307,12 @@ impl<C: Core> Elab<C> {
             if let Sign::Pos(_) = r {
                 break;
             }
-            let name = {
-                let st = self.m.st_ref();
-                st.names.display(table.names[i as usize]).to_string()
-            };
+            let declared = table.names[i as usize];
+            let name = self.m.st_ref().names.display(declared).to_string();
+            if !self.m.st_ref().names.builtin_in_force(declared) {
+                run.passed = Some(name);
+                continue;
+            }
             // The extensions match up to unfolding: a redex is taken as what it reduces to.
             let reduced = self.m.st().head_beta(e);
             r = self.sign_or_else(pt, e, r, |me| me.sign_extension(run, &name, pt, reduced))?;

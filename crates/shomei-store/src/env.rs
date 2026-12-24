@@ -378,6 +378,8 @@ pub struct Env {
     simps: Slab<SimpRow>,
     /// One writer at a time appends a module.
     appending: parking_lot::Mutex<()>,
+    /// The modules whose code the builtins standing for it were made from ([`Env::code_in_force`]).
+    code_in_force: std::sync::OnceLock<rustc_hash::FxHashSet<NameId>>,
 }
 
 /// The tables of an environment pack, handed to [`Env::with_base`].
@@ -451,6 +453,7 @@ impl Env {
             instances: Slab::with_base(base.instances),
             simps: Slab::with_base(base.simps),
             appending: parking_lot::Mutex::new(()),
+            code_in_force: std::sync::OnceLock::new(),
         };
         assert_eq!(env.lists.intern(&[]), 0, "the empty list is list 0");
         env
@@ -487,6 +490,57 @@ impl Env {
 
     pub fn module_index(&self, name: NameId) -> Option<u32> {
         self.module_names.read().get(&name).copied()
+    }
+
+    /// Say which modules have code that the builtins standing for it were made from (`language/catalog.md`).  Said
+    /// once, before anything is elaborated; until then, and of any other module, no code is known.
+    pub fn set_code_in_force(&self, modules: rustc_hash::FxHashSet<NameId>) {
+        let _ = self.code_in_force.set(modules);
+    }
+
+    /// Whether the code of the module is known to be what builtins were made from.
+    pub fn code_in_force(&self, module: u32) -> bool {
+        self.code_in_force.get().is_some_and(|known| known.contains(&self.module(module).name))
+    }
+
+    /// The modules that declare `name`, whether the environment holds the declaration or only knows of it (code for
+    /// metaprograms, D25).
+    pub fn declaring_modules(&self, name: NameId) -> Vec<u32> {
+        let mut out = Vec::new();
+        let mut at = self.const_index.head(name);
+        while at != NONE {
+            let row = self.consts.get(at);
+            out.push(row.module);
+            at = row.next;
+        }
+        let mut at = self.fact_index.head(name);
+        while at != NONE {
+            let row = self.facts.get(at);
+            if row.kind == fact::META_ONLY {
+                out.push(row.module);
+            }
+            at = row.next;
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Whether a builtin standing for the code that declares `name` (a kind of syntax, an extension, a simproc) is in
+    /// force: every module that declares the name is Lean's own, whose version is fixed, or has known code.  A
+    /// name nothing here declares is a parser of Lean's that the file does not import, or not known.
+    pub fn builtin_in_force(&self, name: NameId) -> bool {
+        let declaring = self.declaring_modules(name);
+        if declaring.is_empty() {
+            return self.store.names.display(name).starts_with("Lean.Parser.");
+        }
+        declaring.into_iter().all(|m| self.code_in_force(m) || self.is_toolchain(m))
+    }
+
+    /// Whether the module is one of the libraries that come with Lean.
+    fn is_toolchain(&self, module: u32) -> bool {
+        let names = &self.store.names;
+        names.last_str(names.root(self.module(module).name)).is_some_and(|root| matches!(root, "Init" | "Std" | "Lean" | "Lake"))
     }
 
     pub fn const_count(&self) -> usize {

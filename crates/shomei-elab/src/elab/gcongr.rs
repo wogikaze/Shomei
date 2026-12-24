@@ -240,12 +240,22 @@ impl<C: Core> Elab<C> {
         }
     }
 
+    /// The extensions of `gcongr_forward`, the newest first, by name.
+    fn forward_extensions(&self, table: &super::norm_num::LibTable) -> R<Vec<String>> {
+        let of = |&i: &usize| {
+            let name = self.m.info().lib_entries[i].name;
+            let shown = self.m.st_ref().names.display(name).to_string();
+            self.builtin_known(name, || format!("the `gcongr_forward` extension `{shown}`"))?;
+            Ok(shown)
+        };
+        table.entries.iter().rev().map(of).collect()
+    }
+
     /// `MVarId.gcongrForward`.
     fn gcongr_forward(&mut self, hs: &[Expr], g: u32) -> R<bool> {
         self.at_transparency(T::Reducible, |me| {
             let table = me.lib_table(FORWARD);
-            let extensions: Vec<String> =
-                table.entries.iter().rev().map(|&i| me.m.st_ref().names.display(me.m.info().lib_entries[i].name).to_string()).collect();
+            let extensions = me.forward_extensions(&table)?;
             for &h in hs {
                 for ext in &extensions {
                     if me.observing(|me| me.forward(ext, h, g))?.is_some() {

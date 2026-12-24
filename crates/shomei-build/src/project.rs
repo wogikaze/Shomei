@@ -133,6 +133,9 @@ pub struct ProjectOptions {
     /// Elaborate the proofs of the theorems whose statements Shomei makes, and take the theorems the kernel
     /// accepts as Shomei proved them for its own.
     pub proofs: bool,
+    /// Take the builtins for the code of libraries whose fingerprints are not registered too (D32): their results
+    /// are the kernel's to judge, but may not be what the library's own code gives.
+    pub unregistered_builtins: bool,
     /// Take the proofs apart, for several elaborators to share (`architecture/pipeline.md`).
     pub parts: Option<crate::parts::Parts>,
     /// Texts to elaborate in the places of the sources of some modules, by module.  The host's part is of the
@@ -160,6 +163,7 @@ impl Default for ProjectOptions {
             optimistic: false,
             reuse_modules: true,
             proofs: true,
+            unregistered_builtins: false,
             parts: None,
             overlay: None,
         }
@@ -275,6 +279,10 @@ pub struct ProjectReport {
     /// Where the host's files the pack is made from are kept.
     pub pack_exports: PathBuf,
     pub kernel: KernelPolicy,
+    /// The modules of code of the pack's libraries, by whether their builtins are in force
+    /// ([`crate::catalog`]); and whether the ones of unregistered code were taken all the same, as asked.
+    pub builtins: crate::catalog::Verdict,
+    pub unregistered_builtins: bool,
     /// The modules went through the stages below the module's.
     pub staged: bool,
     pub modules: Vec<ModuleRecord>,
@@ -406,6 +414,12 @@ impl ProjectReport {
         ));
         out.push_str(&format!("\"kernel\":{},", quote(self.kernel.name())));
         out.push_str(&format!(
+            "\"catalog\":{{\"inForce\":{},\"unregistered\":[{}],\"unregisteredTaken\":{}}},",
+            self.builtins.in_force.len(),
+            self.builtins.unregistered.iter().map(|m| quote(m)).collect::<Vec<_>>().join(","),
+            self.unregistered_builtins
+        ));
+        out.push_str(&format!(
             "\"totals\":{{\"declarations\":{},\"checked\":{},\"failed\":{},\"disallowed\":{},\"incomplete\":{},\"undecided\":{},\"unverified\":{}}},",
             t.decls, t.checked, t.failed, t.disallowed, t.incomplete, t.undecided, t.unverified
         ));
@@ -515,6 +529,10 @@ impl ProjectReport {
             "fallback: module {}, declaration {}, proof body {}, partial proof 0\n",
             t.module, t.declaration, t.proof_body
         ));
+        if !self.builtins.unregistered.is_empty() {
+            out.push_str(&self.builtins.describe(self.unregistered_builtins));
+            out.push('\n');
+        }
         let reused = self.modules.iter().filter(|m| m.reused).count();
         if reused > 0 {
             out.push_str(&format!("{reused} modules as an earlier run found them (same source, same interfaces upstream)\n"));
@@ -888,6 +906,10 @@ fn check_on_this_thread(host: &Host, workspace: &Workspace, options: &ProjectOpt
         true => Some(crate::elab_data::open(&pack_path, &pack.info)?),
         false => None,
     };
+    // The builtins in force over the libraries of the pack.
+    crate::catalog::read_or_make(workspace, &pack_path, options.pack_options.threads)?;
+    let verdict = crate::catalog::enforce(&pack.env, &pack_path, options.unregistered_builtins);
+    let builtins = crate::catalog::stamp(&verdict, options.unregistered_builtins);
     let Pack { env, info: pack_info, parser, macros, .. } = pack;
     let env = Arc::new(env);
     let store = &env.store;
@@ -1096,7 +1118,7 @@ fn check_on_this_thread(host: &Host, workspace: &Workspace, options: &ProjectOpt
                 hasher.update(&bytes);
             }
             hasher.update(&records_bytes);
-            module_key(host, &pack_info, options, staged, &lean, text.as_deref(), &hex(hasher.finalize()), &upstream)
+            module_key(host, &pack_info, options, staged, &builtins, &lean, text.as_deref(), &hex(hasher.finalize()), &upstream)
         };
         let known = match options.reuse_modules {
             true => Artifact::read(&artifacts, &stage.display, &key),
@@ -1399,6 +1421,8 @@ fn check_on_this_thread(host: &Host, workspace: &Workspace, options: &ProjectOpt
         roots,
         pack_exports: options.pack_options.exports.clone().unwrap_or(location.exports),
         kernel: options.kernel,
+        builtins: verdict,
+        unregistered_builtins: options.unregistered_builtins,
         staged,
         modules: records,
         discrepancies,
@@ -1526,6 +1550,7 @@ fn module_key(
     pack: &PackInfo,
     options: &ProjectOptions,
     staged: bool,
+    builtins: &str,
     lean: &[(String, String)],
     text: Option<&str>,
     made: &str,
@@ -1544,6 +1569,7 @@ fn module_key(
     put(&pack.identity_hex());
     put(options.kernel.name());
     put(&format!("{:?} {staged} {} {}", options.fuel, options.proofs, shomei_elab::REVISION));
+    put(builtins);
     for (name, value) in lean {
         put(name);
         put(value);

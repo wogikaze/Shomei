@@ -1,0 +1,5 @@
+name = "batteries"
+defaultTargets = ["Batteries"]
+
+[[lean_lib]]
+name = "Batteries"

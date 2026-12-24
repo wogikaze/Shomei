@@ -434,6 +434,11 @@ impl<C: Core> Elab<C> {
         for def in &defs {
             let def = &finished(def);
             let Some(native) = &def.native else {
+                if !def.toolchain
+                    && let Err(e) = self.builtin_known(def.decl, || format!("a macro for `{}` whose definition is code", self.m.st_ref().names.display(*kind)))
+                {
+                    return Some(Err(e));
+                }
                 // A macro of a library whose definition is code, which Shomei knows the behaviour of.
                 match self.known_term_macro(def.decl, stx) {
                     Some(Ok(())) => continue,
@@ -624,20 +629,37 @@ impl<C: Core> Elab<C> {
 
     // What the elaborator does not take itself.
 
+    /// Nothing, when the builtin that stands for the code of a library declaring `name` is in force
+    /// (`language/catalog.md`, 上流の定義との照合); else `what` is unsupported, with the reason when the name is of a
+    /// library that Shomei has builtins for.
+    pub(in crate::elab) fn builtin_known(&self, name: Name, what: impl Fn() -> String) -> R<()> {
+        let names = &self.m.st_ref().names;
+        if names.builtin_in_force(name) {
+            return Ok(());
+        }
+        let why = if names.is_of_code_library(name) { " (its source has no registered fingerprint)" } else { "" };
+        Err(unsupported(format!("{}{why}", what())))
+    }
+
     /// The term elaborator's fallback for a syntax kind it does not support.  In leap-elab that is a term elaborator
     /// written in Lean; here the kind is unsupported.
     pub(in crate::elab) fn lean_meta_term(&mut self, stx: &Stx, expected: Option<Expr>) -> Option<R<Expr>> {
+        let kind = self.m.st_ref().names.display(stx.kind()).to_string();
+        if let Err(e) = self.builtin_known(stx.kind(), || format!("the term syntax `{kind}`")) {
+            return Some(Err(e));
+        }
         if let Some(result) = self.catalog_term(stx, expected) {
             return Some(result);
         }
-        let kind = self.m.st_ref().names.display(stx.kind()).to_string();
         Some(Err(unsupported(format!("the term syntax `{kind}`"))))
     }
 
     /// A term elaborator of `stx`'s kind declared outside Lean's own libraries runs before the elaborator's own: it
     /// is code, so the term is unsupported.
     pub(in crate::elab) fn lean_meta_term_first(&mut self, stx: &Stx, expected: Option<Expr>) -> Option<R<Expr>> {
-        if let Some(result) = self.catalog_term(stx, expected) {
+        if self.m.st_ref().names.builtin_in_force(stx.kind())
+            && let Some(result) = self.catalog_term(stx, expected)
+        {
             return Some(result);
         }
         let crate::syntax::Node::Node(kind, _) = &*stx.0 else { return None };
@@ -656,6 +678,9 @@ impl<C: Core> Elab<C> {
             Ok(TacticMacros::Failed(failure)) => Err(self.raise_macro_failure(*failure, goals)),
             Ok(TacticMacros::None) => {
                 let kind = self.m.st_ref().names.display(stx.kind()).to_string();
+                if let Err(e) = self.builtin_known(stx.kind(), || format!("the tactic `{kind}`")) {
+                    return Some(Err(e));
+                }
                 // The tactics of libraries that Shomei has its own version of.
                 match kind.as_str() {
                     "Mathlib.Tactic.tacticSimp_rw___" => self.tac_simp_rw(stx, goals),
@@ -792,7 +817,13 @@ impl<C: Core> Elab<C> {
         // A macro of a library whose definition is code, which Shomei has its own version of: taken when the
         // macro is the only one of its kind (a project that adds its own rules has changed the tactic).
         if defs.len() == 1 && finished(&defs[0]).native.is_none() {
+            let node = kind;
             let kind = self.m.st_ref().names.display(kind).to_string();
+            let code = || format!("a macro for `{kind}` whose definition is code");
+            self.builtin_known(node, code)?;
+            if !defs[0].toolchain {
+                self.builtin_known(defs[0].decl, code)?;
+            }
             match kind.as_str() {
                 "Batteries.Tactic.byContra" => self.tac_by_contra(stx, goals)?,
                 "Lean.Elab.Tactic.Ext.tacticExt1___" => self.tac_ext1(stx, goals)?,

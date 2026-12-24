@@ -137,8 +137,24 @@ M2.2)
     # that the official Lean turns down is taken for Shomei's own (S1).
     cargo test --release -p shomei-build --test mutation_gate a_broken_proof -- --include-ignored --nocapture --test-threads 1
     ;;
+M4.1)
+    cargo test --workspace
+    scripts/corpus.sh
+    # The display builtins: goals with the frequent notations are shown as
+    # Lean shows them and read back, and the statements of the corpora read
+    # back as before.
+    cargo test --release -p shomei-build --test display_gate -- --include-ignored --nocapture --test-threads 1
+    ;;
+M4.2)
+    cargo test --workspace
+    scripts/corpus.sh
+    # Fingerprints: a builtin that stands for the code of a library is in
+    # force over that code only (white space and comments aside), and the
+    # code of the libraries under the corpora is registered.
+    cargo test --release -p shomei-build --test catalog_gate -- --include-ignored --nocapture --test-threads 1
+    ;;
 *)
-    echo "usage: scripts/gate.sh <sub-goal>, one of: M0.1 M0.2 M0.3 M0.4 M1.1 M1.2 M1.3 M1.4 M2.1 M2.2" >&2
+    echo "usage: scripts/gate.sh <sub-goal>, one of: M0.1 M0.2 M0.3 M0.4 M1.1 M1.2 M1.3 M1.4 M2.1 M2.2 M4.1 M4.2" >&2
     exit 64
     ;;
 esac

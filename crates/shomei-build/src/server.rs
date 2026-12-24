@@ -515,6 +515,7 @@ impl Worker {
         if !self.packs.contains_key(pack) {
             let opened = pack::open(pack).map_err(|e| format!("{}: {e}", pack.display()))?;
             let info = crate::elab_data::open(pack, &opened.info).map_err(|e| e.0)?;
+            crate::catalog::enforce(&opened.env, pack, false);
             let pack::Pack { env, parser, macros, .. } = opened;
             let env = Arc::new(env);
             let session = Session::of_pack(env.clone(), parser.as_slice(), macros.as_slice())?;
@@ -815,7 +816,7 @@ fn type_of(loaded: &mut Loaded, position: &mut Position, term: &str) -> Result<T
     // between `«` and `»`.
     position.elab.set_step_budget(Some(crate::display::READ_BACK_STEPS));
     let mut reparsable: Option<(String, bool)> = None;
-    for form in [Form::Short, Form::Explicit] {
+    for form in [Form::Short, Form::Plain, Form::Explicit] {
         let mut escaped = FxHashSet::default();
         let found = loop {
             let written = position.elab.written(ty, form, &notations, true, &escaped, crate::display::TEXT_LIMIT);

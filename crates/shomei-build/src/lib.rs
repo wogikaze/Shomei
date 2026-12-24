@@ -2,6 +2,7 @@
 //! the dependencies, checking projects on top of them, writing the checked
 //! environment out, comparing environments, and measuring all of it.
 
+pub mod catalog;
 pub mod diff;
 pub mod display;
 pub mod export;

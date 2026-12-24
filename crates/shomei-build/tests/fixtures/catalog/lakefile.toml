@@ -1,0 +1,9 @@
+name = "catalog"
+defaultTargets = ["Use"]
+
+[[require]]
+name = "batteries"
+path = "batteries"
+
+[[lean_lib]]
+name = "Use"
