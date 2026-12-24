@@ -28,3 +28,4 @@ import MTac.Macros
 import MTac.Module
 import MTac.Degree
 import MTac.Order
+import MTac.Notations
