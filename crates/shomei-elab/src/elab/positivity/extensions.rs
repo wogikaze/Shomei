@@ -83,8 +83,24 @@ impl Sign {
 }
 
 impl<C: Core> Elab<C> {
-    /// `sign_by` with `P.` for Mathlib's namespace of `positivity`.
+    /// `sign_by` with `P.` for Mathlib's namespace of `positivity`.  Of `ne' lemma` and `le lemma` the lemma is for a
+    /// term that is not zero, or not negative, and the proof says that it is positive; `mt lemma` is an equivalence
+    /// of two equations to zero, for the proof that the one on the right does not hold.
     fn by(&mut self, pt: &Place, e: Expr, kind: Kind, name: &str, proofs: &[Expr]) -> R<Sign> {
+        if let (Some(iff), &[p]) = (name.strip_prefix("mt "), proofs) {
+            let iff = self.m.n(iff);
+            let ty = self.m.infer(p)?;
+            let Some((_, x, _)) = self.ne_sides(ty) else { return self.nn_fail() };
+            let iff = self.mk_app_opt_m(iff, &[Some(x)])?;
+            let not = self.mk_app_m("not_congr", &[iff])?;
+            return Ok(kind.sign(self.mk_app_m("Iff.mpr", &[not, p])?));
+        }
+        for (prefix, weaken) in [("ne' ", "LT.lt.ne'"), ("le ", "le_of_lt")] {
+            if let (Some(name), &[p]) = (name.strip_prefix(prefix), proofs) {
+                let p = self.mk_app_m(weaken, &[p])?;
+                return self.by(pt, e, kind, name, &[p]);
+            }
+        }
         match name.strip_prefix("P.") {
             Some(n) => self.sign_by(pt, e, kind, &format!("{}{n}", super::NS), proofs),
             None => self.sign_by(pt, e, kind, name, proofs),
@@ -201,7 +217,35 @@ impl<C: Core> Elab<C> {
             "evalENNRealOfReal" => Some(("ENNReal.ofReal", 1, [Some((Pos, "ENNReal.ofReal_pos.mpr")), None, None], None)),
             "evalENNRealOfNNReal" => Some(("ENNReal.ofNNReal", 1, [Some((Pos, "ENNReal.coe_pos.mpr")), None, None], None)),
             "evalComplexOfReal" => Some(("Complex.ofReal", 1, [Some((Pos, "P.ofReal_pos")), Some((Nonneg, "P.ofReal_nonneg")), Some((Nonzero, "P.ofReal_ne_zero_of_ne_zero"))], None)),
-            "evalRealArctan" => Some(("Real.arctan", 1, [Some((Pos, "Real.arctan_pos.mpr")), Some((Nonneg, "Real.arctan_nonneg.mpr")), None], None)),
+            "evalRealArctan" => Some(("Real.arctan", 1, [Some((Pos, "Real.arctan_pos.mpr")), Some((Nonneg, "Real.arctan_nonneg.mpr")), Some((Nonzero, "mt Real.arctan_eq_zero_iff"))], None)),
+            "evalRealSinArctan" => {
+                let x = self.args_of(e, "Real.sin", 1)?[0];
+                let x = self.args_of(x, "Real.arctan", 1)?[0];
+                return match self.sign_maybe(run, x)? {
+                    _ if !ordered => Ok(Sign::None),
+                    Sign::Pos(p) => self.by(pt, e, Pos, "Real.sin_arctan_pos.mpr", &[p]),
+                    Sign::Nonneg(p) => self.by(pt, e, Nonneg, "Real.sin_arctan_nonneg.mpr", &[p]),
+                    Sign::Nonzero(p) => self.by(pt, e, Nonzero, "mt Real.sin_arctan_eq_zero", &[p]),
+                    Sign::None => Ok(Sign::None),
+                };
+            }
+            "evalSinh" => Some(("Real.sinh", 1, [Some((Pos, "P.sinh_pos_of_pos")), Some((Nonneg, "P.sinh_nonneg_of_nonneg")), Some((Nonzero, "P.sinh_ne_zero_of_ne_zero"))], None)),
+            "evalDyckWordFirstReturn" => Some(("DyckWord.firstReturn", 1, [Some((Pos, "ne' DyckWord.firstReturn_pos")), None, Some((Pos, "DyckWord.firstReturn_pos"))], None)),
+            "evalMersenne" => Some(("mersenne", 1, [Some((Pos, "P.mersenne_pos_of_pos")), None, None], Some((Nonneg, "Nat.zero_le")))),
+            "evalArithmeticFunctionSigma" | "evalArithmeticFunctionZeta" if ordered => {
+                let a = self.args_of(e, "DFunLike.coe", 6)?;
+                let lemma = if short == "evalArithmeticFunctionSigma" { "ArithmeticFunction.sigma_pos_iff.mpr" } else { "ArithmeticFunction.zeta_pos.mpr" };
+                return match self.sign_core(run, pt, a[5])? {
+                    Sign::Pos(p) => self.by(pt, e, Pos, lemma, &[p]),
+                    _ => self.by(pt, e, Nonneg, "Nat.zero_le", &[]),
+                };
+            }
+            "evalRealNNAbs" => Some(("DFunLike.coe", 6, [Some((Pos, "ne' P.nnabs_pos_of_pos")), None, Some((Pos, "P.nnabs_pos_of_pos"))], None)),
+            "evalRealToEReal" => Some(("Real.toEReal", 1, [Some((Pos, "EReal.coe_pos.mpr")), Some((Nonneg, "EReal.coe_nonneg.mpr")), Some((Nonzero, "EReal.coe_ne_zero.mpr"))], None)),
+            "evalENNRealToEReal" => Some(("ENNReal.toEReal", 1, [Some((Pos, "EReal.coe_ennreal_pos.mpr")), None, Some((Pos, "EReal.coe_ennreal_pos_iff_ne_zero.mpr"))], Some((Nonneg, "EReal.coe_ennreal_nonneg")))),
+            "evalERealToReal" => Some(("EReal.toReal", 1, [Some((Nonneg, "le EReal.toReal_nonneg")), Some((Nonneg, "EReal.toReal_nonneg")), None], None)),
+            "evalERealToENNReal" => Some(("EReal.toENNReal", 1, [Some((Pos, "EReal.toENNReal_pos_iff.mpr")), None, None], Some((Nonneg, "zero_le")))),
+            "evalERealInv" => Some(("Inv.inv", 3, [Some((Nonneg, "le EReal.inv_nonneg_of_nonneg")), Some((Nonneg, "EReal.inv_nonneg_of_nonneg")), None], None)),
             "evalIntFloor" => Some(("Int.floor", 5, [Some((Nonneg, "P.int_floor_nonneg_of_pos")), Some((Nonneg, "P.int_floor_nonneg")), None], None)),
             "evalIntCeil" => Some(("Int.ceil", 5, [Some((Pos, "P.int_ceil_pos")), Some((Nonneg, "Int.ceil_nonneg")), None], None)),
             "evalNatCeil" => Some(("Nat.ceil", 5, [Some((Pos, "P.nat_ceil_pos")), None, None], None)),
@@ -244,6 +288,15 @@ impl<C: Core> Elab<C> {
             "evalIntFract" => Some(("Int.fract", 5, Nonneg, "Int.fract_nonneg")),
             "evalLogNatCast" => Some(("Real.log", 1, Nonneg, "Real.log_natCast_nonneg")),
             "evalLogIntCast" => Some(("Real.log", 1, Nonneg, "Real.log_intCast_nonneg")),
+            "evalTheta" => Some(("Chebyshev.theta", 1, Nonneg, "Chebyshev.theta_nonneg")),
+            "evalPsi" => Some(("Chebyshev.psi", 1, Nonneg, "Chebyshev.psi_nonneg")),
+            "evalDoubleFactorial" => Some(("Nat.doubleFactorial", 1, Pos, "Nat.doubleFactorial_pos")),
+            "evalMultinomial" => Some(("Multiset.multinomial", 1, Pos, "Multiset.multinomial_pos")),
+            "evalUpperHalfPlaneIm" => Some(("UpperHalfPlane.im", 1, Pos, "UpperHalfPlane.im_pos")),
+            "evalUpperHalfPlaneCoe" => Some(("UpperHalfPlane.coe", 1, Nonzero, "UpperHalfPlane.ne_zero")),
+            "evalInitialBound" => Some(("SzemerediRegularity.initialBound", 2, Pos, "SzemerediRegularity.initialBound_pos")),
+            "evalBound" => Some(("SzemerediRegularity.bound", 2, Pos, "SzemerediRegularity.bound_pos")),
+            "evalBoundingSieveWeights" => Some(("BoundingSieve.weights", 2, Nonneg, "BoundingSieve.weights_nonneg")),
             "evalRealCosArctan" => Some(("Real.cos", 1, Pos, "Real.cos_arctan_pos")),
             _ => None,
         };
@@ -589,12 +642,119 @@ impl<C: Core> Elab<C> {
                 let (function, lemma) = if short == "evalFinsetCard" { ("Finset.card", "Finset.Nonempty.card_pos") } else { ("Finset.dens", "Finset.Nonempty.dens_pos") };
                 let (head, a) = self.head_name_args(e);
                 let (Some(&s), true) = (a.last(), head == function) else { return self.nn_fail() };
-                match self.finset_nonempty(s)? {
+                match self.prove_finset_nonempty(s)? {
                     Some(p) => self.by(pt, e, Pos, lemma, &[p]),
-                    None => self.passed(run, name),
+                    None => Ok(Sign::None),
                 }
             }
-            "evalFinsetSum" if ordered => self.sign_sum(run, name, pt, e),
+            "evalRadical" => {
+                self.args_of(e, "UniqueFactorizationMonoid.radical", 5)?;
+                self.by(pt, e, Nonzero, "UniqueFactorizationMonoid.radical_ne_zero", &[])
+            }
+            "evalNonemptyIntervalLength" | "evalIntervalLength" if ordered => {
+                let (function, lemma) = if short == "evalIntervalLength" {
+                    ("Interval.length", "Interval.length_nonneg")
+                } else {
+                    ("NonemptyInterval.length", "NonemptyInterval.length_nonneg")
+                };
+                self.args_of(e, function, 4)?;
+                self.by(pt, e, Nonneg, lemma, &[])
+            }
+            "evalERealDiv" if ordered => {
+                let (a, b) = self.operands(pt, e, "HDiv.hDiv", "Div.div")?;
+                let mut proofs = Vec::new();
+                for x in [a, b] {
+                    let r = self.sign_core(run, pt, x)?;
+                    match r {
+                        Sign::Pos(_) | Sign::Nonneg(_) => proofs.push(self.sign_to(pt, x, r, Nonneg)?),
+                        _ => return Ok(Sign::None),
+                    }
+                }
+                self.by(pt, e, Nonneg, "EReal.div_nonneg", &proofs)
+            }
+            "evalERealAdd" if ordered => {
+                let (a, b) = self.operands(pt, e, "HAdd.hAdd", "Add.add")?;
+                let ra = self.sign_core(run, pt, a)?;
+                if !matches!(ra, Sign::Pos(_) | Sign::Nonneg(_)) {
+                    return Ok(Sign::None);
+                }
+                let rb = self.sign_core(run, pt, b)?;
+                match (ra, rb) {
+                    (Sign::Pos(p), Sign::Pos(_) | Sign::Nonneg(_)) => {
+                        let q = self.sign_to(pt, b, rb, Nonneg)?;
+                        self.by(pt, e, Pos, "EReal.add_pos_of_pos_of_nonneg", &[p, q])
+                    }
+                    (Sign::Nonneg(p), Sign::Pos(q)) => self.by(pt, e, Pos, "Right.add_pos_of_nonneg_of_pos", &[p, q]),
+                    (Sign::Nonneg(p), Sign::Nonneg(q)) => self.by(pt, e, Nonneg, "add_nonneg", &[p, q]),
+                    _ => Ok(Sign::None),
+                }
+            }
+            "evalERealMul" if ordered => {
+                let (a, b) = self.operands(pt, e, "HMul.hMul", "Mul.mul")?;
+                let (ra, rb) = (self.sign_core(run, pt, a)?, self.sign_core(run, pt, b)?);
+                match (ra, rb) {
+                    (Sign::Pos(p), Sign::Pos(q)) => self.by(pt, e, Pos, "EReal.mul_pos", &[p, q]),
+                    (Sign::Pos(_) | Sign::Nonneg(_), Sign::Pos(_) | Sign::Nonneg(_)) => {
+                        let (p, q) = (self.sign_to(pt, a, ra, Nonneg)?, self.sign_to(pt, b, rb, Nonneg)?);
+                        self.by(pt, e, Nonneg, "EReal.mul_nonneg", &[p, q])
+                    }
+                    (Sign::Pos(_) | Sign::Nonzero(_), Sign::Pos(_) | Sign::Nonzero(_)) => {
+                        let (p, q) = (self.sign_to(pt, a, ra, Nonzero)?, self.sign_to(pt, b, rb, Nonzero)?);
+                        self.by(pt, e, Nonzero, "mul_ne_zero", &[p, q])
+                    }
+                    _ => Ok(Sign::None),
+                }
+            }
+            "evalAlgebraMap" if ordered => {
+                // `algebraMap α β a`: the ring homomorphism applied.
+                let a = self.args_of(e, "DFunLike.coe", 6)?;
+                let (head, map) = self.head_name_args(a[4]);
+                if head != "Algebra.algebraMap" || map.len() != 5 {
+                    return self.nn_fail();
+                }
+                let at = self.sign_place(run, a[5])?;
+                if at.order.is_none() {
+                    return Ok(Sign::None);
+                }
+                match self.sign_core(run, &at, a[5])? {
+                    Sign::Pos(p) => {
+                        if let Some(r) = self.observing(|me| me.by(pt, e, Pos, "algebraMap_pos", &[p]))? {
+                            return Ok(r);
+                        }
+                        let p = self.sign_to(&at, a[5], Sign::Pos(p), Nonneg)?;
+                        self.by(pt, e, Nonneg, "algebraMap_nonneg", &[p])
+                    }
+                    Sign::Nonneg(p) => self.by(pt, e, Nonneg, "algebraMap_nonneg", &[p]),
+                    _ => Ok(Sign::None),
+                }
+            }
+            "evalFinsetExpect" if ordered => {
+                let a = self.args_of(e, "Finset.expect", 6)?;
+                let (ty, s, f) = (a[0], a[4], a[5]);
+                let mut strict = false;
+                let r = self.for_each(ty, f, |me, body| {
+                    let r = me.sign_core(run, pt, body)?;
+                    strict = matches!(r, Sign::Pos(_));
+                    if strict { Ok(r) } else { Ok(Sign::Nonneg(me.sign_to(pt, body, r, Nonneg)?)) }
+                })?;
+                let Some(mut p) = r.proof() else { return self.nn_fail() };
+                if strict {
+                    if let Some(ne) = self.prove_finset_nonempty(s)? {
+                        let all = self.for_members(ty, s, p)?;
+                        if let Some(r) = self.observing(|me| me.by(pt, e, Pos, "Finset.expect_pos", &[all, ne]))? {
+                            return Ok(r);
+                        }
+                    }
+                    let weak = self.for_each(ty, f, |me, body| {
+                        let r = me.sign_core(run, pt, body)?;
+                        Ok(Sign::Nonneg(me.sign_to(pt, body, r, Nonneg)?))
+                    })?;
+                    p = weak.proof().expect("a proof");
+                }
+                let all = self.for_members(ty, s, p)?;
+                self.by(pt, e, Nonneg, "Finset.expect_nonneg", &[all])
+            }
+            "evalFinsetSum" if ordered => self.sign_sum(run, pt, e),
             "evalFinsetProd" => self.sign_prod(run, pt, e),
             _ => {
                 if !ordered && short != "evalFinsetProd" {
@@ -741,19 +901,6 @@ impl<C: Core> Elab<C> {
         })
     }
 
-    /// Of what `proveFinsetNonempty` finds, a hypothesis that says it.
-    fn finset_nonempty(&mut self, s: Expr) -> R<Option<Expr>> {
-        for x in self.local_hyps() {
-            let t = self.m.fdecl(x).ty;
-            let t = self.m.instantiate_mvars(t);
-            let (head, a) = self.head_name_args(t);
-            if head == "Finset.Nonempty" && a.len() == 2 && self.m.is_def_eq(a[1], s)? {
-                return Ok(Some(self.m.st().fvar(x)));
-            }
-        }
-        Ok(None)
-    }
-
     /// The proof `fun i _ => p i` of a statement for the members of a finset, of `p` for all `i : ty`.
     fn for_members(&mut self, ty: Expr, s: Expr, p: Expr) -> R<Expr> {
         let lctx = self.m.lctx();
@@ -770,7 +917,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `evalFinsetSum`.
-    fn sign_sum(&mut self, run: &mut Run, name: &str, pt: &Place, e: Expr) -> R<Sign> {
+    fn sign_sum(&mut self, run: &mut Run, pt: &Place, e: Expr) -> R<Sign> {
         let a = self.args_of(e, "Finset.sum", 5)?;
         let (ty, s, f) = (a[0], a[3], a[4]);
         let mut strict = false;
@@ -781,15 +928,10 @@ impl<C: Core> Elab<C> {
         })?;
         let Some(p) = r.proof() else { return self.nn_fail() };
         if strict {
-            match self.finset_nonempty(s)? {
-                Some(ne) => {
-                    let all = self.for_members(ty, s, p)?;
-                    if let Some(r) = self.observing(|me| me.by(pt, e, Pos, "Finset.sum_pos", &[all, ne]))? {
-                        return Ok(r);
-                    }
-                }
-                None => {
-                    self.passed(run, name)?;
+            if let Some(ne) = self.prove_finset_nonempty(s)? {
+                let all = self.for_members(ty, s, p)?;
+                if let Some(r) = self.observing(|me| me.by(pt, e, Pos, "Finset.sum_pos", &[all, ne]))? {
+                    return Ok(r);
                 }
             }
         }

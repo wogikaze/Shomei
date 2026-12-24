@@ -2,7 +2,7 @@
 //! monoid or group as sums of multiples of atoms, `term n x a` for `n • x + a`.
 
 use super::Elab;
-use super::lean_meta::unsupported;
+use super::atom_config::AtomConfig;
 use super::norm_num::{How, Ty};
 use super::ring::Atoms;
 use super::simp::{SRes, SimpCfg, SimpCtx, Step, ToolStep};
@@ -60,7 +60,8 @@ enum Shape {
 struct NfRun {
     atoms: Atoms,
     main: Arc<SimpCtx>,
-    clean: Arc<SimpCtx>,
+    /// None for `mode := .raw`.
+    clean: Option<Arc<SimpCtx>>,
 }
 
 /// The step of the traversal of `parent`; `root` when it is the expression the tactic was given.
@@ -332,9 +333,12 @@ impl<C: Core> Elab<C> {
             let c = me.abel_place(t)?;
             let mut s = step.run.atoms.clone();
             let (r, p) = me.abel_eval(&mut s, Some(&step.run), &c, t)?;
-            let mut clean = (*step.run.clean).clone();
-            let next = me.simp_main(&mut clean, r.e())?;
-            let r = me.trans(SRes::new(r.e(), Some(p)), next)?;
+            let mut r = SRes::new(r.e(), Some(p));
+            if let Some(clean) = &step.run.clean {
+                let mut clean = (**clean).clone();
+                let next = me.simp_main(&mut clean, r.expr)?;
+                r = me.trans(r, next)?;
+            }
             if me.m.is_def_eq(r.expr, e)? { Ok(SRes::same(r.expr)) } else { Ok(r) }
         });
         self.m.exit_zeta_delta(zeta);
@@ -344,33 +348,47 @@ impl<C: Core> Elab<C> {
         })
     }
 
+    /// The runs of `simp` of one `abel_nf`, for the options of the syntax.
+    fn abel_nf_run(&mut self, stx: &Syntax) -> R<(NfRun, AtomConfig)> {
+        let cfg = self.atom_config(&stx.arg(2), "abel_nf", stx.arg(1).nargs() > 0)?;
+        let clean = if cfg.raw {
+            None
+        } else {
+            let mut clean = SimpCtx::new(Vec::new(), SimpCfg { zeta_delta: cfg.zeta_delta, ..SimpCfg::default() });
+            clean.only_base = true;
+            let lemmas: Vec<_> = [&format!("{NS}term_eq"), &format!("{NS}termg_eq"), "add_zero", "one_nsmul", "one_zsmul", "zsmul_zero"]
+                .iter()
+                .map(|n| (self.m.n(n), false, true, 1000))
+                .collect();
+            self.add_local_thms(&mut clean, &lemmas)?;
+            Some(Arc::new(clean))
+        };
+        Ok((NfRun { atoms: self.atoms(cfg.red)?, main: Arc::new(self.recurse_context(&cfg)?), clean }, cfg))
+    }
+
     /// `abel_nf` and `abel_nf !`: `"abel_nf" "!"? cfg loc?`.
     pub(in crate::elab) fn tac_abel_nf(&mut self, stx: &Syntax, goals: &mut Goals) -> R<()> {
-        let bang = stx.arg(1).nargs() > 0;
-        let cfg = stx.arg(2);
-        if cfg.nargs() > 0 && cfg.arg(0).nargs() > 0 {
-            return Err(unsupported("a configuration of `abel_nf`".to_string()));
-        }
         let g = self.main_goal(goals)?;
         self.enter_goal(g);
-        let mut clean = SimpCtx::new(Vec::new(), SimpCfg { zeta_delta: bang, ..SimpCfg::default() });
-        clean.only_base = true;
-        let lemmas: Vec<_> = [&format!("{NS}term_eq"), &format!("{NS}termg_eq"), "add_zero", "one_nsmul", "one_zsmul", "zsmul_zero"]
-            .iter()
-            .map(|n| (self.m.n(n), false, true, 1000))
-            .collect();
-        self.add_local_thms(&mut clean, &lemmas)?;
-        let run = NfRun {
-            atoms: self.atoms(if bang { Transparency::Default } else { Transparency::Reducible })?,
-            main: Arc::new(self.recurse_context(bang)?),
-            clean: Arc::new(clean),
-        };
+        let (run, cfg) = self.abel_nf_run(stx)?;
         let how = How { what: "abel_nf", error_if_unchanged: true, close_from_hyp: false, nondep_props: false };
         self.transform_at_location(&how, &stx.arg(3), goals, &mut |me, _, e| {
-            let zeta = me.m.enter_zeta_delta(bang, Default::default());
+            let zeta = me.m.enter_zeta_delta(cfg.zeta_delta, Default::default());
             let r = me.abel_subexpressions(&run, e, true);
             me.m.exit_zeta_delta(zeta);
             r
         })
+    }
+
+    /// The conv tactic `abel_nf`.
+    pub(in crate::elab) fn conv_abel_nf(&mut self, stx: &Syntax, goals: &mut Goals) -> R<()> {
+        let g = self.main_goal(goals)?;
+        self.enter_goal(g);
+        let (run, cfg) = self.abel_nf_run(stx)?;
+        let (lhs, _) = self.conv_sides(g)?;
+        let zeta = self.m.enter_zeta_delta(cfg.zeta_delta, Default::default());
+        let r = self.abel_subexpressions(&run, lhs, true);
+        self.m.exit_zeta_delta(zeta);
+        self.conv_apply_simp(r?, goals)
     }
 }

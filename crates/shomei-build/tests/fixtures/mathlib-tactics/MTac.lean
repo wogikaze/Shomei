@@ -28,3 +28,10 @@ import MTac.Macros
 import MTac.Module
 import MTac.Degree
 import MTac.Order
+import MTac.AlgA1
+import MTac.AlgA2
+import MTac.AlgA3
+import MTac.AlgA4
+import MTac.AlgA5
+import MTac.StrB1
+import MTac.StrB2

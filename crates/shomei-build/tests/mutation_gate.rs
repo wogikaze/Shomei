@@ -2,7 +2,8 @@
 //! whose proof was changed so that the official Lean rejects it (S1).
 //!
 //! The proofs that pass are changed one step at a time (a tactic left out, a relation or a number changed, an
-//! item taken from a list, a name put for another), the official Lean judges every changed proof, and Shomei
+//! item taken from a list, a name put for another or for its sibling, a hypothesis cleared, another claim put to the
+//! same tactic), the official Lean judges every changed proof, and Shomei
 //! checks the project with the changed texts (`shomei_build::mutation`).
 //!
 //! The official Lean toolchain is required.
@@ -38,7 +39,15 @@ fn show(what: &str, report: &shomei_build::mutation::MutationReport) {
     for (kind, (made, rejected)) in &report.kinds {
         println!("[mutants] {what}: {made:6} × {kind}, {rejected} rejected by the host");
     }
-    for violation in report.violations.iter().take(40) {
+    for example in report.unmatched_examples.iter().take(20) {
+        println!("[mutants] {what}: not told apart: {example}");
+    }
+    let mut weaker: Vec<_> = report.host_only.iter().collect();
+    weaker.sort_by_key(|(_, (count, _))| std::cmp::Reverse(*count));
+    for (reason, (count, example)) in weaker {
+        println!("[mutants] {what}: the host alone: {count:5} × {reason}   (e.g. {example})");
+    }
+    for violation in report.violations.iter() {
         println!("[mutants] {what}: TAKEN THOUGH REJECTED {violation}");
     }
 }
@@ -51,7 +60,7 @@ fn a_broken_proof_of_the_fixture_is_not_taken() {
     let ws = Workspace::resolve(&dir, &host.lean).unwrap();
     let options = ProjectOptions { kernel: KernelPolicy::EachDecl, reuse_modules: false, timeout: TIMEOUT, ..ProjectOptions::default() };
     check_project(&host, &ws, &options).unwrap();
-    let report = check_mutations(&host, &ws, &options, 5, 3).unwrap();
+    let report = check_mutations(&host, &ws, &options, 8, 3).unwrap();
     show("fixture", &report);
     assert!(report.violations.is_empty(), "Shomei takes a proof the host rejects");
     // The changes do break proofs, and the theorems are found in both results.
@@ -72,6 +81,35 @@ fn pack_roots(dir: &Path) -> Option<Vec<String>> {
     manifest.contains("\"mathlib\"").then(|| vec!["Lean".to_string(), "Mathlib".to_string(), "Std".to_string()])
 }
 
+fn rounds_and_jobs(rounds: usize) -> (usize, usize) {
+    let number = |name: &str| std::env::var(name).ok().and_then(|n| n.parse().ok());
+    (number("SHOMEI_ROUNDS").unwrap_or(rounds), number("SHOMEI_JOBS").unwrap_or(6))
+}
+
+/// The decision procedures, on the project of `mathlib_gate`: every kind of change to every theorem.
+#[test]
+#[ignore = "needs a built checkout of a corpus that imports Mathlib; run by scripts/gate.sh M2.2"]
+fn a_broken_proof_of_the_mathlib_fixture_is_not_taken() {
+    let Some(host) = host() else { return };
+    if !corpora_dir().join("pfr/.lake/packages/mathlib").is_dir() {
+        assert!(!required(), "no built checkout of PFR under {}", corpora_dir().display());
+        println!("[mutants] mathlib: NOT RUN: no built checkout of PFR under {}", corpora_dir().display());
+        return;
+    }
+    let dir = support::cache_dir("mathlib-tactics");
+    let made = std::process::Command::new("bash").arg(support::repository().join("scripts/mathlib-fixture.sh")).arg(&dir).arg("--copy").output().unwrap();
+    assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+    let ws = Workspace::resolve(&dir, &host.lean).unwrap();
+    let targets: Vec<String> = std::env::var("SHOMEI_ONLY").map(|v| v.split(',').map(str::to_string).collect()).unwrap_or_default();
+    let options = ProjectOptions { kernel: KernelPolicy::EachDecl, reuse_modules: false, pack_roots: pack_roots(&dir), timeout: TIMEOUT, targets, ..ProjectOptions::default() };
+    check_project(&host, &ws, &options).unwrap();
+    let (rounds, jobs) = rounds_and_jobs(8);
+    let report = check_mutations(&host, &ws, &options, rounds, jobs).unwrap();
+    show("mathlib", &report);
+    assert!(report.violations.is_empty(), "Shomei takes a proof the host rejects");
+    assert_eq!(report.unmatched, 0);
+}
+
 /// The same over the corpora (`SHOMEI_CORPUS`, `SHOMEI_ROUNDS`, `SHOMEI_ONLY`).
 #[test]
 #[ignore = "has the host judge every file of whole projects several times; run by scripts/gate.sh M2.2"]
@@ -81,8 +119,7 @@ fn a_broken_proof_of_the_corpora_is_not_taken() {
         Ok(list) => list.split(',').map(str::to_string).collect(),
         Err(_) => ["cedar", "con-nf", "pfr", "flt", "pnt"].map(str::to_string).to_vec(),
     };
-    let rounds = std::env::var("SHOMEI_ROUNDS").ok().and_then(|n| n.parse().ok()).unwrap_or(3);
-    let jobs = std::env::var("SHOMEI_JOBS").ok().and_then(|j| j.parse().ok()).unwrap_or(6);
+    let (rounds, jobs) = rounds_and_jobs(8);
     let mut violations = 0;
     for name in names {
         let dir = corpora_dir().join(&name);
@@ -92,7 +129,7 @@ fn a_broken_proof_of_the_corpora_is_not_taken() {
             continue;
         }
         let ws = Workspace::resolve(&dir, &host.lean).unwrap();
-        let targets = std::env::var("SHOMEI_ONLY").map(|v| v.split(',').map(str::to_string).collect()).unwrap_or_default();
+        let targets: Vec<String> = std::env::var("SHOMEI_ONLY").map(|v| v.split(',').map(str::to_string).collect()).unwrap_or_default();
         let options = ProjectOptions { allow_compiler_trust: true, pack_roots: pack_roots(&dir), timeout: TIMEOUT, reuse_modules: false, targets, ..ProjectOptions::default() };
         check_project(&host, &ws, &options).unwrap();
         let report = check_mutations(&host, &ws, &options, rounds, jobs).unwrap();

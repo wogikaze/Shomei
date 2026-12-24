@@ -214,10 +214,9 @@ impl<C: Core> Elab<C> {
                 // `normPowRatInt`.
                 if self.m.st_ref().is_const_of(a[0], n.rat)
                     && self.m.st_ref().is_const_of(a[1], n.int)
-                    && self.int_value(a[5])?.is_some_and(|v| v >= 0)
-                    && self.m.st_ref().head_const(a[4]).is_some_and(|c| c == n.of_nat || c == n.neg || c == n.hdiv)
+                    && let Some(v) = self.pow_rat_int(ctx, e)?
                 {
-                    return Err(crate::elab::lean_meta::unsupported("grind: a power of a rational literal"));
+                    return Ok(Some(Step::Done(SRes::same(v))));
                 }
                 Ok(None)
             }

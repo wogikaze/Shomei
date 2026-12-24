@@ -278,12 +278,14 @@ impl<C: Core> Elab<C> {
             k @ (tag::C_NOT_DEF_EQ | tag::C_DEF_EQ) => {
                 let lhs = r.num();
                 let names: Vec<Name> = (0..r.num()).map(|_| r.name()).collect();
+                let us = {
+                    let st = self.m.st();
+                    let us: Vec<Level> = names.iter().map(|&n| st.lv.param(n)).collect();
+                    st.lv.list(&us)
+                };
                 let mvars = r.num();
                 let e = self.read_term(r)?;
-                if !names.is_empty() {
-                    return Err(unsupported("a constraint of `grind_pattern` over universe levels"));
-                }
-                if k == tag::C_DEF_EQ { Cnstr::DefEq(lhs, 0, mvars, e) } else { Cnstr::NotDefEq(lhs, 0, mvars, e) }
+                if k == tag::C_DEF_EQ { Cnstr::DefEq(lhs, us, mvars, e) } else { Cnstr::NotDefEq(lhs, us, mvars, e) }
             }
             tag::C_SIZE_LT => Cnstr::SizeLt(r.num(), r.num()),
             tag::C_DEPTH_LT => Cnstr::DepthLt(r.num(), r.num()),

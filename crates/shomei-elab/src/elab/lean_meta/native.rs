@@ -754,6 +754,34 @@ impl<C: Core> Elab<C> {
                     "Lean.Parser.Tactic.injections" => self.tac_injections(stx, goals),
                     "Lean.Parser.Tactic.clearValue" => self.tac_clear_value(stx, goals),
                     "Batteries.Tactic.tacticMap_tacs[_;]" => self.tac_map_tacs(stx, goals),
+                    "Batteries.Tactic.generalizeProofsElab" => self.tac_generalize_proofs(stx, goals),
+                    _ if kind.starts_with("Mathlib.Tactic.Push.convPush_neg") => self.conv_push_neg(stx, goals),
+                    _ if kind.starts_with("Mathlib.Tactic.Push.convPush_") => self.conv_push(stx, goals),
+                    // LeanArchitect's `/-- … -/ tac`: the text goes to an extension of the package, the proof is `tac`'s.
+                    "Mathlib.MoveAdd.moveOperTac" => match stx.arg(1).ident_name() {
+                        Some(op) => self.tac_move_oper(op, &stx.arg(2), goals),
+                        None => crate::meta::err("move_oper: an operation expected"),
+                    },
+                    "Mathlib.MoveAdd.tacticMove_add_" => {
+                        let op = self.m.n("HAdd.hAdd");
+                        self.tac_move_oper(op, &stx.arg(1), goals)
+                    }
+                    "Mathlib.MoveAdd.tacticMove_mul_" => {
+                        let op = self.m.n("HMul.hMul");
+                        self.tac_move_oper(op, &stx.arg(1), goals)
+                    }
+                    "Architect.tacticDocComment" => {
+                        let private = "_private.";
+                        let name = self.decl_name;
+                        if name == Name::ANON || self.m.st_ref().names.display(name).to_string().starts_with(private) {
+                            return Some(crate::meta::err("a proof's text needs a declaration that is not private"));
+                        }
+                        self.eval_tactic(&stx.arg(1), goals)
+                    }
+                    "Mathlib.Tactic.DepRewrite.depRewriteSeq" => self.tac_dep_rewrite(stx, false, goals),
+                    "Mathlib.Tactic.DepRewrite.depRwSeq" => self.tac_dep_rewrite(stx, true, goals),
+                    "Mathlib.Tactic.DepRewrite.Conv.depRewrite" => self.conv_dep_rewrite(stx, false, goals),
+                    "Mathlib.Tactic.DepRewrite.Conv.depRw" => self.conv_dep_rewrite(stx, true, goals),
                     "Mathlib.Tactic.betaReduceStx" => self.tac_beta_reduce(stx, goals),
                     "Mathlib.Tactic.applyFun" => self.tac_apply_fun(stx, goals),
                     "Mathlib.Tactic.Nontriviality.nontriviality" => self.tac_nontriviality(stx, goals),
@@ -763,6 +791,8 @@ impl<C: Core> Elab<C> {
                     "Mathlib.Tactic.cases'" => self.tac_cases_names(stx, goals),
                     "Lean.Elab.Tactic.clearExceptTactic" => self.tac_clear_except(stx, goals),
                     "Lean.Elab.Tactic.inhabit" => self.tac_inhabit(stx, goals),
+                    "Tactic.ReduceModChar.reduce_mod_char" => self.tac_reduce_mod_char(stx, false, goals),
+                    "Tactic.ReduceModChar.reduce_mod_char!" => self.tac_reduce_mod_char(stx, true, goals),
                     "Mathlib.Tactic.Positivity.positivity" => self.tac_positivity(stx, goals),
                     // The suggestion it logs is no part of the proof.
                     "Mathlib.Tactic.tacticTry_this__" => self.eval_tactic(&stx.arg(1), goals),

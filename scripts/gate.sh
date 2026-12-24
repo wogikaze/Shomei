@@ -133,9 +133,19 @@ M2.2)
     # small project that imports Mathlib: every theorem is Shomei's own,
     # and the goals after each tactic are the host's.
     cargo test --release -p shomei-build --test mathlib_gate -- --include-ignored --nocapture --test-threads 1
-    # Proofs broken mechanically, one change to a theorem a round: none
-    # that the official Lean turns down is taken for Shomei's own (S1).
+    # Proofs broken mechanically, one change to a theorem a round, on the
+    # first tier's fixture, that project and the corpora: none that the
+    # official Lean turns down is taken for Shomei's own (S1).
     cargo test --release -p shomei-build --test mutation_gate a_broken_proof -- --include-ignored --nocapture --test-threads 1
+    # The proofs of the corpora: the kernel turns down none that Shomei
+    # makes, and what those of each decision procedure cost it (time
+    # against making them, size against the host's) is within the budget.
+    cargo test --release -p shomei-build --test proof_gate -- --include-ignored --nocapture --test-threads 1
+    # The goals after each tactic, and the statements, are the host's.
+    cargo test --release -p shomei-build --test goal_gate -- --include-ignored --nocapture --test-threads 1
+    cargo test --release -p shomei-build --test statement_gate -- --include-ignored --nocapture --test-threads 1
+    # The kernel on the Arena, with its large libraries.
+    cargo test --release -p shomei-aitp --test arena_suite -- --include-ignored
     ;;
 M2.4)
     cargo test --workspace
