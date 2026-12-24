@@ -255,6 +255,13 @@ impl Plan<'_> {
                                 // and stays there beside the host's; the theorem is only asked about (the
                                 // host's is what the environment gets).
                                 let mut refused = None;
+                                // What the proof mentions of the libraries is loaded first: the first proof of a
+                                // session to mention it would pay for all the later ones, the host's among them.
+                                let load_at = Instant::now();
+                                for decl in apart.iter().chain([theorem]) {
+                                    checker.load(everything, decl);
+                                }
+                                let loading = load_at.elapsed();
                                 let asked_at = Instant::now();
                                 for extra in apart {
                                     // What the host made the same is the host's: an axiom here is one of
@@ -286,7 +293,7 @@ impl Plan<'_> {
                                             let auxiliary = |name: NameId| proof_auxiliaries.get(&name).copied();
                                             let size = crate::kernel::term_size(self.env, apart.iter().chain([theorem]), auxiliary);
                                             let host_size = crate::kernel::term_size(self.env, [decl], auxiliary);
-                                            let cost = ProofCost { making: Duration::from_secs_f64(statement.proof_seconds), kernel, size, host_size };
+                                            let cost = ProofCost { making: Duration::from_secs_f64(statement.proof_seconds), loading, kernel, size, host_size };
                                             (Origin::Own, time, None, Some(cost))
                                         }
                                         Outcome::Undecided(message) => (Origin::ProofFallback, time, Some(format!("the kernel has no verdict on the proof Shomei made: {}", crate::statements::first_line(&message))), None),

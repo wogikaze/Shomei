@@ -441,6 +441,22 @@ impl Checker {
         self.held.clear();
     }
 
+    /// Load what `decl` mentions of the environment, as checking it would.  What is not there, or cannot be loaded, is
+    /// for the check to report.
+    pub fn load(&mut self, view: &View, decl: &Decl) {
+        let (mut seen, mut names) = (FxHashSet::default(), Vec::new());
+        for e in decl.exprs() {
+            mentioned(&self.env, e, &mut seen, &mut names);
+        }
+        for name in names {
+            if !self.pending_names.contains(&name)
+                && let Some(unit) = self.unit_of(view, name)
+            {
+                let _ = self.ensure(view, unit);
+            }
+        }
+    }
+
     /// Check `decl` like [`Checker::check`] and keep nothing of it: the
     /// answer is all that remains (a candidate that may be one of many).
     pub fn check_dry(&mut self, view: &View, decl: &Decl) -> Outcome {

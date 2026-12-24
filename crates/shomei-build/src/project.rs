@@ -235,6 +235,8 @@ impl Status {
 pub struct ProofCost {
     /// The time the proof took to make.
     pub making: Duration,
+    /// Loading what the proof mentions of the libraries into the kernel, where nothing had before.
+    pub loading: Duration,
     /// The time the kernel took for it, with the declarations the proof made for itself.
     pub kernel: Duration,
     /// The number of distinct terms in it, with those declarations, and in the host's proof with its own.

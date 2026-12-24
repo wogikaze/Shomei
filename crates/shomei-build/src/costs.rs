@@ -29,6 +29,8 @@ pub const PROCEDURES: [(&str, &[&str]); 10] = [
 pub struct Cost {
     pub theorem: String,
     pub making: Duration,
+    /// Loading what the proof is the first to mention of the libraries, which `kernel` leaves out.
+    pub loading: Duration,
     pub kernel: Duration,
     pub size: usize,
     pub host_size: usize,
@@ -66,7 +68,7 @@ impl Costs {
         let at = |of: fn(&Cost) -> Duration, share| ms(quantile(self.theorems.iter().map(of).collect(), share));
         let (size, host) = self.sizes();
         format!(
-            "{} theorems; making: median {:.1} ms, p95 {:.1} ms, sum {:.2} s; kernel: median {:.2} ms, p95 {:.2} ms, sum {:.3} s ({:.1} % of making); terms: {size}, the host's {host} ({:.2})",
+            "{} theorems; making: median {:.1} ms, p95 {:.1} ms, sum {:.2} s; kernel: median {:.2} ms, p95 {:.2} ms, sum {:.3} s ({:.1} % of making), loading libraries {:.3} s; terms: {size}, the host's {host} ({:.2})",
             self.theorems.len(),
             at(|t| t.making, 0.5),
             at(|t| t.making, 0.95),
@@ -75,6 +77,7 @@ impl Costs {
             at(|t| t.kernel, 0.95),
             self.kernel().as_secs_f64(),
             100.0 * self.kernel().as_secs_f64() / self.making().as_secs_f64().max(1e-9),
+            self.theorems.iter().map(|t| t.loading).sum::<Duration>().as_secs_f64(),
             size as f64 / host.max(1) as f64,
         )
     }
@@ -115,7 +118,7 @@ pub fn by_procedure(workspace: &Workspace, targets: &[String], report: &ProjectR
             // A private theorem's name has `_private.MODULE.0.` before the one written.
             let written = decl.name.strip_prefix("_private.").and_then(|n| n.split_once(".0.")).map_or(decl.name.as_str(), |(_, n)| n);
             let Some(proof) = proofs.get(written) else { continue };
-            let cost = Cost { theorem: decl.name.clone(), making: cost.making, kernel: cost.kernel, size: cost.size, host_size: cost.host_size };
+            let cost = Cost { theorem: decl.name.clone(), making: cost.making, loading: cost.loading, kernel: cost.kernel, size: cost.size, host_size: cost.host_size };
             let words: Vec<&str> = proof.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | '\''))).filter(|w| !w.is_empty()).collect();
             let single = proof.trim().lines().count() == 1 && !proof.contains([';', '·']);
             let mut any = false;
