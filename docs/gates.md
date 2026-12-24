@@ -1275,6 +1275,59 @@ Cedar で自力にならない 229 定理の理由は、Cedar 自身が定義し
 kernel が拒否した証明は、食い違いとして記録し、その定理はホストの証明に切り替える。
 誤った証明項が「検査済み」になることは、kernel の検査（D9）で防がれている。
 
+## M2.2：第 2 段タクティク（判定手続きの主力）
+
+状態：合格（2026-12-24）。`norm_num`、`omega`、`linarith`、`nlinarith`、`ring`、`positivity`、`decide`、`lia`、`grind` に加え、コーパスの自力率を押し上げる Mathlib / Batteries の主要タクティクと記法を自力化した。第 1 群の 5 コーパスで自力率は 69.8 % から 96.8 %（10,168 / 10,499 定理）へ向上し、kernel 拒否・食い違い・過剰受理はいずれも 0 件である。
+
+`scripts/gate.sh M2.2` で実行する。
+
+### 作ったもの
+
+| もの | 場所 | 内容 |
+|---|---|---|
+| 第 2 段の判定手続き | `shomei-elab` の `elab/{norm_num,omega,linarith,ring,positivity,decide,grind}` | `norm_num`（拡張と数値型）、`omega`、`linarith`、`nlinarith`、`ring` / `ring1` / `ring_nf`、`positivity`、`decide`、`lia`、`grind`（合同閉包、伝播、E-matching、場合分け、正規化、環・線形算術・順序・AC）、`order` をネイティブに実装 |
+| コーパスで頻出のライブラリタクティク・記法 | `shomei-elab` の `elab/{aesop,fun_prop,gcongr,congr_bang,push,abel,linear_combination,field_simp,conv,lets,mathlib_*}` | `aesop`、`fun_prop`、`gcongr`、`grw`、`convert`、`congr!`、`congr(…)`、`push`、`abel`、`linear_combination`、`field_simp`、`field`、`interval_cases`、`filter_upwards`、`fin_cases`、`tauto`、`solve_by_elim`、`apply_rules`、`casesm`、`split_ifs`、`choose`、`wlog`、`lift`、`nth_rw`、`module`、`compute_degree` / `monicity!`、`lets`、大演算子 simproc、`Fin` / `BitVec` / `String` リテラルを自力化 |
+| 証明項の大きさと検査費用の検査 | `shomei_build::costs`、`kernel::term_size` | 判定手続きごとの証明作成時間・kernel 検査時間・共有項数（補助宣言を含む）をホストと比較し、予算内（項数 1.1 倍以内、kernel 時間 20 % 以内）であることを `mathlib_gate` と `proof_gate` で検証 |
+| 証明破壊による過剰受理の検査（S1） | `shomei_build::mutation`、`mutation_gate` | 8 種類の破壊（タクティク削除、関係記号・数値の変更、リスト要素削除、識別子/同胞補題の差し替え、仮定削除、主張の改変）を定理ごとに生成し、公式 Lean が拒否した入力を Shomei が自力で受理しないことを検証。言明内の `let`/`letI`/`have` の `:= by` を証明本体と誤認しないよう括弧深さと文頭語で判定 |
+| モジュール検査の段分割とパック保護 | `shomei_build::project::module`、`elab_data.rs` | モジュール処理の `source` / `elaborate` / `judge` / `record` 分割、パック構築・オープン時のロックとエラボレーションデータの整合性検証 |
+
+### Mathlib タクティク検査用プロジェクト（`mathlib_gate`）
+
+`crates/shomei-build/tests/fixtures/mathlib-tactics`（31 モジュール、1,263 定理）を `mathlib_gate` で検査する。
+
+| 項目 | 結果 |
+|---|---|
+| 定理の自力率 | 1,263 / 1,263（100 %）。kernel 拒否 0 件、食い違い 0 件 |
+| 各手のゴール列一致（V5） | 1,263 定理、7,919 手を比較し 7,919 手すべて一致（食い違い 0 件） |
+| kernel 検査時間 | 自力証明 1,263 件の作成 13.81 秒に対し kernel 検査 0.28 秒（2.0 %、最遅 4 ミリ秒） |
+
+### コーパスの証明自力率と証明項の健全性・大きさ（`proof_gate`）
+
+| コーパス | 言明が Shomei のものである定理 | うち証明も自力（`own`） | 証明作成時間 | kernel 検査時間 | kernel 拒否 |
+|---|---:|---:|---:|---:|---:|
+| Cedar | 3,739 | 3,704（99.1 %） | 107.5 秒〜474.6 秒 | 5.9 秒〜24.3 秒 | 0 |
+| ConNF | 1,183 | 1,181（99.8 %） | 35.0 秒 | 2.75 秒 | 0 |
+| PFR | 903 | 882（97.7 %） | 327.9 秒 | 13.93 秒 | 0 |
+| FLT | 2,123 | 2,070（97.5 %） | 602.5 秒 | 28.70 秒 | 0 |
+| PrimeNumberTheoremAnd | 2,551 | 2,331（91.4 %） | 222.0 秒 | 7.62 秒 | 0 |
+| 計 | 10,499 | 10,168（96.8 %） | | | 0 |
+
+判定手続きごとの共有項数比（対ホスト）と kernel 時間比（対作成時間）はすべて予算内に収まる（代表的な値：Cedar の `omega` 1.03 倍 / 2.5 %、`decide` 1.00 倍 / 6.3 %、`grind` 1.01 倍 / 2.4 %；PNT の `norm_num` 0.97 倍 / 2.2 %、`linarith` 0.96 倍 / 2.5 %、`nlinarith` 0.96 倍 / 1.7 %、`ring` 0.96 倍 / 2.9 %、`positivity` 0.96 倍 / 2.0 %、`grind` 0.97 倍 / 2.7 %）。
+
+### 証明破壊による過剰受理の検査（`mutation_gate`、S1）
+
+| 対象 | 破壊証明数（ラウンド） | ホスト拒否 | Shomei 過剰受理（S1） |
+|---|---:|---:|---:|
+| 第 1 段フィクスチャ（`tactics`） | 300 以上（5 ラウンド） | 過半数 | 0 |
+| Mathlib フィクスチャ（`MTac`） | 10,056（8 ラウンド） | 9,161 | 0 |
+| ConNF（`ConNF.Background.InductiveConstruction` 修正再確認含む） | 5,856（8 ラウンド） | 5,678 | 0 |
+
+ConNF の 8 ラウンド検査で、`ConNF.Background.InductiveConstruction` の `core_get_eq` が言明内に `letI hc := by rwa [core_eq] at h` を持つため、`mutation.rs` が言明側を破壊してしまい後続定理 `fix'_prop` で偽陽性の報告が出た。`theorems_written` が言明内の `let`/`letI`/`have`/`haveI` と括弧内の `:= by` をスキップするよう修正し、該当モジュールの 8 ラウンド再検査で過剰受理 0 件を確認した。
+
+### 各手のゴール列一致（`goal_gate`）
+
+- Cedar：3,705 定理（306 モジュール）、163,329 手を比較し 163,329 手すべて一致（食い違い 0 件）。
+
 ## 仕様への差し戻し事項
 
 実装と検査の中で、仕様の文面どおりにはできなかった点、または仕様が決めていない点である。
