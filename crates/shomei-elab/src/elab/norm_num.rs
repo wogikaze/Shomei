@@ -8,6 +8,8 @@
 
 mod big_ops;
 mod extensions;
+mod logs;
+mod mod_char;
 mod numbers;
 pub(super) mod result;
 

@@ -383,6 +383,10 @@ impl<C: Core> Elab<C> {
                 return err("no alternative of `first`");
             }
             "Lean.Parser.Tactic.Conv.pattern" => return self.conv_pattern(&stx.arg(1), &stx.arg(2), goals),
+            "Mathlib.Tactic.Conv.dischargeConv" => return self.conv_discharge(stx, goals),
+            // The suggestion it logs is no part of the proof.
+            "Mathlib.Tactic.convTry_this__" => return self.eval_conv(&stx.arg(1), goals),
+            "Mathlib.Tactic.Abel.abelNFConv" => return self.conv_abel_nf(stx, goals),
             "Mathlib.Tactic.RingNF.ringNFConv" => return self.conv_ring_nf(stx, goals),
             "Mathlib.Tactic.normNumConv" => {
                 // `elabNormNumConv`: `"norm_num" cfg only? args?`.
@@ -419,6 +423,36 @@ impl<C: Core> Elab<C> {
         }
         let msg = format!("Tactic `{}` has not been implemented", self.m.st_ref().names.display(k));
         self.with_ref(stx, |_| err(msg))
+    }
+
+    /// Mathlib's `discharge (=> tac)?`: the left side, a proposition, becomes `True` by a proof of it.
+    fn conv_discharge(&mut self, stx: &Syntax, goals: &mut Goals) -> R<()> {
+        let g = self.main_goal(goals)?;
+        self.enter_goal(g);
+        let (lhs, rhs) = self.conv_sides(g)?;
+        if !self.m.is_prop(lhs)? {
+            return err("target is not a proposition");
+        }
+        let E::MVar(rhs) = self.m.st_ref().get(rhs) else { return err("conv: invalid conv goal") };
+        let truth = self.mk_const_app("True", &[], &[]);
+        self.m.assign(rhs, truth);
+        let proof = self.m.new_mvar(lhs, MKind::Natural);
+        let whole = self.mk_const_app("eq_true", &[], &[lhs, proof]);
+        self.m.assign(g, whole);
+        let proof = self.mvar_id(proof);
+        let tac = stx.arg(1);
+        if tac.nargs() == 0 {
+            goals[0] = proof;
+            return Ok(());
+        }
+        let mut inner = vec![proof];
+        self.eval_tactic(&tac.arg(1), &mut inner)?;
+        self.prune(&mut inner);
+        if !inner.is_empty() {
+            return err("unsolved goals");
+        }
+        goals.remove(0);
+        Ok(())
     }
 
     /// `pattern (occs := …)? p`: the parts of the left side that `p` matches as the goals.

@@ -790,6 +790,8 @@ impl<C: Core> Elab<C> {
                     "Mathlib.Tactic.cases'" => self.tac_cases_names(stx, goals),
                     "Lean.Elab.Tactic.clearExceptTactic" => self.tac_clear_except(stx, goals),
                     "Lean.Elab.Tactic.inhabit" => self.tac_inhabit(stx, goals),
+                    "Tactic.ReduceModChar.reduce_mod_char" => self.tac_reduce_mod_char(stx, false, goals),
+                    "Tactic.ReduceModChar.reduce_mod_char!" => self.tac_reduce_mod_char(stx, true, goals),
                     "Mathlib.Tactic.Positivity.positivity" => self.tac_positivity(stx, goals),
                     // The suggestion it logs is no part of the proof.
                     "Mathlib.Tactic.tacticTry_this__" => self.eval_tactic(&stx.arg(1), goals),

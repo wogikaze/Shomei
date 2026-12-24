@@ -146,6 +146,15 @@ impl<C: Core> Elab<C> {
         if super::width_procs::is_width_proc(&shown) {
             return self.width_proc(&shown, ctx, e);
         }
+        if super::sint_procs::is_sint_proc(&shown) {
+            return self.sint_proc(&shown, e);
+        }
+        if shown.starts_with("Array.") {
+            return self.array_proc(&shown, e);
+        }
+        if let Some(step) = self.library_proc(&shown, ctx, e)? {
+            return Ok(step);
+        }
         if self.may_apply(h, e) {
             return Err(unsupported(format!("the simproc `{}`", self.simproc_name(h.name))));
         }
@@ -153,7 +162,8 @@ impl<C: Core> Elab<C> {
     }
 
     pub(crate) fn lean_meta_dsimproc(&mut self, h: &LeanSimproc, ctx: &mut SimpCtx, e: Expr) -> R<Step> {
-        if matches!(self.simproc_name(h.name).as_str(), "ExistsAndEq.existsAndEq" | "cancelIso") {
+        let shown = self.simproc_name(h.name);
+        if shown == "ExistsAndEq.existsAndEq" || self.library_proc_proves(&shown) {
             return Ok(Step::Continue(None));
         }
         self.lean_meta_simproc(h, ctx, e)
