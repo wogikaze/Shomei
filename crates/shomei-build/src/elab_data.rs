@@ -66,6 +66,41 @@ pub fn open(pack: &Path, info: &PackInfo) -> Result<Info> {
     Info::try_read(&dir, stamp).map_err(|e| HostError(format!("{}: the elaboration data is missing or of another pack: {e}", dir.display())))
 }
 
+/// The lock of the pack at `path`, a file beside it.
+fn lock_of(path: &Path, take: impl Fn(&std::fs::File) -> std::io::Result<()>) -> Result<std::fs::File> {
+    let lock = path.with_extension("lock");
+    let error = |e: std::io::Error| HostError(format!("{}: {e}", lock.display()));
+    if let Some(parent) = lock.parent() {
+        std::fs::create_dir_all(parent).map_err(error)?;
+    }
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock).map_err(error)?;
+    take(&file).map_err(error)?;
+    Ok(file)
+}
+
+/// `make`, with nobody else making or opening the pack at `path` and the data beside it.
+pub fn making<P>(path: &Path, make: impl FnOnce() -> Result<P>) -> Result<P> {
+    let _making = lock_of(path, std::fs::File::lock)?;
+    make()
+}
+
+/// What `find` opens of the pack at `path` and the data beside it, or else what `make` makes and opens.
+///
+/// The pack and its data are files of their own, written one after the other.  One process at a time makes them,
+/// and nobody opens them meanwhile, so that the data of one are not met beside the pack of another.  Who waited for
+/// another to make them looks again first.
+pub fn found_or_made<P>(path: &Path, find: impl Fn() -> Option<P>, make: impl FnOnce() -> Result<P>) -> Result<P> {
+    let reading = lock_of(path, std::fs::File::lock_shared)?;
+    if let Some(found) = find() {
+        return Ok(found);
+    }
+    drop(reading);
+    making(path, || match find() {
+        Some(found) => Ok(found),
+        None => make(),
+    })
+}
+
 /// Whether the data of the pack at `pack` is there, in the layout of this version, and is of this pack: a run that
 /// makes both can end between the two.
 pub fn is_present(pack: &Path, info: &PackInfo) -> bool {
@@ -78,4 +113,33 @@ pub fn is_present(pack: &Path, info: &PackInfo) -> bool {
         && read.is_ok()
         && stamp.is_some_and(|stamp| header[..8] == stamp.to_le_bytes())
         && header[8..] == shomei_elab::info::schema().to_le_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn a_pack_wanted_by_many_is_made_once() {
+        let dir = std::env::temp_dir().join(format!("shomei-pack-lock-{}", std::process::id()));
+        let path = dir.join("some.pack");
+        let made = AtomicUsize::new(0);
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let find = || std::fs::read_to_string(&path).ok().filter(|t| t == "whole");
+                    let got = super::found_or_made(&path, find, || {
+                        made.fetch_add(1, Ordering::Relaxed);
+                        std::fs::write(&path, "part").unwrap();
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        std::fs::write(&path, "whole").unwrap();
+                        Ok("whole".to_string())
+                    });
+                    assert_eq!(got.unwrap(), "whole");
+                });
+            }
+        });
+        assert_eq!(made.load(Ordering::Relaxed), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
