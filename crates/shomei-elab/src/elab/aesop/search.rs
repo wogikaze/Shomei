@@ -779,6 +779,11 @@ impl<C: Core> Elab<C> {
     #[allow(clippy::too_many_arguments)]
     fn add_rapp(&mut self, call: &Call, t: &mut Tree<C::Point>, parent: usize, rule: &Rule, safe: bool, prob: f64, app: Application<C::Point>) -> R<usize> {
         self.m.goto_point(&app.point);
+        // `addRappUnsafe`: an application to the root goal takes a child of the declaration's generator of names; one
+        // further down takes a child of its parent's, which no name comes from (restoring a state leaves the generator).
+        if t.clusters.first().is_some_and(|c| c.goals.contains(&parent)) {
+            self.aux_name_idx += 1;
+        }
         let r = t.rapps.len();
         let depth = t.goals[parent].depth + 1;
         let old = t.goals[parent].current();

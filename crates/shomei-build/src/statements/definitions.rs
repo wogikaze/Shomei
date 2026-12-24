@@ -208,6 +208,7 @@ impl Run<'_> {
             && let Ok(d) = &attempt.made
         {
             self.debug_definition(&name, d, &host, k);
+            eprintln!("[debug] {name}: on demand {:?}", on_demand.iter().map(|d| show(d.main_name())).collect::<Vec<_>>());
             eprintln!("[debug] {name}: {made:?}");
         }
         self.report.definitions.push(DefinitionRecord {

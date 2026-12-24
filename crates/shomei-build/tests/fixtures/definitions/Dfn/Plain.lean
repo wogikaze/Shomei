@@ -132,3 +132,9 @@ where
 theorem withWhere_eq (n : Nat) : withWhere n = n + n + 1 := rfl
 
 end Dfn
+
+namespace Dfn
+
+def choose3 (n : Nat) (h : 0 < n) : Nat := n - 1
+
+end Dfn

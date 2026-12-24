@@ -2854,7 +2854,7 @@ impl<C: Core> Elab<C> {
             "mkIff" => return self.mk_iff_attr(decl, inst),
             "induction_eliminator" | "cases_eliminator" => {
                 self.ensure_attr_no_args(&inst.arg(1))?;
-                return self.custom_eliminator_attr(decl, inst, name == "induction_eliminator");
+                return self.in_empty_lctx(|me| me.custom_eliminator_attr(decl, inst, name == "induction_eliminator"));
             }
             "partial_fixpoint_monotone" => return self.monotone_attr(decl, inst),
             "norm_cast" => return self.norm_cast_attr(decl, inst),

@@ -489,7 +489,11 @@ impl<C: Core> Elab<C> {
         if !matches!(k.kind, Kind::Induct { .. }) {
             return err("mk_iff only applies to inductive declarations");
         }
-        let f = self.iff_of_inductive(&k, false)?;
+        // An attribute's handler runs in an empty local context, whatever variables the section has.
+        let f = self.in_empty_lctx(|me| me.iff_of_inductive(&k, false))?;
+        if self.m.st_ref().ex.has_fvar(f.ty) || self.m.st_ref().ex.has_fvar(f.proof) {
+            return err("mk_iff: the theorem is not closed");
+        }
         self.add_handler_const(Const { name, lparams: k.lparams.clone(), ty: f.ty, kind: Kind::Thm { value: f.proof.into(), all: Block::Alone }, unsafe_: false })?;
         let reference = self.get_ref().clone();
         self.add_declaration_ranges(name, &reference, &at);

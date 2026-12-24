@@ -1244,6 +1244,25 @@ fn place(work: &ModuleWork, names: &mut Names) -> Result<Placement> {
         of_command.sort_unstable();
     }
     early_records.sort_unstable();
+    // The proof an `attribute [simp] f` command makes for its simp theorem (`f._simp_1`) is named under `f`, and is the
+    // `attribute` command's all the same: that of the first command with a record of it.
+    let mut proof_at: FxHashMap<NameId, usize> = FxHashMap::default();
+    for (k, of_command) in records_of.iter().enumerate() {
+        for &i in of_command {
+            if let Record::SimpThm { proof: Some(proof), .. } = &records[i] {
+                proof_at.entry(proof.id()).or_insert(k);
+            }
+        }
+    }
+    for k in 0..count {
+        for i in std::mem::take(&mut decls_of[k]) {
+            let name = module.elab_decls[i].main_name();
+            let aux = names.last_str(name.into()).is_some_and(|s| s.starts_with("_simp_"));
+            let to = proof_at.get(&name).copied().filter(|&at| aux && at > k).unwrap_or(k);
+            decls_of[to].push(i);
+        }
+        decls_of[k].sort_unstable();
+    }
     if std::env::var_os("SHOMEI_SHOW_UNPLACED").is_some() {
         for &i in early_decls.iter().take(12) {
             eprintln!("[unplaced] {}: {}", module.display, store.names.display(module.elab_decls[i].main_name()));

@@ -70,6 +70,13 @@ impl FileElab {
         if errors.is_empty() && consts.iter().any(|c| std::iter::once(c.ty).chain(c.value_if_ready()).any(|x| e.has_synthetic_sorry(x))) {
             errors.push("an error that was not logged: `sorry` stands in what was made".to_string());
         }
+        self.demanded = errors.is_empty().then(|| {
+            let asked: Vec<Name> = consts.iter().map(|c| c.name).collect();
+            asked.into_iter().filter(|&n| e.reserved_name(n).is_some() && e.contains_on_branch(n)).collect()
+        });
+        // Those of the commands before that it asked for: from here on they are the module's.
+        let (asked, unasked): (Vec<Name>, Vec<Name>) = std::mem::take(&mut self.unasked).into_iter().partition(|&n| e.contains_on_branch(n));
+        self.unasked = unasked;
         let shown = consts.iter().map(|c| (c.name, shown_form(&e.m, c.name))).collect();
         let decls = decls_of_consts(&mut e.m.st, &consts);
         let mut unsupported = crate::elab::lean_meta::take_unsupported();
@@ -81,6 +88,7 @@ impl FileElab {
             answers.keep_stored_by(answered);
         }
         e.restore_command_snapshot(&before);
+        asked.into_iter().for_each(|n| e.note_on_the_main_branch(n));
         let now = crate::core::Core::stash_xcache(&mut e.m);
         e.m.xcache = answers.outlive(now, e.m.env.len());
         crate::elab::lean_meta::set_syntax_view(None);

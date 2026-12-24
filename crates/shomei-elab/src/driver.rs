@@ -115,6 +115,11 @@ pub struct FileElab {
     /// What the whole file is elaborated under that is not supported (an option of the project that the engine
     /// has no setting for): said of every command.
     always: Vec<String>,
+    /// The constants made on demand (`f.eq_1`, `f.congr_simp`) that what is taken up next was found to make on the
+    /// module's own branch; none when nothing is known of it.
+    demanded: Option<Vec<Name>>,
+    /// Those taken up that no declaration has asked for yet.
+    unasked: Vec<Name>,
 }
 
 /// The elaboration data of the modules of the environment: `dir` holds what the host tool's `elab-meta` wrote
@@ -212,7 +217,7 @@ impl FileElab {
         e.file_lines = std::iter::once(0).chain(src.match_indices('\n').map(|(i, _)| i as u32 + 1)).collect();
         crate::elab::lean_meta::set_file_source(src.clone());
         crate::elab::lean_meta::begin_file_macros();
-        Ok(FileElab { e, src, always })
+        Ok(FileElab { e, src, always, demanded: Some(Vec::new()), unasked: Vec::new() })
     }
 
     /// Elaborate the theorem command `stx` for its statement, keeping nothing of it in the environment: the
@@ -350,6 +355,17 @@ impl FileElab {
         }
         e.adopt_matchers(&names);
         e.adopt_aux_lemmas(&names);
+        // A constant made on demand is taken up where it can stand, which is before what first asked for it: until a
+        // declaration asks, it counts as made on the branch of a proof only, and the one that asks makes it again
+        // (`realizeConst`), which takes an index of the names of its auxiliary declarations.
+        if let Some(here) = self.demanded.take() {
+            for &n in names.iter().filter(|n| !here.contains(n)) {
+                if e.reserved_name(n).is_some() {
+                    e.note_only_on_a_branch(n);
+                    self.unasked.push(n);
+                }
+            }
+        }
         let effects = e.take_effects();
         e.module_records.extend(effects.entries.into_records());
         e.leave_top_level_command();

@@ -197,7 +197,7 @@ impl<C: Core> Elab<C> {
 
     /// Lean's `Environment.contains n` (`skipRealize := true`): `n` is a constant of this branch, not one an earlier
     /// declaration's asynchronous proof realized only there (the command's frontend linters see those).
-    pub(in crate::elab) fn contains_on_branch(&self, n: Name) -> bool {
+    pub(crate) fn contains_on_branch(&self, n: Name) -> bool {
         if self.in_imported_realization && self.m.module_of(n).is_none() && !self.realization_local_consts.contains(&n) {
             return false;
         }
@@ -220,6 +220,15 @@ impl<C: Core> Elab<C> {
             if n != key { self.note_realized(n); }
         }
         self.note_realized(key);
+    }
+
+    /// The constant `n`, which the environment has, is realized on no branch a later declaration is on.
+    pub(crate) fn note_only_on_a_branch(&mut self, n: Name) {
+        self.async_realized.insert(n);
+    }
+
+    pub(crate) fn note_on_the_main_branch(&mut self, n: Name) {
+        self.async_realized.remove(&n);
     }
 
     /// `n` realized on the current branch.
@@ -323,7 +332,7 @@ impl<C: Core> Elab<C> {
         let original_view = private || self.async_proof || (fun_principle && !self.m.opts().elab_async && !self.exporting());
         if proof_local {
             Exported::Absent
-        } else if private && self.m.module_of(for_const).is_none() && self.m.contains_public(for_const) {
+        } else if self.m.st_ref().names.is_private(for_const) && self.m.module_of(for_const).is_none() && self.m.contains_public(for_const) {
             // A private owner of the module that is public was added under `backward.privateInPublic`, which its
             // realization context keeps (`enableRealizationsForConst`'s options): `addDeclCore` exports the
             // realization as is.
