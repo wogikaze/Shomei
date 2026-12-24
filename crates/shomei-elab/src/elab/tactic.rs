@@ -571,12 +571,7 @@ impl<C: Core> Elab<C> {
             if k != self.k.tactic_rewrite {
                 // `rw` is `rewrite` followed by `with_annotate_state rbrak (try (with_reducible rfl))`: the state
                 // after it is recorded at the closing bracket.
-                let rbrak = stx.arg(2).arg(2);
-                let annotate = self.m.n("Lean.Parser.Tactic.withAnnotateState");
-                self.with_tactic_info(&rbrak, annotate, goals, |me, gs| {
-                    let _ = me.backtracking(gs, |me, gs| me.with_transparency(T::Reducible, |me| me.tac_rfl(gs)))?;
-                    Ok(())
-                })?;
+                self.annotated_rfl(&stx.arg(2).arg(2), goals)?;
             }
             return Ok(());
         }
@@ -1167,7 +1162,7 @@ impl<C: Core> Elab<C> {
         self.mvars_no_delayed(e)
     }
     /// Lean's `getMVarsNoDelayed`.
-    fn mvars_no_delayed(&mut self, e: Expr) -> Vec<u32> {
+    pub(super) fn mvars_no_delayed(&mut self, e: Expr) -> Vec<u32> {
         self.m.get_mvars(e).into_iter().filter(|&m| self.m.delayed(m).is_none()).collect()
     }
 
@@ -1703,7 +1698,7 @@ impl<C: Core> Elab<C> {
 
     /// Lean's `appendParentTag`: a single new goal takes the goal's tag; with several, each unassigned one that is
     /// not an instance has its own tag appended to the goal's, unless that is anonymous.
-    fn append_parent_tag(&mut self, g: u32, ms: &[Expr], bis: &[BI]) {
+    pub(super) fn append_parent_tag(&mut self, g: u32, ms: &[Expr], bis: &[BI]) {
         let parent = self.m.mdecl(g).user_name;
         if ms.len() == 1 {
             let m = self.mvar_id(ms[0]);
@@ -1726,7 +1721,7 @@ impl<C: Core> Elab<C> {
 
     /// `synthAppInstances`: retry failures when a later instance can determine their inputs
     /// through its output parameters.
-    fn synth_app_instances(&mut self, ms: &[Expr], bis: &[BI], synth_assigned: bool, allow_failures: bool, assignment_error: impl Fn(&mut Self) -> Ex) -> R<()> {
+    pub(super) fn synth_app_instances(&mut self, ms: &[Expr], bis: &[BI], synth_assigned: bool, allow_failures: bool, assignment_error: impl Fn(&mut Self) -> Ex) -> R<()> {
         let mut todo: Vec<Expr> = ms.iter().zip(bis).filter_map(|(&mv, &bi)| {
             (bi == BI::Inst && (synth_assigned || !self.m.is_assigned(self.mvar_id(mv)))).then_some(mv)
         }).collect();
@@ -2465,6 +2460,15 @@ impl<C: Core> Elab<C> {
     /// `closeUsingOrAdmit (evalTactic seq)`.
     fn tac_focus(&mut self, seq: &Syntax, goals: &mut Goals) -> R<()> {
         self.close_using_or_admit(goals, |me, gs| me.eval_tactic(seq, gs))
+    }
+
+    /// `with_annotate_state token (try (with_reducible rfl))`.
+    pub(super) fn annotated_rfl(&mut self, token: &Syntax, goals: &mut Goals) -> R<()> {
+        let annotate = self.m.n("Lean.Parser.Tactic.withAnnotateState");
+        self.with_tactic_info(token, annotate, goals, |me, gs| {
+            let _ = me.backtracking(gs, |me, gs| me.with_transparency(T::Reducible, |me| me.tac_rfl(gs)))?;
+            Ok(())
+        })
     }
 
     /// `rewrite [rules] (at loc)?`: each rule in turn, at each location (Lean's `withRWRulesSeq`

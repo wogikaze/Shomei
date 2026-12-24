@@ -3,6 +3,7 @@
 //! steps, the order of the monomials and the applications of Mathlib's lemmas are those of Mathlib's code; a proof
 //! that is not right does not get past the kernel.
 
+mod compare;
 pub(in crate::elab) mod nf;
 
 use super::Elab;

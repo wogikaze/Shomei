@@ -92,6 +92,12 @@ impl Meta {
         }
     }
 
+    /// Whether `e` and `p` have the same head and number of arguments, as `kabstract` compares them.
+    pub fn same_head_index(&mut self, e: Expr, p: Expr) -> bool {
+        let head = self.head_index(p);
+        self.head_matches(e, head) && self.head_num_args(e) == self.head_num_args(p)
+    }
+
     pub fn kabstract(&mut self, e: Expr, p: Expr, occs: &Occurrences) -> R<Expr> {
         let e = self.instantiate_mvars(e);
         if *occs == Occurrences::All && let E::FVar(x) = self.st.get(p) {

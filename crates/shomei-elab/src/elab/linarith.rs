@@ -25,14 +25,14 @@ const NS: &str = "Mathlib.Tactic.Linarith";
 
 /// `Mathlib.Ineq`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Ineq {
+pub(super) enum Ineq {
     Eq,
     Le,
     Lt,
 }
 
 /// A comparison: the relation, the type and the two sides.
-type Comparison = (Ineq, Expr, Expr, Expr);
+pub(super) type Comparison = (Ineq, Expr, Expr, Expr);
 
 /// `Monom`: the exponent of each atom, by atom.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -147,7 +147,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `Expr.ineq?`.
-    fn ineq(&mut self, e: Expr) -> R<Option<Comparison>> {
+    pub(super) fn ineq(&mut self, e: Expr) -> R<Option<Comparison>> {
         let e = self.m.instantiate_mvars(e);
         let e = self.m.whnf_r(e)?;
         let st = self.m.st_ref();
@@ -726,7 +726,7 @@ impl<C: Core> Elab<C> {
     // `Verification.lean`.
 
     /// `Expr.ofNat`.
-    fn numeral_at(&mut self, ty: Expr, n: &BigInt) -> R<Expr> {
+    pub(super) fn numeral_at(&mut self, ty: Expr, n: &BigInt) -> R<Expr> {
         let lit = self.m.mk_nat_big(n.magnitude().clone());
         let of_nat = self.m.k().of_nat;
         self.mk_app_opt_m(of_nat, &[Some(ty), Some(lit), None])

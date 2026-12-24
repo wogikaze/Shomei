@@ -302,6 +302,8 @@ pub(super) enum ToolStep {
     Push(super::push::PushStep),
     /// `field_simp`'s step in place of simp's steps before the parts.
     Field(std::rc::Rc<super::field_simp::FieldStep>),
+    /// `abel_nf`'s evaluation, likewise.
+    Abel(std::rc::Rc<super::abel::AbelStep>),
 }
 
 /// What `simp` rewrites with, and its state during one call.
@@ -1001,6 +1003,10 @@ impl<C: Core> Elab<C> {
                 let step = step.clone();
                 self.field_step(ctx, &step, e)
             }
+            ToolStep::Abel(step) => {
+                let step = step.clone();
+                self.abel_step(ctx, &step, e)
+            }
             &ToolStep::Push(step) => self.push_step(ctx, step, e),
             ToolStep::NormNum(false) => self.try_norm_num(ctx, e),
             // `andThen`.
@@ -1243,7 +1249,7 @@ impl<C: Core> Elab<C> {
     pub(crate) fn simp_post(&mut self, ctx: &mut SimpCtx, e: Expr) -> R<Step> {
         match &ctx.tool {
             ToolStep::Push(_) => Ok(Step::Continue(None)),
-            ToolStep::None | ToolStep::Ring(_) | ToolStep::Field(_) => self.simp_post_core(ctx, e),
+            ToolStep::None | ToolStep::Ring(_) | ToolStep::Field(_) | ToolStep::Abel(_) => self.simp_post_core(ctx, e),
             ToolStep::NormNum(false) => self.try_norm_num(ctx, e),
             // `andThen`.
             ToolStep::NormNum(true) => match self.simp_post_core(ctx, e)? {

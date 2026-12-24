@@ -1,4 +1,6 @@
 //! Mathlib's `gcongr`, `gconvert` and `rel` (`Mathlib/Tactic/GCongr/Core.lean`).
+pub(super) mod grewrite;
+
 use super::Elab;
 use super::Postpone;
 use super::lean_meta::unsupported;
@@ -36,13 +38,15 @@ struct Lemma {
     prio: u32,
     varying: u32,
     main: Vec<MainHyp>,
+    /// Whether `grw` uses it.
+    for_grw: bool,
 }
 
 impl Lemma {
     fn of_entry(entry: &crate::info::LibEntry) -> Lemma {
         let mut nums = entry.nums.iter().map(|&n| n as usize);
         let mut next = || nums.next().unwrap_or(0);
-        let (hyps, prio, varying, _for_grw) = (next(), next() as u32, next() as u32, next());
+        let (hyps, prio, varying, for_grw) = (next(), next() as u32, next() as u32, next() == 1);
         let nkeys = next();
         let keys = (0..nkeys).map(|i| (entry.names[2 * i], entry.names[2 * i + 1], next())).collect();
         let n = next();
@@ -52,7 +56,7 @@ impl Lemma {
                 MainHyp { lhs, rhs, hyp, contra, places: (0..m).map(|_| next().checked_sub(1)).collect() }
             })
             .collect();
-        Lemma { name: entry.name, keys, hyps, prio, varying, main }
+        Lemma { name: entry.name, keys, hyps, prio, varying, main, for_grw }
     }
 
     /// `GCongrLemma.prioLE`.
@@ -67,6 +71,8 @@ struct Run {
     patterns: VecDeque<Syntax>,
     /// The terms `rel` was given, or the hypotheses when there are none.
     terms: Option<Vec<Expr>>,
+    /// Whether a main goal that is not closed is a failure.
+    must_close: bool,
 }
 
 impl<C: Core> Elab<C> {
@@ -266,7 +272,8 @@ impl<C: Core> Elab<C> {
         };
         let r = self.gcongr_forward(&hs, g);
         self.enter_goal(g);
-        r
+        let closed = r?;
+        if run.must_close && !closed { err("`grewrite`: could not discharge a goal") } else { Ok(closed) }
     }
 
     /// `dischargeSide`: `gcongr_discharger` on the goal, which is left when that does not close it.
@@ -443,16 +450,7 @@ impl<C: Core> Elab<C> {
         }
         let mut lemmas = self.gcongr_lemmas(name, lh, rh, ln);
         if name == implies && ln >= 2 {
-            let main = |lhs, rhs, hyp, contra| MainHyp { lhs, rhs, hyp, contra, places: Vec::new() };
-            let lemma = self.m.n("Mathlib.Tactic.GCongr.rel_imp_rel");
-            lemmas.push(Lemma {
-                name: lemma,
-                keys: Vec::new(),
-                hyps: 9,
-                prio: 0,
-                varying: 0,
-                main: vec![main(5, 3, 7, true), main(4, 6, 8, false)],
-            });
+            lemmas.extend(self.rel_imp_rel(ln));
         }
         for lemma in &lemmas {
             let patterns = run.patterns.clone();
@@ -471,6 +469,14 @@ impl<C: Core> Elab<C> {
             return Ok(true);
         }
         self.gcongr_stuck(run, g, side, "gcongr: no `@[gcongr]` lemma applies")
+    }
+
+    /// `relImpRelLemma`.
+    fn rel_imp_rel(&mut self, arity: usize) -> Option<Lemma> {
+        let main = |lhs, rhs, hyp, contra| MainHyp { lhs, rhs, hyp, contra, places: Vec::new() };
+        let name = self.m.n("Mathlib.Tactic.GCongr.rel_imp_rel");
+        let main = vec![main(5, 3, 7, true), main(4, 6, 8, false)];
+        (arity >= 2).then(|| Lemma { name, keys: Vec::new(), hyps: 9, prio: 0, varying: 0, main, for_grw: true })
     }
 
     /// The goal is left when there is no pattern; with one, that is a failure.
@@ -494,7 +500,7 @@ impl<C: Core> Elab<C> {
 
     /// `runGCongr`.
     fn run_gcongr(&mut self, g: u32, template: Option<&Syntax>, patterns: &[Syntax]) -> R<Run> {
-        let mut run = Run { goals: Vec::new(), patterns: patterns.iter().cloned().collect(), terms: None };
+        let mut run = Run { goals: Vec::new(), patterns: patterns.iter().cloned().collect(), terms: None, must_close: false };
         let ty = self.at_transparency(T::Reducible, |me| me.target_r(g))?;
         let Some((_, lhs, _)) = self.relation_of(ty) else { return err("gcongr failed, not a relation") };
         let progress = match template {
@@ -589,7 +595,7 @@ impl<C: Core> Elab<C> {
         if !self.m.is_def_eq(lt, rt)? {
             return err("rel failed, goal not a relation");
         }
-        let mut run = Run { goals: Vec::new(), patterns: VecDeque::new(), terms: Some(terms) };
+        let mut run = Run { goals: Vec::new(), patterns: VecDeque::new(), terms: Some(terms), must_close: false };
         self.gcongr_go(&mut run, g, None, 1_000_000)?;
         if !run.goals.is_empty() {
             return err("rel failed, cannot prove goal by 'substituting' the listed relationships.");

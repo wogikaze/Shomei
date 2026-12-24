@@ -89,6 +89,19 @@ impl<C: Core> Elab<C> {
         Ok(found)
     }
 
+    /// `bestResult`: whether `e` is positive, or only not negative, with the proof.
+    pub(super) fn best_sign(&mut self, e: Expr) -> R<(bool, Expr)> {
+        let mut run = Run::default();
+        let pt = self.sign_place(&mut run, e)?;
+        let found = self.caught(|me| me.sign_core(&mut run, &pt, e))?;
+        match (found, run.passed) {
+            (Some(Sign::Pos(p)), _) => Ok((true, p)),
+            (_, Some(name)) => Err(unsupported(format!("the positivity extension `{name}`"))),
+            (Some(Sign::Nonneg(p)), None) => Ok((false, p)),
+            _ => err("could not establish the nonnegativity"),
+        }
+    }
+
     /// `solve`.
     fn positivity_solve(&mut self, run: &mut Run, target: Expr) -> R<Expr> {
         let (head, a) = self.head_name_args(target);

@@ -448,6 +448,10 @@ pub trait Core: 'static {
     fn new_mvar_named(&mut self, ty: Expr, kind: MKind, name: Name) -> Expr;
     fn set_mvar_kind(&mut self, m: u32, kind: MKind);
     fn set_mvar_user_name(&mut self, m: u32, name: Name);
+    /// Declare `m` anew with the local context `c`.
+    fn set_mvar_lctx(&mut self, m: u32, c: Ctx);
+    /// Whether `e` and `p` have the same `HeadIndex` and the same number of arguments.
+    fn same_head(&mut self, e: Expr, p: Expr) -> bool;
     fn find_user_mvar(&self, name: Name) -> Option<u32>;
     fn synthetic_hole(&mut self, name: Name, expected: Option<Expr>) -> R<Expr>;
     fn new_type_mvar(&mut self) -> Expr;
@@ -1670,6 +1674,13 @@ impl Core for Meta {
     fn set_mvar_kind(&mut self, m: u32, kind: MKind) { self.set_kind(m, kind); }
     fn set_mvar_user_name(&mut self, m: u32, name: Name) {
         Meta::set_mvar_user_name(self, m, name)
+    }
+    fn set_mvar_lctx(&mut self, m: u32, c: Ctx) {
+        let d = self.mdecl(m).clone();
+        self.redeclare_mvar(m, d.ty, c, d.kind, d.depth, d.user_name);
+    }
+    fn same_head(&mut self, e: Expr, p: Expr) -> bool {
+        Meta::same_head_index(self, e, p)
     }
     fn find_user_mvar(&self, name: Name) -> Option<u32> {
         Meta::find_user_mvar(self, name)

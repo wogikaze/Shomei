@@ -1,6 +1,7 @@
 //! The operations of leap-elab's boundary to Lean code that have a native meaning: messages, macro expansion by
 //! template macros, the options of equations.  Ported from the paths leap-elab takes without a Lean runtime.
 use super::*;
+use crate::elab::gcongr::grewrite::Form;
 use crate::elab::log::{Message, MessageLog, Severity};
 use crate::front::macros::MacroDef;
 use crate::meta::{Postponed, PostponedOrigin, R};
@@ -669,6 +670,9 @@ impl<C: Core> Elab<C> {
                     "Mathlib.Tactic.Ring.ring1" => self.tac_ring1(stx.arg(1).nargs() > 0, goals),
                     "Mathlib.Tactic.RingNF.ringNF" => self.tac_ring_nf(stx, goals),
                     "Mathlib.Tactic.RingNF.ring1NF" => self.tac_ring1_nf(stx, goals),
+                    "Mathlib.Tactic.Abel.abel1" => self.tac_abel1(stx, goals),
+                    "Mathlib.Tactic.Abel.abelNF" => self.tac_abel_nf(stx, goals),
+                    "Mathlib.Tactic.LinearCombination.linearCombination" => self.tac_linear_combination(stx, goals),
                     "Mathlib.Tactic.FieldSimp.fieldSimp" => self.tac_field_simp(stx, goals),
                     "Mathlib.Tactic.FieldSimp.field" => self.tac_field(stx, goals),
                     "Lean.Parser.Tactic.failIfSuccess" => self.tac_fail_if_success(stx, goals),
@@ -702,6 +706,7 @@ impl<C: Core> Elab<C> {
                     "Mathlib.Tactic.filterUpwards" => self.tac_filter_upwards(stx, goals),
                     "Mathlib.Tactic.intervalCases" => self.tac_interval_cases(stx, goals),
                     "Mathlib.Tactic.GCongr.gcongr" => self.tac_gcongr(stx, goals),
+                    "Mathlib.Tactic.GRewrite.grewriteSeq" => self.tac_grewrite(stx, Form::Plain, false, goals),
                     "Mathlib.Tactic.GCongr.gconvert" => self.tac_gconvert(stx, goals),
                     "Mathlib.Tactic.GCongr.tacticRel[_]" => self.tac_rel(stx, goals),
                     "Mathlib.Tactic.useSyntax" => self.tac_use(stx, false, goals),
@@ -756,6 +761,11 @@ impl<C: Core> Elab<C> {
                 "Lean.Elab.Tactic.Ext.tacticExt1___" => self.tac_ext1(stx, goals)?,
                 "Batteries.Tactic.congrConfigWith" => self.tac_congr_with(stx, goals)?,
                 "Mathlib.Tactic.tacticNth_rw_____" => self.tac_nth_rewrite(stx, true, goals)?,
+                "Mathlib.Tactic.GRewrite.grwSeq" => self.tac_grewrite(stx, Form::Plain, true, goals)?,
+                "Mathlib.Tactic.GRewrite.applyRwSeq" => self.tac_grewrite(stx, Form::Apply, true, goals)?,
+                "Mathlib.Tactic.GRewrite.tacticApply_rewrite___" => self.tac_grewrite(stx, Form::Apply, false, goals)?,
+                "Mathlib.Tactic.GRewrite.tacticNth_grw_____" => self.tac_grewrite(stx, Form::Nth, true, goals)?,
+                "Mathlib.Tactic.GRewrite.tacticNth_grewrite_____" => self.tac_grewrite(stx, Form::Nth, false, goals)?,
                 "Mathlib.Tactic.tacticNth_rewrite_____" => self.tac_nth_rewrite(stx, false, goals)?,
                 "Mathlib.Tactic.ByCases.byCases!" => self.tac_by_cases_push(stx, goals)?,
                 "Mathlib.Tactic.ByContra.byContra!" => self.tac_by_contra_push(stx, goals)?,

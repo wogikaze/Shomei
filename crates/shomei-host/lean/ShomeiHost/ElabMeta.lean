@@ -509,7 +509,149 @@ structure GeneralTheorem where
   keys : List NonScalar
   priority : Nat
 
-/-- The entries module `i` adds to the extensions of `symm` and of Mathlib's `push`, `pull`, `gcongr` and `fun_prop`.
+/-! `aesop`'s rules, declared here as Aesop declares them (`Aesop/RuleSet/Member.lean` and what it uses); a field that
+is not read is a `NonScalar`. -/
+
+namespace AesopRule
+
+inductive Phase | norm | safe | «unsafe»
+inductive ScopeName | global | «local»
+inductive Builder | apply | cases | constructors | destruct | forward | simp | tactic | unfold
+
+structure RuleName where
+  name : Name
+  builder : Builder
+  phase : Phase
+  scope : ScopeName
+  hash : UInt64
+
+inductive Indexing where
+  | unindexed
+  | target (keys : Array Meta.DiscrTree.Key)
+  | hyps (keys : Array Meta.DiscrTree.Key)
+  | or (imodes : Array Indexing)
+
+inductive Term where
+  | const (decl : Name)
+  | term (term : Syntax)
+
+inductive CasesTarget where
+  | decl (decl : Name)
+  | patterns (patterns : Array NonScalar)
+
+inductive Tac where
+  | apply (term : Term) (md : Meta.TransparencyMode)
+  | constructors (names : Array Name) (md : Meta.TransparencyMode)
+  | forward (term : Term) (immediate : Array Nat) (isDestruct : Bool)
+  | cases (target : CasesTarget) (md : Meta.TransparencyMode) (isRecursiveType : Bool) (ctorNames : Array NonScalar)
+  | tacticM (decl : Name)
+  | ruleTac (decl : Name)
+  | tacGen (decl : Name)
+  | singleRuleTac (decl : Name)
+  | tacticStx (stx : Syntax)
+  | preprocess
+  | forwardMatches (ms : Array NonScalar)
+
+structure Rule (α : Type) where
+  name : RuleName
+  indexingMode : Indexing
+  pattern? : Option NonScalar
+  extra : α
+  tac : Tac
+
+structure NormInfo where
+  penalty : Int
+
+inductive Safety | safe | almostSafe
+
+structure SafeInfo where
+  penalty : Int
+  safety : Safety
+
+structure Percent where
+  toFloat : Float
+
+structure UnsafeInfo where
+  successProbability : Percent
+
+structure Unfold where
+  decl : Name
+  unfoldThm? : Option Name
+
+inductive Member where
+  | normRule (r : Rule NormInfo)
+  | unsafeRule (r : Rule UnsafeInfo)
+  | safeRule (r : Rule SafeInfo)
+  | unfoldRule (r : Unfold)
+  | normForwardRule (r₁ : NonScalar) (r₂ : Rule NormInfo)
+  | unsafeForwardRule (r₁ : NonScalar) (r₂ : Rule UnsafeInfo)
+  | safeForwardRule (r₁ : NonScalar) (r₂ : Rule SafeInfo)
+
+/-- `Aesop.DeclaredRuleSets`, of which the names are read. -/
+structure Declared where
+  ruleSets : Std.HashMap Name NonScalar
+  defaultRuleSets : Std.HashSet Name
+
+/-- The rule sets declared where this program runs: what `Aesop.declaredRuleSetsRef` holds, if Aesop is imported. -/
+unsafe def declaredImpl (env : Environment) : IO (Array Name) := do
+  let ref := `Aesop.declaredRuleSetsRef
+  unless env.contains ref do return #[]
+  let r ← IO.ofExcept (env.evalConst (IO.Ref Declared) {} ref)
+  return (← r.get).ruleSets.keysArray.qsort Name.lt
+
+@[implemented_by declaredImpl]
+opaque declared (env : Environment) : IO (Array Name)
+
+partial def keysOf : Indexing → Array String
+  | .unindexed => #["@unindexed"]
+  | .target keys => #["@target"] ++ keys.map keyToString
+  | .hyps keys => #["@hyp"] ++ keys.map keyToString
+  | .or modes => modes.flatMap keysOf
+
+/-- An integer as a natural number: the even ones are the non-negative ones. -/
+def ofInt (i : Int) : Nat := if i ≥ 0 then 2 * i.toNat else 2 * (-i).toNat - 1
+
+def transparency : Meta.TransparencyMode → Nat
+  | .all => 0
+  | .default => 1
+  | .reducible => 2
+  | .instances => 3
+  | _ => 4
+
+/-- The tactic of a rule: names and numbers, of which the first is its kind. -/
+def ofTac : Tac → Array Name × Array Nat
+  | .apply (.const n) md => (#[n], #[0, transparency md])
+  | .constructors ns md => (ns, #[1, transparency md])
+  | .forward (.const n) immediate destruct => (#[n], #[2, destruct.toNat] ++ immediate)
+  | .cases (.decl n) md isRec _ => (#[n], #[3, transparency md, isRec.toNat])
+  | .tacticM n => (#[n], #[4])
+  | .ruleTac n => (#[n], #[5])
+  | .tacGen n => (#[n], #[6])
+  | .singleRuleTac n => (#[n], #[7])
+  | .tacticStx stx => (#[.str .anonymous (stx.reprint.getD "").trimAscii.toString], #[8])
+  | _ => (#[], #[9])
+
+/-- What is recorded of a rule: the numbers are its phase, its builder, its priority, whether it is almost safe,
+whether it has a pattern, and those of its tactic. -/
+def ofRule {α : Type} (phase : Nat) (r : Rule α) (prio : Nat) (almost : Bool) :
+    Name × Array Name × Array Nat × Array String :=
+  let (names, nums) := ofTac r.tac
+  let builder := match r.name.builder with
+    | .apply => 0 | .cases => 1 | .constructors => 2 | .destruct => 3
+    | .forward => 4 | .simp => 5 | .tactic => 6 | .unfold => 7
+  (r.name.name, names, #[phase, builder, prio, almost.toNat, r.pattern?.isSome.toNat] ++ nums, keysOf r.indexingMode)
+
+def ofMember : Member → Name × Array Name × Array Nat × Array String
+  | .normRule r | .normForwardRule _ r => ofRule 0 r (ofInt r.extra.penalty) false
+  | .safeRule r | .safeForwardRule _ r => ofRule 1 r (ofInt r.extra.penalty) (r.extra.safety matches .almostSafe)
+  | .unsafeRule r | .unsafeForwardRule _ r =>
+    ofRule 2 r (r.extra.successProbability.toFloat * 100).round.toUInt32.toNat false
+  | .unfoldRule r => (r.decl, r.unfoldThm?.toArray, #[3], #[])
+
+end AesopRule
+
+/-- The entries module `i` adds to the extensions of `symm`, of Mathlib's `push`, `pull`, `gcongr` and `fun_prop`, and to
+the rule sets of `aesop`.
 What the names and numbers of a record are is written in `shomei-elab` where they are read. -/
 def emitLibraryEntries (o : MetaOut) (env : Environment) (i : ModuleIdx) : IO Unit := do
   let emit (set decl : Name) (names : Array Name) (nums : Array Nat) (keys : Array Meta.DiscrTree.Key) (scope : Json) :=
@@ -568,6 +710,12 @@ def emitLibraryEntries (o : MetaOut) (env : Environment) (i : ModuleIdx) : IO Un
     for e in entriesAt (ScopedEnvExtension.Entry GeneralTheorem) env i ext do
       let (scope, t) := scopeOf e
       emit ext t.thmName #[t.funPropName] #[t.priority] #[] scope
+  for set in ← AesopRule.declared env do
+    for e in entriesAt (ScopedEnvExtension.Entry AesopRule.Member) env i set do
+      let (scope, m) := scopeOf e
+      let (n, names, nums, keys) := AesopRule.ofMember m
+      o.emit [("entry", nameToJson n), ("set", nameToJson (`Aesop.ruleSet ++ set)), ("names", Json.arr (names.map nameToJson)),
+        ("nums", toJson nums), ("keys", toJson keys), ("scope", scope)]
 
 /--
 Writes the elaboration data of the environment `env` to `dir`: `head.jsonl`,

@@ -270,6 +270,18 @@ impl<C: Core> Elab<C> {
 
     /// The configuration of `rw` and its kin (Lean's `elabRewriteConfig`).
     pub(in crate::elab) fn native_rw_config(&mut self, stx: &Stx) -> R<super::tactic::RewriteConfig> {
+        let mut cfg = super::tactic::RewriteConfig::default();
+        for item in self.config_items(stx, "rw")? {
+            match item {
+                Some((field, value)) => Self::rw_setting(&mut cfg, &field, &value)?,
+                None => cfg = super::tactic::RewriteConfig::default(),
+            }
+        }
+        Ok(cfg)
+    }
+
+    /// One setting of `Rewrite.Config`.
+    pub(in crate::elab) fn rw_setting(cfg: &mut super::tactic::RewriteConfig, field: &str, value: &CfgVal) -> R<()> {
         use crate::meta::{Transparency as T, kabstract::Occurrences};
         let refuse = || unsupported("a setting of `rw` that is not read here");
         let indices = |values: &[CfgVal]| -> Option<Vec<u64>> {
@@ -281,38 +293,31 @@ impl<C: Core> Elab<C> {
                 })
                 .collect()
         };
-        let mut cfg = super::tactic::RewriteConfig::default();
-        for item in self.config_items(stx, "rw")? {
-            let Some((field, value)) = item else {
-                cfg = super::tactic::RewriteConfig::default();
-                continue;
-            };
-            match (field.as_str(), &value) {
-                ("offsetCnstrs", CfgVal::Bool(b)) => cfg.offset_constraints = *b,
-                ("transparency", CfgVal::Ctor(mode, arguments)) if arguments.is_empty() => {
-                    cfg.transparency = match mode.as_str() {
-                        "all" => T::All,
-                        "default" => T::Default,
-                        "reducible" => T::Reducible,
-                        "instances" => T::Instances,
-                        _ => return Err(refuse()),
-                    }
+        match (field, value) {
+            ("offsetCnstrs", CfgVal::Bool(b)) => cfg.offset_constraints = *b,
+            ("transparency", CfgVal::Ctor(mode, arguments)) if arguments.is_empty() => {
+                cfg.transparency = match mode.as_str() {
+                    "all" => T::All,
+                    "default" => T::Default,
+                    "reducible" => T::Reducible,
+                    "instances" => T::Instances,
+                    _ => return Err(refuse()),
                 }
-                ("occs", CfgVal::Ctor(which, arguments)) => {
-                    cfg.occurrences = match (which.as_str(), arguments.as_slice()) {
-                        ("all", []) => Occurrences::All,
-                        ("pos", [CfgVal::List(list)]) => Occurrences::Pos(indices(list).ok_or_else(refuse)?),
-                        ("neg", [CfgVal::List(list)]) => Occurrences::Neg(indices(list).ok_or_else(refuse)?),
-                        _ => return Err(refuse()),
-                    }
-                }
-                // A list is the occurrences to rewrite (`Coe (List Nat) Occurrences`).
-                ("occs", CfgVal::List(list)) => cfg.occurrences = Occurrences::Pos(indices(list).ok_or_else(refuse)?),
-                // How the new goals are ordered is the default's, or not read here.
-                ("newGoals", CfgVal::Ctor(order, arguments)) if arguments.is_empty() && order == "nonDependentFirst" => {}
-                _ => return Err(refuse()),
             }
+            ("occs", CfgVal::Ctor(which, arguments)) => {
+                cfg.occurrences = match (which.as_str(), arguments.as_slice()) {
+                    ("all", []) => Occurrences::All,
+                    ("pos", [CfgVal::List(list)]) => Occurrences::Pos(indices(list).ok_or_else(refuse)?),
+                    ("neg", [CfgVal::List(list)]) => Occurrences::Neg(indices(list).ok_or_else(refuse)?),
+                    _ => return Err(refuse()),
+                }
+            }
+            // A list is the occurrences to rewrite (`Coe (List Nat) Occurrences`).
+            ("occs", CfgVal::List(list)) => cfg.occurrences = Occurrences::Pos(indices(list).ok_or_else(refuse)?),
+            // How the new goals are ordered is the default's, or not read here.
+            ("newGoals", CfgVal::Ctor(order, arguments)) if arguments.is_empty() && order == "nonDependentFirst" => {}
+            _ => return Err(refuse()),
         }
-        Ok(cfg)
+        Ok(())
     }
 }

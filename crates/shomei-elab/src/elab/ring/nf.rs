@@ -29,8 +29,8 @@ pub(in crate::elab) struct RingStep {
 }
 
 impl<C: Core> Elab<C> {
-    /// The contexts of `RecurseM.run` and `cleanup`.
-    fn nf_config(&mut self, zeta_delta: bool) -> R<NfConfig> {
+    /// The context of `RecurseM.run`, for the traversal.
+    pub(in crate::elab) fn recurse_context(&mut self, zeta_delta: bool) -> R<SimpCtx> {
         let prio = 1000;
         let mut main = SimpCtx::new(Vec::new(), SimpCfg { zeta_delta, single_pass: true, ..SimpCfg::default() });
         main.only_base = true;
@@ -40,6 +40,13 @@ impl<C: Core> Elab<C> {
         main.lean_disch_none = true;
         let builtins: Vec<_> = ["eq_self", "iff_self"].iter().map(|n| (self.m.n(n), false, true, prio)).collect();
         self.add_local_thms(&mut main, &builtins)?;
+        Ok(main)
+    }
+
+    /// The contexts of `RecurseM.run` and `cleanup`.
+    fn nf_config(&mut self, zeta_delta: bool) -> R<NfConfig> {
+        let prio = 1000;
+        let main = self.recurse_context(zeta_delta)?;
         let mut clean = SimpCtx::new(Vec::new(), SimpCfg { zeta_delta, ..SimpCfg::default() });
         clean.only_base = true;
         clean.simprocs = false;

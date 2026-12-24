@@ -49,7 +49,7 @@ fn separated(args: &[Syntax]) -> Vec<Syntax> {
 }
 
 impl<C: Core> Elab<C> {
-    fn kind_name(&self, stx: &Syntax) -> String {
+    pub(super) fn kind_name(&self, stx: &Syntax) -> String {
         match &*stx.0 {
             Node::Node(k, _) => self.m.st_ref().names.display(*k).to_string(),
             _ => String::new(),
@@ -57,7 +57,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `(e)` of a quotation.
-    fn paren_stx(&mut self, e: Syntax) -> Syntax {
+    pub(super) fn paren_stx(&mut self, e: Syntax) -> Syntax {
         let lp = self.hygienic_lparen();
         self.stx("(Lean.Parser.Term.paren $lp $e \")\")", &[("lp", Bind::One(lp)), ("e", Bind::One(e))])
     }

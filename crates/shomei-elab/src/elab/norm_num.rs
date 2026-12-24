@@ -170,7 +170,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `eval`: `e` as `simp` takes it when it is a number.
-    fn nn_eval(&mut self, e: Expr) -> R<SRes> {
+    pub(super) fn nn_eval(&mut self, e: Expr) -> R<SRes> {
         if self.is_explicit_number(e) {
             return Ok(SRes::same(e));
         }

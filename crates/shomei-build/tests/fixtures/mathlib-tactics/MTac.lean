@@ -13,3 +13,5 @@ import MTac.FieldSimp
 import MTac.Exists
 import MTac.Split
 import MTac.Goals
+import MTac.Linear
+import MTac.GRewrite
