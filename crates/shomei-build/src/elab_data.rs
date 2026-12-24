@@ -66,14 +66,16 @@ pub fn open(pack: &Path, info: &PackInfo) -> Result<Info> {
     Info::try_read(&dir, stamp).map_err(|e| HostError(format!("{}: the elaboration data is missing or of another pack: {e}", dir.display())))
 }
 
-/// Whether the data of the pack at `pack` is there, in the layout of this version.
+/// Whether the data of the pack at `pack` is there, in the layout of this version, and is of this pack: a run that
+/// makes both can end between the two.
 pub fn is_present(pack: &Path, info: &PackInfo) -> bool {
     use std::io::Read;
     let dir = dir_of(pack);
     let mut header = [0; 16];
     let read = std::fs::File::open(dir.join("elab.bin")).and_then(|mut f| f.read_exact(&mut header));
-    crate::pack_build::manifest_field(info, "elabData").is_some()
-        && ["inst.bin", "simp.bin"].iter().all(|f| dir.join(f).is_file())
+    let stamp = crate::pack_build::manifest_field(info, "elabData").and_then(|s| u64::from_str_radix(&s, 16).ok());
+    ["inst.bin", "simp.bin"].iter().all(|f| dir.join(f).is_file())
         && read.is_ok()
+        && stamp.is_some_and(|stamp| header[..8] == stamp.to_le_bytes())
         && header[8..] == shomei_elab::info::schema().to_le_bytes()
 }
