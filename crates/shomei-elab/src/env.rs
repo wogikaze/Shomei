@@ -10,7 +10,7 @@ use rustc_hash::FxHashMap;
 use shomei_store::{
     Decl,
     decl::{Hints as StoreHints, QuotKind, Safety},
-    env::{Env as StoreEnv, View},
+    env::{Env as StoreEnv, Extent, View},
     name::NameId,
 };
 use std::{cell::RefCell, sync::Arc};
@@ -326,8 +326,8 @@ pub struct Env {
 }
 
 impl Env {
-    fn make_env(env: Arc<StoreEnv>, view: Option<View>) -> Self {
-        let imported = env.const_count();
+    fn make_env(env: Arc<StoreEnv>, view: Option<View>, extent: Extent) -> Self {
+        let imported = extent.consts as usize;
         Self {
             env,
             view,
@@ -351,12 +351,24 @@ impl Env {
 
     /// The constants as a file with `view` sees them.
     pub fn new(env: Arc<StoreEnv>, view: View) -> Self {
-        Self::make_env(env, Some(view))
+        let extent = env.extent();
+        Self::new_within(env, view, extent)
+    }
+
+    /// [`Env::new`] over what was there at `extent`.
+    pub fn new_within(env: Arc<StoreEnv>, view: View, extent: Extent) -> Self {
+        Self::make_env(env, Some(view), extent)
     }
 
     /// The constants of `env`, each as its module has it.
     pub fn of_store(env: Arc<StoreEnv>) -> Self {
-        Self::make_env(env, None)
+        let extent = env.extent();
+        Self::of_store_within(env, extent)
+    }
+
+    /// [`Env::of_store`] over what was there at `extent`.
+    pub fn of_store_within(env: Arc<StoreEnv>, extent: Extent) -> Self {
+        Self::make_env(env, None, extent)
     }
 
     /// No constants, over an environment of its own that holds nothing.
@@ -404,8 +416,7 @@ impl Env {
     fn row_of(&self, n: Name) -> Option<u32> {
         let view = self.view.as_ref().or(self.pointing.as_ref());
         if let Some(view) = view
-            && let Some(info) = self.env.find_const(view, n.id())
-            && (info.index as usize) < self.imported
+            && let Some(info) = self.env.find_const_within(view, n.id(), self.imported as u32)
         {
             return Some(info.index);
         }
@@ -489,7 +500,7 @@ impl Env {
         if let Some(&slot) = self.seen.borrow().get(&n) {
             return slot;
         }
-        let slot = self.env.find_const(view, n.id()).filter(|info| (info.index as usize) < self.imported).and_then(|info| {
+        let slot = self.env.find_const_within(view, n.id(), self.imported as u32).and_then(|info| {
             let hidden = info.body_hidden
                 && matches!(info.row.kind, Kind::DEFINITION | Kind::THEOREM | Kind::OPAQUE);
             if hidden {
@@ -540,7 +551,7 @@ impl Env {
             return i != u32::MAX;
         }
         match &self.view {
-            Some(view) => self.env.find_const(view, n.id()).is_some_and(|info| (info.index as usize) < self.imported),
+            Some(view) => self.env.find_const_within(view, n.id(), self.imported as u32).is_some(),
             None => self.row_of(n).is_some(),
         }
     }

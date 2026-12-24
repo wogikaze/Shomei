@@ -1389,9 +1389,9 @@ impl Modules {
     /// The modules of the environment `env` (Shomei's: an environment pack and the modules added to it): each row of
     /// its constant table is a constant of the row's module, shown to importers as the row says.  A constant that
     /// several modules hold has a row for each of them.
-    pub fn from_store(env: &shomei_store::env::Env) -> Modules {
+    pub fn from_store(env: &shomei_store::env::Env, extent: shomei_store::env::Extent) -> Modules {
         use shomei_store::env::{CONST_BODY_EXPORTED, CONST_EXPORTED, IMPORT_ALL, IMPORT_EXPORTED, IMPORT_META, MODULE_USES_MODULE_SYSTEM};
-        let count = env.module_count() as u32;
+        let count = extent.modules;
         let rows: Vec<_> = (0..count).map(|m| env.module(m)).collect();
         let module_names: Vec<Name> = rows.iter().map(|r| r.name.into()).collect();
         let by_name = module_names.iter().enumerate().map(|(i, &m)| (m, i as u32)).collect();
@@ -1411,7 +1411,7 @@ impl Modules {
             })
             .collect();
         let is_module: Vec<bool> = rows.iter().map(|r| r.flags & MODULE_USES_MODULE_SYSTEM != 0).collect();
-        let consts = env.const_count() as u32;
+        let consts = extent.consts;
         let mut of_const = Vec::with_capacity(consts as usize);
         let mut form = Vec::with_capacity(consts as usize);
         let mut axioms = Vec::new();

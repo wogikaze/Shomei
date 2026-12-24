@@ -559,12 +559,52 @@ fn kind_of(decl: &Decl, name: NameId) -> ConstKind {
     }
 }
 
+/// The session that reads a project's modules, for threads to take turns with.
+pub(crate) struct Reader(std::sync::Mutex<Session>);
+
+impl Reader {
+    fn new(session: Session) -> Self {
+        Reader(std::sync::Mutex::new(session))
+    }
+
+    fn session(&self) -> std::sync::MutexGuard<'_, Session> {
+        self.0.lock().expect("a reader that did not stop within a file")
+    }
+
+    /// [`Session::read`], over the environment as it is.
+    pub(crate) fn read(&self, module: &str, text: &str) -> shomei_elab::front::ParsedFile {
+        self.session().read(module, text)
+    }
+
+    /// [`Session::add_module`], of a module that is not in the environment yet.
+    pub(crate) fn add_module(&self, name: &str, interface: &shomei_elab::front::Interface) {
+        self.session().add_module(name, interface)
+    }
+
+    /// [`Reader::read`], over the environment as it was at `extent`.
+    pub(crate) fn read_within(&self, extent: shomei_store::env::Extent, module: &str, text: &str) -> shomei_elab::front::ParsedFile {
+        let mut session = self.session();
+        session.within(Some(extent));
+        let parsed = session.read(module, text);
+        session.within(None);
+        parsed
+    }
+
+    /// [`Reader::add_module`], as when the environment was as at `extent`.
+    pub(crate) fn add_module_within(&self, extent: shomei_store::env::Extent, name: &str, interface: &shomei_elab::front::Interface) {
+        let mut session = self.session();
+        session.within(Some(extent));
+        session.add_module(name, interface);
+        session.within(None);
+    }
+}
+
 /// What the checks of a project's statements work on: the environment of its dependencies, and what the host made
 /// of each of its modules.
 pub(crate) struct Prepared {
     pub(crate) env: Arc<shomei_store::env::Env>,
     pub(crate) info: shomei_elab::info::Info,
-    pub(crate) session: Session,
+    pub(crate) session: Reader,
     pub(crate) names: Names,
     pub(crate) modules: Vec<HostModule>,
     /// The modules whose statements are checked: the project's own.
@@ -737,7 +777,7 @@ pub(crate) fn prepare_with(
 
     let session = Session::of_pack(env.clone(), parser, macros).map_err(HostError)?;
     let names = Names::new(env.clone());
-    Ok(Prepared { env, info: base_info, session, names, modules, project, sources, meta_dir, meta_file })
+    Ok(Prepared { env, info: base_info, session: Reader::new(session), names, modules, project, sources, meta_dir, meta_file })
 }
 
 impl Prepared {
@@ -793,6 +833,7 @@ pub fn check_statements(host: &Host, workspace: &Workspace, options: &StatementO
             };
             let work = ModuleWork {
                 env: &prepared.env,
+                extent: None,
                 info: &prepared.info,
                 module,
                 text: &text,
@@ -833,7 +874,9 @@ pub fn check_statements(host: &Host, workspace: &Workspace, options: &StatementO
 /// Elaborate a module's file before anything of the host's is there for it: the theorems' statements as far as
 /// they can be made, the declarations of other kinds left as holes.  What each command came to, with what it read.
 pub(crate) fn elaborate_with_holes(
-    prepared: &Prepared,
+    env: &Arc<shomei_store::env::Env>,
+    extent: shomei_store::env::Extent,
+    info: &shomei_elab::info::Info,
     module: &HostModule,
     text: &str,
     parsed: &shomei_elab::front::ParsedFile,
@@ -841,8 +884,9 @@ pub(crate) fn elaborate_with_holes(
 ) -> Result<Vec<Option<Optimistic>>> {
     let empty = HostModule::empty(module.name, module.display.clone(), module.is_module, module.imports.clone());
     let work = ModuleWork {
-        env: &prepared.env,
-        info: &prepared.info,
+        env,
+        extent: Some(extent),
+        info,
         module: &empty,
         text,
         parsed,
@@ -859,7 +903,7 @@ pub(crate) fn elaborate_with_holes(
     };
     let mut aside = StatementReport::default();
     // The names the elaboration makes are the session's: a copy of the table would name them apart.
-    let mut names = Names::new(prepared.env.clone());
+    let mut names = Names::new(env.clone());
     Ok(elaborate_module(&work, &mut names, &mut aside)?.optimistic)
 }
 
@@ -883,6 +927,8 @@ pub(crate) fn lean_options(workspace: &Workspace, module: &str) -> Vec<(String, 
 /// One module to work on: its text as read, and what the host made of it.
 pub(crate) struct ModuleWork<'a> {
     pub(crate) env: &'a Arc<shomei_store::env::Env>,
+    /// How much of the environment is there for the module, when more was added already (None: all of it).
+    pub(crate) extent: Option<shomei_store::env::Extent>,
     pub(crate) info: &'a shomei_elab::info::Info,
     pub(crate) module: &'a HostModule,
     pub(crate) text: &'a str,
@@ -1668,7 +1714,7 @@ pub(crate) fn elaborate_module(work: &ModuleWork, names: &mut Names, report: &mu
         .iter()
         .map(|i| ImportOf { module: store.names.display(i.module).to_string(), public: i.exported, all: i.all, meta: i.meta })
         .collect();
-    let mut elab = FileElab::new(env.clone(), work.info.clone(), &module.display, module.is_module, &imports, text, work.options).map_err(HostError)?;
+    let mut elab = FileElab::new_within(env.clone(), work.extent.unwrap_or_else(|| env.extent()), work.info.clone(), &module.display, module.is_module, &imports, text, work.options).map_err(HostError)?;
     if let Some(parts) = work.parts {
         elab.take_apart(parts.share.clone(), parts.least, parts.split);
     }

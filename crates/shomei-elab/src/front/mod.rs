@@ -40,7 +40,7 @@ use crate::parse::state::{Entry, Export, Import, Module};
 use crate::parse::stx::{Info, Stx};
 use macros::{MacroDef, Macros, Scopes};
 use rustc_hash::{FxHashMap, FxHashSet};
-use shomei_store::env::{Env as StoreEnv, ImportOf, View, fact};
+use shomei_store::env::{Env as StoreEnv, Extent, ImportOf, View, fact};
 use std::sync::Arc;
 
 /// Why a command, or a file, is not Shomei's to elaborate.
@@ -618,6 +618,8 @@ pub struct Session {
     interfaces: FxHashMap<String, Arc<Interface>>,
     /// The parser declarations that could not be read, with why.
     failures: Vec<(String, String)>,
+    /// How much of the environment is there ([`Session::within`]).
+    extent: Option<Extent>,
 }
 
 /// The parser state of a file being read, with the session's tables.
@@ -625,6 +627,11 @@ struct Reading<'a, 'b> {
     fs: FileState<'b>,
     fe: Frontend,
     ps: &'a mut Parsers,
+}
+
+/// The index of the module `name` of `store` as it was at `extent`.
+fn there(store: &StoreEnv, extent: Option<Extent>, name: Name) -> Option<u32> {
+    store.module_index(name.id()).filter(|&index| extent.is_none_or(|e| index < e.modules))
 }
 
 impl Session {
@@ -643,7 +650,7 @@ impl Session {
         };
         ps.dependencies(&export);
         let k = Kinds::new(&st.names);
-        Ok(Session { store, st, full, export, ps, k, interfaces: FxHashMap::default(), failures: Vec::new() })
+        Ok(Session { store, st, full, export, ps, k, interfaces: FxHashMap::default(), failures: Vec::new(), extent: None })
     }
 
     /// A session over an opened pack's environment, with what the pack
@@ -657,6 +664,17 @@ impl Session {
 
     pub fn names(&self) -> &crate::name::Names {
         &self.st.names
+    }
+
+    /// Take the environment for what it was at `extent` (None: as it is): the modules added to it since are not
+    /// there, until this is called again.
+    pub fn within(&mut self, extent: Option<Extent>) {
+        self.extent = extent;
+    }
+
+    /// The index of the environment's module `name`, when it is there for this session ([`Session::within`]).
+    fn module_index(&self, name: Name) -> Option<u32> {
+        there(&self.store, self.extent, name)
     }
 
     /// Whether the parser state has the module `name`.
@@ -688,7 +706,7 @@ impl Session {
         for (alias, info) in &interface.aliases {
             self.ps.add_alias(*alias, *info);
         }
-        if self.store.module_index(module.id()).is_some() {
+        if self.module_index(module).is_some() {
             interface.entries.clear();
             interface.consts.clear();
             interface.namespaces.clear();
@@ -761,7 +779,7 @@ impl Session {
     /// source is read again with them in place.
     pub fn read(&mut self, module: &str, text: &str) -> ParsedFile {
         let name = self.st.names.of(module);
-        let recorded = self.store.module_index(name.id()).and_then(|_| self.recorded_entries(module));
+        let recorded = self.module_index(name).and_then(|_| self.recorded_entries(module));
         let mut plan = Plan::default();
         let mut passes = 0;
         loop {
@@ -781,7 +799,8 @@ impl Session {
     }
 
     fn read_once(&mut self, module: &str, text: &str, plan: &Plan) -> ParsedFile {
-        let Session { store, st, full, export, ps, k, interfaces, failures } = self;
+        let Session { store, st, full, export, ps, k, interfaces, failures, extent } = self;
+        let extent = *extent;
         let module_name = st.names.of(module);
         let text: Arc<str> = text.into();
         // The header, read with the builtin state alone.
@@ -806,7 +825,7 @@ impl Session {
         let mut work: Vec<(String, bool, bool)> = imports.iter().map(|i| (i.module.clone(), !is_module || i.all, i.exported)).collect();
         while let Some((module, all, exported)) = work.pop() {
             let name = st.names.of(&module);
-            if store.module_index(name.id()).is_some() {
+            if there(store, extent, name).is_some() {
                 known.push(ImportOf { module: name.id(), all, exported });
                 continue;
             }
@@ -839,15 +858,15 @@ impl Session {
                 st,
                 store,
                 full,
-                env: Env::new(store.clone(), view.clone()),
-                view_with_own: store.module_index(module_name.id()).map(|own| {
+                env: Env::new_within(store.clone(), view.clone(), extent.unwrap_or_else(|| store.extent())),
+                view_with_own: there(store, extent, module_name).map(|own| {
                     let mut with_own = view.clone();
                     with_own.set(own, shomei_store::env::Access::All);
                     with_own
                 }),
                 view,
                 module: module_name,
-                own: store.module_index(module_name.id()),
+                own: there(store, extent, module_name),
                 text: text.clone(),
                 k,
                 frames: vec![root],

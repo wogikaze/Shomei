@@ -185,6 +185,7 @@ pub fn check_display(host: &Host, workspace: &Workspace, options: &StatementOpti
             let lean = if own { lean_options(workspace, &module.display) } else { Vec::new() };
             let work = ModuleWork {
                 env: &prepared.env,
+                extent: None,
                 info: &prepared.info,
                 module,
                 text: &text,

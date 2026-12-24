@@ -1,7 +1,10 @@
 //! One module of a project check, step by step: what it is made from ([`Plan::source`]), what Shomei makes of it
-//! ([`Plan::elaborate`]), the kernel on each of its declarations ([`Plan::judge`]), and what the modules after it
-//! and the next run see of it ([`Plan::record`]).
+//! ([`Plan::elaborate`]), the kernel on each of its declarations ([`Plan::judge`]), the environment with it
+//! ([`Plan::join`]), and what the report and the next run hold of it ([`Plan::record`]).
+//!
+//! The steps are taken module by module, or, with several modules at once, in the order of [`super::ahead`].
 use super::*;
+use shomei_store::env::Extent;
 
 /// A module that is processed, with the constants the host lists for it.
 pub(super) struct ProjectModule<'l> {
@@ -59,7 +62,7 @@ pub(super) struct Elaborated {
     key: String,
     known: Option<Artifact>,
     /// What the module gives its importers to read with.
-    reader_interface: Option<Vec<u8>>,
+    pub reader_interface: Option<Vec<u8>>,
     theorems: Vec<crate::statements::TheoremRecord>,
 }
 
@@ -69,8 +72,8 @@ pub(super) struct Judged {
     /// What the official Lean took for the imports, and for what is no declaration's.
     host_rest: Option<(Duration, Duration)>,
     /// The ones that join the environment.
-    accepted: Vec<Decl>,
-    aux_entries: Vec<Entry>,
+    pub accepted: Vec<Decl>,
+    pub aux_entries: Vec<Entry>,
     /// What is kept for the next run.
     written: Vec<Found>,
 }
@@ -78,6 +81,27 @@ pub(super) struct Judged {
 /// What was found of a declaration, to be kept: its name, origin, verdict, the kernel's time, the elaborator's, why
 /// the origin is not Shomei.
 pub(super) type Found = (String, Origin, Verdict, Duration, Duration, Option<String>);
+
+/// The modules that are in the environment, in the order they joined it.
+#[derive(Default)]
+pub(super) struct Joined {
+    /// The names a module holds whose unit is in a module after it: held once that module is there.
+    holders_waiting: FxHashMap<usize, Vec<(usize, NameId)>>,
+    /// The index in the environment of each module, and how it shows its constants.
+    pub module_indices: Vec<u32>,
+    pub shown_kinds: Vec<Option<FxHashMap<NameId, ConstKind>>>,
+}
+
+/// What elaborating a module sees of the modules before it, whatever else is there already.
+pub(super) struct Before<'a> {
+    /// What a module shows of itself, as a hash (None: a module of the pack).
+    pub interfaces: &'a dyn Fn(NameId) -> Option<String>,
+    /// The elaboration data (with the stages below the module's), and the environment.
+    pub info: Option<&'a shomei_elab::info::Info>,
+    pub extent: Extent,
+    /// At least the modules before it.
+    pub joined: &'a Joined,
+}
 
 /// What a project check has found so far.
 #[derive(Default)]
@@ -89,11 +113,7 @@ pub(super) struct Progress {
     pub own_axioms: FxHashMap<NameId, Vec<NameId>>,
     /// What each module processed so far shows the modules after it, as a hash.
     pub interface_of: FxHashMap<NameId, String>,
-    /// The names a module holds whose unit is in a module after it: held once that module is there.
-    pub holders_waiting: FxHashMap<usize, Vec<(usize, NameId)>>,
-    /// The index in the environment of each module processed so far, and how it shows its constants.
-    pub module_indices: Vec<u32>,
-    pub shown_kinds: Vec<Option<FxHashMap<NameId, ConstKind>>>,
+    pub joined: Joined,
     /// What Shomei made of the statements of the theorems so far, by name.  (A declaration is a unit of the
     /// module its theorem is written in, or of a later one: see [`check_on_this_thread`].)
     pub statements: FxHashMap<String, crate::statements::TheoremRecord>,
@@ -123,14 +143,24 @@ impl Plan<'_> {
     }
 
     /// What the modules that the module at `position` imports show of themselves.
-    fn upstream(&self, position: usize, progress: &Progress) -> Vec<(String, String)> {
-        let of = |module: &NameId| progress.interface_of.get(module).cloned().unwrap_or_else(|| "pack".into());
+    fn upstream(&self, position: usize, interfaces: &dyn Fn(NameId) -> Option<String>) -> Vec<(String, String)> {
+        let of = |module: &NameId| interfaces(*module).unwrap_or_else(|| "pack".into());
         let imports = &self.stages[position].module.info.imports;
         imports.iter().map(|i| (self.env.store.names.display(i.module), of(&i.module))).collect()
     }
 
-    /// What Shomei makes of the module at `position` itself, unless an earlier run did.
-    pub fn elaborate(&self, position: usize, source: &Source, prepared: Option<&mut crate::statements::Prepared>, progress: &Progress) -> Result<Elaborated> {
+    /// What Shomei makes of the module at `position` itself, unless an earlier run did.  `settled` is called once,
+    /// with what the module gives its importers to read with: as soon as that is certain, which is after the
+    /// elaboration when the elaborator has macros of the module to finish.
+    pub fn elaborate(
+        &self,
+        position: usize,
+        source: &Source,
+        prepared: Option<&crate::statements::Prepared>,
+        before: &Before,
+        parts: Option<crate::parts::Parts>,
+        settled: &mut dyn FnMut(Option<&[u8]>),
+    ) -> Result<Elaborated> {
         let Plan { host, options, pack_info, staged, stream, late, artifacts, .. } = *self;
         let (stage, store) = (&self.stages[position], &self.env.store);
         let Source { text, lean, records_bytes } = source;
@@ -139,7 +169,7 @@ impl Plan<'_> {
         // what was found then stands.  (The declarations are in the key whole, proofs too: a verdict of the
         // kernel is about a term, and is not taken for another.)
         let key = {
-            let upstream = self.upstream(position, progress);
+            let upstream = self.upstream(position, before.interfaces);
             let mut hasher = Sha256::new();
             let mut writer = shomei_store::ndjson::Writer::new(store);
             let mut bytes = Vec::new();
@@ -160,11 +190,23 @@ impl Plan<'_> {
         // What Shomei makes of the module itself: the statements of its theorems.
         let mut reader_interface: Option<Vec<u8>> = None;
         let mut theorems = Vec::new();
-        if let (Some(prepared), Some(text)) = (prepared, text)
+        if let (Some(prepared), Some(text), Some(info)) = (prepared, text, before.info)
             && let Some(m) = prepared.module(&stage.display)
         {
-            let parsed = prepared.session.read(&stage.display, text);
+            let parsed = prepared.session.read_within(before.extent, &stage.display, text);
             let mut interface = parsed.interface.clone();
+            // What is there of the module for the ones that import it.
+            let mut show = |interface: &shomei_elab::front::Interface| {
+                let bytes = interface.to_bytes(&prepared.names, false);
+                prepared.session.add_module_within(before.extent, &stage.display, interface);
+                settled(Some(&bytes));
+                reader_interface = Some(bytes);
+            };
+            let mut shown = false;
+            if known.is_none() && interface.macros.is_empty() {
+                show(&interface);
+                shown = true;
+            }
             match &known {
                 Some(artifact) => {
                     // The macros as the elaborator finished them then.
@@ -181,15 +223,16 @@ impl Plan<'_> {
                     let ahead: Vec<crate::statements::Ahead> = late
                         .iter()
                         .filter(|&&(written, home, _)| written < position && home >= position)
-                        .map(|&(written, _, index)| crate::statements::Ahead { module: progress.module_indices[written], shown: progress.shown_kinds[written].as_ref(), decl: &stream[index].1 })
+                        .map(|&(written, _, index)| crate::statements::Ahead { module: before.joined.module_indices[written], shown: before.joined.shown_kinds[written].as_ref(), decl: &stream[index].1 })
                         .collect();
-                    let before = match options.optimistic && judge {
-                        true => Some(crate::statements::elaborate_with_holes(prepared, host_module, text, &parsed, lean)?),
+                    let optimistic = match options.optimistic && judge {
+                        true => Some(crate::statements::elaborate_with_holes(&prepared.env, before.extent, info, host_module, text, &parsed, lean)?),
                         false => None,
                     };
                     let work = crate::statements::ModuleWork {
                         env: &prepared.env,
-                        info: &prepared.info,
+                        extent: Some(before.extent),
+                        info,
                         module: host_module,
                         text,
                         parsed: &parsed,
@@ -199,13 +242,13 @@ impl Plan<'_> {
                         marked: None,
                         native: false,
                         holes: false,
-                        optimistic: before.as_deref(),
+                        optimistic: optimistic.as_deref(),
                         proofs: options.proofs,
                         ahead: &ahead,
                         parts: None,
                     };
                     let mut report = crate::statements::StatementReport::default();
-                    let finished = crate::parts::elaborate_module_in_parts(&work, &mut prepared.names, &mut report, options.parts)?.macros;
+                    let finished = crate::parts::elaborate_module_in_parts(&work, &mut prepared.names.clone(), &mut report, parts)?.macros;
                     for (_, def) in &mut interface.macros {
                         if let Some(done) = finished.get(&def.decl) {
                             *def = done.clone();
@@ -214,8 +257,11 @@ impl Plan<'_> {
                     theorems = report.theorems;
                 }
             }
-            reader_interface = Some(interface.to_bytes(&prepared.names, false));
-            prepared.session.add_module(&stage.display, &interface);
+            if !shown {
+                show(&interface);
+            }
+        } else {
+            settled(None);
         }
         Ok(Elaborated { key, known, reader_interface, theorems })
     }
@@ -314,12 +360,16 @@ impl Plan<'_> {
     }
 
     /// The kernel on each declaration that is a unit of the module at `position`, in the host's order.
-    pub fn judge(&self, position: usize, source: &Source, elaborated: &mut Elaborated, times: Option<&crate::host_times::ModuleTimes>, progress: &mut Progress) -> Judged {
+    pub fn judge(&self, position: usize, source: &Source, elaborated: &mut Elaborated, extent: Extent, times: Option<&crate::host_times::ModuleTimes>, progress: &mut Progress) -> Judged {
         let Plan { options, env, stream, mentions, allowed, .. } = *self;
         let (stage, store) = (&self.stages[position], &env.store);
         progress.statements.extend(std::mem::take(&mut elaborated.theorems).into_iter().map(|t| (t.name.clone(), t)));
         let known = &elaborated.known;
-        let everything = View::everything(env.module_count());
+        // The environment as it was before the module, when more is there already.
+        let everything = View::everything(extent.modules as usize);
+        if let Some(checker) = &mut progress.checker {
+            checker.set_extent(Some(extent));
+        }
         let mut decl_records = Vec::with_capacity(stage.planned.len());
         let mut accepted: Vec<Decl> = Vec::new();
         let mut aux_entries = stage.entries.clone();
@@ -418,19 +468,69 @@ impl Plan<'_> {
         Judged { decls: decl_records, host_rest: times.map(|t| (t.imports, t.other)), accepted, aux_entries, written }
     }
 
-    /// The module at `position` joins the environment, and what was found of it the report and what the next run finds.
-    pub fn record(&self, position: usize, source: &Source, elaborated: Elaborated, judged: Judged, prepared: Option<&mut crate::statements::Prepared>, progress: &mut Progress) -> Result<()> {
-        let Plan { options, env, home_of, artifacts, .. } = *self;
-        let (stage, store) = (&self.stages[position], &env.store);
+    /// The declarations of the module at `position` with the axioms behind them, when the kernel accepts them all:
+    /// what [`Judged`] says then.
+    pub fn as_accepted(&self, position: usize, axioms_so_far: &mut FxHashMap<NameId, Vec<NameId>>) -> (Vec<Decl>, Vec<Entry>) {
+        let Plan { env, stream, mentions, .. } = *self;
+        let stage = &self.stages[position];
+        let everything = View::everything(env.module_count());
+        let (mut accepted, mut aux_entries) = (Vec::with_capacity(stage.planned.len()), stage.entries.clone());
+        for &index in &stage.planned {
+            let decl = &stream[index].1;
+            let axioms = axioms_of(env, &everything, decl, &mentions[index], axioms_so_far);
+            for constant in decl.consts() {
+                if !axioms.is_empty() {
+                    aux_entries.push(Entry::Axioms { name: constant.name, axioms: axioms.clone() });
+                }
+                axioms_so_far.insert(constant.name, axioms.clone());
+            }
+            accepted.push(decl.clone());
+        }
+        (accepted, aux_entries)
+    }
+
+    /// The module at `position` joins the environment with the declarations the kernel did not turn down.  Its index
+    /// there is returned.
+    pub fn join(&self, position: usize, accepted: &[Decl], aux_entries: &[Entry], joined: &mut Joined) -> Result<u32> {
+        let Plan { env, home_of, .. } = *self;
+        let stage = &self.stages[position];
         let info = &stage.module.info;
-        let records_bytes = &source.records_bytes;
-        let Elaborated { key, known, reader_interface, .. } = elaborated;
-        let Judged { decls: decl_records, host_rest, accepted, aux_entries, written } = judged;
-        // The module joins the environment with the declarations the
-        // kernel did not turn down.
         let shown = info.is_module.then(|| entries_of(self.exported, info.name));
-        let aux = module_aux(info.is_module, aux_entries, shown);
-        let added = env.add_module(info.name, info.is_module, &info.imports, &accepted, &aux).map_err(HostError)?;
+        let aux = module_aux(info.is_module, aux_entries.to_vec(), shown);
+        let added = env.add_module(info.name, info.is_module, &info.imports, accepted, &aux).map_err(HostError)?;
+        // A module also holds the constants the host lists for it that are
+        // units of another module: the ones Lean makes again wherever they
+        // are referred to, and theorems that several modules declare.
+        for &name in &stage.lists {
+            match home_of.get(&name) {
+                Some(&home) if home < position => env.add_holder(added, name, aux.exported.as_ref()),
+                Some(&home) if home > position => joined.holders_waiting.entry(home).or_default().push((position, name)),
+                _ => {}
+            }
+        }
+        for (holder, name) in joined.holders_waiting.remove(&position).unwrap_or_default() {
+            env.add_holder(joined.module_indices[holder], name, joined.shown_kinds[holder].as_ref());
+        }
+        joined.shown_kinds.push(aux.exported);
+        joined.module_indices.push(added);
+        Ok(added)
+    }
+
+    /// What the modules after the one at `position` see of it, as a hash.
+    pub fn interface(&self, position: usize, source: &Source, accepted: &[Decl], reader_interface: Option<&[u8]>, interfaces: &dyn Fn(NameId) -> Option<String>) -> String {
+        let (stage, store) = (&self.stages[position], &self.env.store);
+        let upstream = self.upstream(position, interfaces);
+        let lists: BTreeSet<String> = stage.lists.iter().map(|&n| store.names.display(n)).collect();
+        interface_hash(store, stage.module.info.is_module, &upstream, accepted, &lists, &stage.entries, &source.records_bytes, reader_interface)
+    }
+
+    /// What was found of the module at `position`, the module `added` of the environment, goes to the report and to
+    /// what the next run finds.
+    pub fn record(&self, position: usize, elaborated: Elaborated, judged: Judged, added: u32, interface: String, progress: &mut Progress) -> Result<()> {
+        let stage = &self.stages[position];
+        let info = &stage.module.info;
+        let Elaborated { key, known, reader_interface, .. } = elaborated;
+        let Judged { decls, host_rest, written, .. } = judged;
         match (&mut progress.checker, &known) {
             // What the kernel checked just now is in its session.
             (Some(checker), None) => checker.module_added(added),
@@ -438,41 +538,16 @@ impl Plan<'_> {
             (Some(checker), Some(_)) => checker.module_reused(),
             (None, _) => {}
         }
-        // A module also holds the constants the host lists for it that are
-        // units of another module: the ones Lean makes again wherever they
-        // are referred to, and theorems that several modules declare.
-        for &name in &stage.lists {
-            match home_of.get(&name) {
-                Some(&home) if home < position => env.add_holder(added, name, aux.exported.as_ref()),
-                Some(&home) if home > position => progress.holders_waiting.entry(home).or_default().push((position, name)),
-                _ => {}
-            }
+        if known.is_none() && self.options.reuse_modules {
+            Artifact::write(self.artifacts, &stage.display, &key, &interface, &written, reader_interface.as_deref())?;
         }
-        for (holder, name) in progress.holders_waiting.remove(&position).unwrap_or_default() {
-            env.add_holder(progress.module_indices[holder], name, progress.shown_kinds[holder].as_ref());
-        }
-        if let Some(prepared) = prepared {
-            shomei_elab::driver::add_module_records(&mut prepared.info, &mut prepared.names, records_bytes, added, &stage.display);
-        }
-
-        // What the modules after this one see of it, and what was found, for the next run.
-        let interface = {
-            let upstream = self.upstream(position, progress);
-            let lists: BTreeSet<String> = stage.lists.iter().map(|&n| store.names.display(n)).collect();
-            interface_hash(store, info.is_module, &upstream, &accepted, &lists, &stage.entries, records_bytes, reader_interface.as_deref())
-        };
-        progress.interface_of.insert(info.name, interface.clone());
-        if known.is_none() && options.reuse_modules {
-            Artifact::write(artifacts, &stage.display, &key, &interface, &written, reader_interface.as_deref())?;
-        }
-        progress.shown_kinds.push(aux.exported.clone());
-        progress.module_indices.push(added);
+        progress.interface_of.insert(info.name, interface);
         progress.records.push(ModuleRecord {
             name: stage.display.clone(),
             dependency: stage.is_dependency,
             uses_module_system: info.is_module,
             reused: known.is_some(),
-            decls: decl_records,
+            decls,
             host_time: self.host_time.get(&stage.display).copied(),
             host_rest,
         });

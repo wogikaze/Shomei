@@ -12,7 +12,7 @@ use shomei_aitp::embed::{Base, Bundle, Replay, Session, Snapshot, Verdict};
 use shomei_store::{
     Decl, E, ExprId, NameId,
     decl::ConstVal,
-    env::{Access, CONST_BODY_EXPORTED, CONST_EXPORTED, Env, View},
+    env::{Access, CONST_BODY_EXPORTED, CONST_EXPORTED, Env, Extent, View},
     ndjson,
 };
 use std::sync::Arc;
@@ -164,6 +164,8 @@ pub struct Checker {
     /// not import declared them (the ones Lean makes on demand wherever
     /// they are referred to).
     held: FxHashSet<NameId>,
+    /// How much of the environment is there, when more was added already ([`Checker::set_extent`]).
+    extent: Option<Extent>,
     /// Units registered on demand, for reports.
     pub units_loaded: usize,
     /// How often the session started again because a constant was needed
@@ -183,6 +185,7 @@ impl Checker {
             pending: Vec::new(),
             pending_names: FxHashSet::default(),
             held: FxHashSet::default(),
+            extent: None,
             units_loaded: 0,
             restarts: 0,
         })
@@ -193,6 +196,12 @@ impl Checker {
     pub fn set_held(&mut self, held: impl IntoIterator<Item = NameId>) {
         self.held.clear();
         self.held.extend(held);
+    }
+
+    /// Take the environment for what it was at `extent`: a declaration that mentions what was added since is refused
+    /// (it was not checked yet, and may build on that very declaration).
+    pub fn set_extent(&mut self, extent: Option<Extent>) {
+        self.extent = extent;
     }
 
     /// Limit the kernel's work on one declaration.
@@ -353,7 +362,8 @@ impl Checker {
 
     /// The unit that declares `name` for the view.
     fn unit_of(&self, view: &View, name: NameId) -> Option<u32> {
-        match self.env.find_const(view, name) {
+        let rows = self.extent.map_or(shomei_store::env::NONE, |e| e.consts);
+        match self.env.find_const_within(view, name, rows) {
             Some(constant) => Some(constant.row.unit),
             None if self.held.contains(&name) => self.env.find_anywhere(name).map(|c| c.row.unit),
             None => None,

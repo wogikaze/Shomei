@@ -24,6 +24,7 @@
 //! it imports show.  A module whose key is the same is not elaborated or
 //! checked again.
 
+mod ahead;
 mod module;
 
 use crate::{
@@ -31,7 +32,7 @@ use crate::{
     measure::{Meter, Part, Stage, peak_memory, stages_json},
     pack_build::{PackOptions, build_pack, is_current, locate},
 };
-use module::{Found, Plan, Progress, ProjectModule};
+use module::{Before, Found, Plan, Progress, ProjectModule, Source};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sha2::{Digest, Sha256};
 use shomei_elab::clock::{self, Split, Timer, WORKS};
@@ -144,6 +145,9 @@ pub struct ProjectOptions {
     /// column each declaration begins at), as a copy with changes inside proofs does.  For judging changed
     /// proofs (`quality/conformance.md`, 証明破壊) without building the project again.
     pub overlay: Option<std::sync::Arc<FxHashMap<String, String>>>,
+    /// The threads that work on the modules at once (1: one after the other, each when all before it are checked).
+    /// The report is the same whatever this is.
+    pub jobs: usize,
     /// Divide the processor time of the elaboration by kinds of work ([`shomei_elab::clock`]).
     pub clock: bool,
     /// Have the official Lean say what time each declaration takes it ([`crate::host_times`]), with so many of its
@@ -171,6 +175,7 @@ impl Default for ProjectOptions {
             proofs: true,
             parts: None,
             overlay: None,
+            jobs: 1,
             clock: false,
             host_times: None,
         }
@@ -865,10 +870,20 @@ fn export_fingerprint(
 /// Check the project at `workspace` with every module taken from the host.
 pub fn check_project(host: &Host, workspace: &Workspace, options: &ProjectOptions) -> Result<ProjectReport> {
     // The kernel needs a deep stack, and its tables belong to a thread.
-    shomei_aitp::embed::with_stack(|| check_on_this_thread(host, workspace, options))
+    if options.jobs > 1 {
+        // Several modules at once count on the kernel accepting what the host made.  When it does not, what comes
+        // of the modules after that is for the run that takes them in order to say.
+        if let Some(report) = shomei_aitp::embed::with_stack(|| check_on_this_thread(host, workspace, options))? {
+            return Ok(report);
+        }
+    }
+    let options = ProjectOptions { jobs: 1, ..options.clone() };
+    let report = shomei_aitp::embed::with_stack(|| check_on_this_thread(host, workspace, &options))?;
+    Ok(report.expect("a run in order goes to its end"))
 }
 
-fn check_on_this_thread(host: &Host, workspace: &Workspace, options: &ProjectOptions) -> Result<ProjectReport> {
+/// The check; nothing when it was begun with several modules at once and has to be done in order.
+fn check_on_this_thread(host: &Host, workspace: &Workspace, options: &ProjectOptions) -> Result<Option<ProjectReport>> {
     let mut meter = Meter::start();
 
     let project = project_modules(workspace, &options.targets)?;
@@ -1167,29 +1182,50 @@ fn check_on_this_thread(host: &Host, workspace: &Workspace, options: &ProjectOpt
         host_time: &host_time,
     };
     let mut progress = Progress { checker, ..Progress::default() };
-    let (mut elaboration, mut kernel_work) = (Part::new("elaborate: statements"), Part::new("kernel: project declarations"));
-    for position in 0..stages.len() {
-        let source = plan.source(position, staging.as_ref());
-        elaboration.begin();
-        let mut elaborated = plan.elaborate(position, &source, staging.as_mut(), &progress)?;
-        elaboration.end();
+    let times = |position: usize, source: &Source| -> Result<Option<crate::host_times::ModuleTimes>> {
         // What the official Lean takes for each declaration, when it was asked.
-        let times = match (staging.as_mut(), host_files.get(&stages[position].display), source.text.as_deref()) {
-            (Some(prepared), Some(file), Some(text)) => Some(crate::host_times::module_times(&mut prepared.names, file, &source.records_bytes, text)?),
-            _ => None,
-        };
-        kernel_work.begin();
-        let judged = plan.judge(position, &source, &mut elaborated, times.as_ref(), &mut progress);
-        kernel_work.end();
-        plan.record(position, &source, elaborated, judged, staging.as_mut(), &mut progress)?;
+        match (host_files.get(&stages[position].display), source.text.as_deref()) {
+            (Some(file), Some(text)) => crate::host_times::module_times(&mut shomei_elab::name::Names::new(env.clone()), file, &source.records_bytes, text).map(Some),
+            _ => Ok(None),
+        }
+    };
+    if options.jobs > 1 && staging.is_some() {
+        let prepared = staging.as_mut().expect("what elaborating needs");
+        if !ahead::run(&plan, prepared, &times, &mut progress)? {
+            return Ok(None);
+        }
+        meter.lap("modules: elaborated and checked");
+    } else {
+        let (mut elaboration, mut kernel_work) = (Part::new("elaborate: statements"), Part::new("kernel: project declarations"));
+        for position in 0..stages.len() {
+            let source = plan.source(position, staging.as_ref());
+            let extent = env.extent();
+            elaboration.begin();
+            let mut elaborated = {
+                let before = Before { interfaces: &|module| progress.interface_of.get(&module).cloned(), info: staging.as_ref().map(|p| &p.info), extent, joined: &progress.joined };
+                plan.elaborate(position, &source, staging.as_ref(), &before, options.parts, &mut |_| ())?
+            };
+            elaboration.end();
+            let times = times(position, &source)?;
+            kernel_work.begin();
+            let judged = plan.judge(position, &source, &mut elaborated, extent, times.as_ref(), &mut progress);
+            kernel_work.end();
+            let added = plan.join(position, &judged.accepted, &judged.aux_entries, &mut progress.joined)?;
+            if let Some(prepared) = staging.as_mut() {
+                shomei_elab::driver::add_module_records(&mut prepared.info, &mut prepared.names, &source.records_bytes, added, &stages[position].display);
+            }
+            let interface = plan.interface(position, &source, &judged.accepted, elaborated.reader_interface.as_deref(), &|module| progress.interface_of.get(&module).cloned());
+            plan.record(position, elaborated, judged, added, interface, &mut progress)?;
+        }
+        meter.split(&[elaboration, kernel_work], "project: the rest");
     }
-    let Progress { checker, module_indices, records, discrepancies, rejected, .. } = progress;
+    clock::turn(false);
+    let Progress { checker, joined, records, discrepancies, rejected, .. } = progress;
+    let module_indices = joined.module_indices;
     let dependency_units = checker.as_ref().map_or(0, |c| c.units_loaded);
     drop(checker);
-    clock::turn(false);
-    meter.split(&[elaboration, kernel_work], "project: the rest");
 
-    Ok(ProjectReport {
+    Ok(Some(ProjectReport {
         project: workspace.package.clone(),
         host: host.kind.name(),
         pack: pack_info,
@@ -1206,7 +1242,7 @@ fn check_on_this_thread(host: &Host, workspace: &Workspace, options: &ProjectOpt
         dependency_units,
         env: env.clone(),
         module_indices,
-    })
+    }))
 }
 
 /// The auxiliary information the host wrote of a module.

@@ -56,6 +56,8 @@ Options:
   --timeout SECONDS     The limit for one run of the host
   --no-reuse            Ask the host again even when its files are current, and
                         process every module again
+  --no-reuse-modules    Process every module again, with the host's files as
+                        they are
   --module-stage        Take every module whole from the host (what a host that
                         writes no elaboration data, such as Leap, gives anyway)
   --optimistic          Elaborate each file once before the host's part of it
@@ -107,6 +109,7 @@ struct Args {
     fuel: Option<usize>,
     timeout: Option<Duration>,
     no_reuse: bool,
+    no_reuse_modules: bool,
     module_stage: bool,
     optimistic: bool,
     no_proofs: bool,
@@ -190,6 +193,7 @@ fn parse(raw: &[String]) -> Result<Args, Failure> {
                 args.timeout = Some(Duration::from_secs(seconds));
             }
             "--no-reuse" => args.no_reuse = true,
+            "--no-reuse-modules" => args.no_reuse_modules = true,
             "--module-stage" => args.module_stage = true,
             "--optimistic" => args.optimistic = true,
             "--no-proofs" => args.no_proofs = true,
@@ -230,7 +234,8 @@ fn project_options(args: &Args, targets: &[String]) -> ProjectOptions {
         pack_roots: args.pack_roots.clone(),
         pack: args.pack.clone(),
         reuse_exports: !args.no_reuse,
-        reuse_modules: !args.no_reuse,
+        reuse_modules: !args.no_reuse && !args.no_reuse_modules,
+        jobs: args.jobs.unwrap_or_else(shomei_build::read::default_threads),
         stages: !args.module_stage,
         optimistic: args.optimistic,
         proofs: !args.no_proofs,

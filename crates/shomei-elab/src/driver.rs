@@ -12,7 +12,7 @@ use crate::meta::Meta;
 use crate::modules::Modules;
 use crate::name::Name;
 use crate::parse::stx::Stx;
-use shomei_store::env::{Access, Env as StoreEnv, View};
+use shomei_store::env::{Access, Env as StoreEnv, Extent, View};
 use std::sync::Arc;
 
 /// An import of a file: the module, whether it is `public`, `import all`, `meta`.
@@ -135,8 +135,16 @@ impl FileElab {
     /// `options` are the Lean options the file is built with (the project's configuration gives them), as name and
     /// value; `Elab.async` is on unless they say otherwise, as Lean's frontend sets it.
     pub fn new(store: Arc<StoreEnv>, info: Info, module: &str, is_module: bool, imports: &[ImportOf], src: &str, options: &[(String, String)]) -> Result<Self, String> {
+        let extent = store.extent();
+        Self::new_within(store, extent, info, module, is_module, imports, src, options)
+    }
+
+    /// [`FileElab::new`] over the environment as it was at `extent`, which `info` is of: what was added to it since
+    /// is not there for the file.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_within(store: Arc<StoreEnv>, extent: Extent, info: Info, module: &str, is_module: bool, imports: &[ImportOf], src: &str, options: &[(String, String)]) -> Result<Self, String> {
         let st = Store::new(store.clone());
-        let env = Env::of_store(store.clone());
+        let env = Env::of_store_within(store.clone(), extent);
         let mut m = Meta::new(st, env, info);
         crate::elab::lean_meta::take_unsupported();
         m.project_opts = Default::default();
@@ -147,7 +155,7 @@ impl FileElab {
         }
         m.opts = m.project_opts;
         let always = crate::elab::lean_meta::take_unsupported();
-        let mut modules = Modules::from_store(&store);
+        let mut modules = Modules::from_store(&store, extent);
         let mut imported = Vec::with_capacity(imports.len());
         for import in imports {
             let name = crate::meta::discr::parse_name(&mut m.st.names, &import.module);

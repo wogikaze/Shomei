@@ -418,6 +418,14 @@ pub struct ModuleAux {
     pub also_holds: Vec<NameId>,
 }
 
+/// The first so many modules of an environment, with the rows of the constants they hold: environments only grow, and
+/// what was there at a point stays what it was ([`Env::extent`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Extent {
+    pub modules: u32,
+    pub consts: u32,
+}
+
 impl Env {
     pub fn new() -> Self {
         Self::with_base(BaseTables {
@@ -479,6 +487,12 @@ impl Env {
 
     pub fn module_count(&self) -> usize {
         self.modules.len()
+    }
+
+    /// How much is there now, for a reader that is to see no more than this when more has been added.
+    pub fn extent(&self) -> Extent {
+        let _guard = self.appending.lock();
+        Extent { modules: self.modules.len() as u32, consts: self.consts.len() as u32 }
     }
 
     pub fn module(&self, index: u32) -> ModuleRow {
@@ -949,9 +963,18 @@ impl Env {
 
     /// The constant `name` as the view sees it.
     pub fn find_const(&self, view: &View, name: NameId) -> Option<ConstInfo> {
+        self.find_const_within(view, name, NONE)
+    }
+
+    /// [`Env::find_const`] among the first `consts` rows ([`Env::extent`]).
+    pub fn find_const_within(&self, view: &View, name: NameId, consts: u32) -> Option<ConstInfo> {
         let mut index = self.const_index.head(name);
         while index != NONE {
             let row = self.consts.get(index);
+            if index >= consts {
+                index = row.next;
+                continue;
+            }
             match view.access(row.module) {
                 Access::All => return Some(ConstInfo { index, row, body_hidden: false }),
                 Access::Exported if row.flags & CONST_EXPORTED != 0 => {
