@@ -51,11 +51,11 @@ theorem gp_fun (l : List ℕ) (hl : 0 < l.length) : (fun i : Fin 3 => nthLe l 0 
   generalize_proofs
   rfl
 
-theorem gp_depth (l : List ℕ) (hl : 5 < l.length) : nthLe l (nthLe [1, 2] 1 (by simp)) (by simp [nthLe]; omega) = nthLe l 2 (by omega) := by
+theorem gp_depth (l : List ℕ) (hl : 5 < l.length) (hd : nthLe [1, 2] 1 (by simp) < l.length) : nthLe l (nthLe [1, 2] 1 (by simp)) hd = nthLe l 2 (by omega) := by
   generalize_proofs h₁ h₂ h₃
   rfl
 
-theorem gp_depth_zero (l : List ℕ) (hl : 5 < l.length) : nthLe l (nthLe [1, 2] 1 (by simp)) (by simp [nthLe]; omega) = nthLe l 2 (by omega) := by
+theorem gp_depth_zero (l : List ℕ) (hl : 5 < l.length) (hd : nthLe [1, 2] 1 (by simp) < l.length) : nthLe l (nthLe [1, 2] 1 (by simp)) hd = nthLe l 2 (by omega) := by
   generalize_proofs (config := { maxDepth := 0 }) h₁ h₂
   rfl
 
@@ -273,19 +273,20 @@ theorem congr_of_unfolded (a b : ℕ) (h : a ∈ ({b} : Set ℕ)) : a * 2 = b * 
   exact h2
 
 section
+universe v₁ v₂
 open CategoryTheory
 
-theorem cancel_iso_pair {C D : Type*} [Category* C] [Category* D] (F : C ⥤ D) {x y : C} (e : x ≅ y) (f : F.obj x ⟶ F.obj x) (h : f = 𝟙 _) :
+theorem cancel_iso_pair {C D : Type*} [Category.{v₁} C] [Category.{v₂} D] (F : C ⥤ D) {x y : C} (e : x ≅ y) (f : F.obj x ⟶ F.obj x) (h : f = 𝟙 _) :
     F.map e.hom ≫ F.map e.inv = f := by
   simp
   exact h.symm
 
-theorem cancel_iso_assoc {C : Type*} [Category* C] {x y z : C} (f : x ⟶ y) [IsIso f] (k : x ⟶ z) (l : x ⟶ z) (h : k = l) :
+theorem cancel_iso_assoc {C : Type*} [Category.{v₁} C] {x y z : C} (f : x ⟶ y) [IsIso f] (k : x ⟶ z) (l : x ⟶ z) (h : k = l) :
     f ≫ inv f ≫ k = l := by
   simp only [cancelIso]
   exact h
 
-theorem cancel_iso_not {C : Type*} [Category* C] {x y : C} (f : x ⟶ y) (g : y ⟶ x) (h : f ≫ g = 𝟙 x) : (f ≫ g) ≫ f ≫ g = 𝟙 x := by
+theorem cancel_iso_not {C : Type*} [Category.{v₁} C] {x y : C} (f : x ⟶ y) (g : y ⟶ x) (h : f ≫ g = 𝟙 x) : (f ≫ g) ≫ f ≫ g = 𝟙 x := by
   simp
   rw [h, Category.comp_id, h]
 

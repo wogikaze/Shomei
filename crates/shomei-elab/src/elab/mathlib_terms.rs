@@ -199,7 +199,9 @@ impl<C: Core> Elab<C> {
         let ty = self.m.infer(val)?;
         let lctx = self.m.lctx();
         let r = (|| {
-            let x = self.m.push_binder(id.ident_name().expect("an identifier"), ty, Some(val), BI::Default, false);
+            // Bound as any other local first (`kind := .default`), or its name, `__spread`, would leave it out of the
+            // local instances.
+            let x = self.m.push_local(id.ident_name().expect("an identifier"), ty, Some(val), BI::Default, false);
             self.add_local_var_info(&id, x);
             let xid = self.m.fvar_id(x);
             self.m.set_local_kind(xid, crate::meta::LocalKind::ImplDetail);
