@@ -208,6 +208,7 @@ impl<C: Core> Elab<C> {
         let code = by.arg(1);
         let by_token = by.arg(0);
         let lctx = self.m.mdecl(g).lctx;
+        self.arm_steps(&code, self.tac_incremental);
         let r = self.with_tactic_context(lctx, |me| me.with_err_to_sorry(recover, |me| {
             // The block and its keyword each show the tactic state, including a canonical synthetic `by`.
             me.with_tactic_info(by, Name::ANON, &mut goals, |me, gs| {
@@ -375,6 +376,7 @@ impl<C: Core> Elab<C> {
         let before = super::info_tree::TacticState::capture(&mut self.m, goals.clone());
         let dump_before = crate::tactic_dump::selected(stx).then(|| crate::tactic_dump::goals(self, &before.goals));
         let outer = self.info.tactic_elaborator.take();
+        let shown = self.goals_shown(stx, &before.goals);
         self.push_info_frame();
         let r = f(self, goals);
         self.prune(goals);
@@ -387,7 +389,7 @@ impl<C: Core> Elab<C> {
         };
         let dump = dump_before.map(|before| (before, crate::tactic_dump::goals(self, &after.goals)));
         // For the comparison with Lean's goals: the node's goals, kept with the node.
-        let step = crate::tactic_dump::step(self, stx, &after.goals, r.is_err());
+        let step = crate::tactic_dump::step(self, stx, &after.goals, r.is_err()).or_else(|| self.record_goals(stx, shown, &after.goals));
         let info = super::info_tree::Info::Tactic { elaborator, stx: stx.clone(), before, after, step };
         if let Some((before, after)) = dump {
             let error = r.as_ref().err().map(|e| format!("{e:?}"));
@@ -411,7 +413,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// Lean's `saveTacticInfoForToken`: a node for a token that has a position, the goals unchanged.
-    fn token_info(&mut self, token: &Syntax, kind: Name, goals: &mut Goals) -> R<()> {
+    pub(super) fn token_info(&mut self, token: &Syntax, kind: Name, goals: &mut Goals) -> R<()> {
         if token.head_pos().is_none() {
             return Ok(());
         }
@@ -1103,6 +1105,9 @@ impl<C: Core> Elab<C> {
     /// Lean's `evalSepTactics` on the items of a sequence of kind `kind`: the tactics, and a node for each separator
     /// with a position (`saveTacticInfoForToken`).
     fn eval_seq_items(&mut self, items: &Syntax, kind: Name, goals: &mut Goals) -> R<()> {
+        if self.keeps_steps_of(items) {
+            return self.eval_kept_items(items, kind, goals);
+        }
         let outer = self.suppress_elab_errors;
         // Whether the items from `i` on have `missing` syntax, when errors are suppressed.
         let missing_from: Vec<bool> = if outer {

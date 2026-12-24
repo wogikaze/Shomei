@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 #[cfg(feature = "meta-profile")]
 pub(crate) mod profile;
+pub mod arena;
 pub mod aux;
 mod ex;
 pub use ex::{catch, none_on_error, raise_pending, swap_pending, take_deferred, take_pending, take_swallowed, has_pending, Pending, Caught, Ex, Runtime, RuntimeLimit, RuntimeParts, R};
@@ -1990,6 +1991,8 @@ pub struct Meta {
     pub data_names: u32,
     pub(crate) environment_limit: usize,
     realization_parent: Option<realize::Parent>,
+    /// The declaration's terms stay when it ends: proof states kept of it are made of them (`elab::steps`).
+    pub(crate) keep_scratch: bool,
 }
 
 pub type Found = Arc<std::cell::RefCell<FoundSet>>;
@@ -2245,6 +2248,7 @@ impl Meta {
             searched_hidden: Default::default(),
             environment_limit: usize::MAX,
             realization_parent: None,
+            keep_scratch: false,
             data_names: 0,
         };
         m.st.set_checkpoint();
@@ -2318,8 +2322,10 @@ impl Meta {
         self.fvbound.clear();
         self.lazy_lets.clear();
         self.lazy_let_xs.clear();
-        self.st.ex.rewind();
-        self.st.lv.rewind();
+        if !self.keep_scratch {
+            self.st.ex.rewind();
+            self.st.lv.rewind();
+        }
     }
 
     /// `reset` of a declaration's settings only, its terms, contexts and metavariables kept (a declaration of a

@@ -47,6 +47,8 @@ pub mod instances;
 pub mod match_elab;
 pub mod matcher;
 pub mod solve_overlap;
+pub mod steps;
+pub mod display_info;
 pub mod pattern_vars;
 pub mod meta_cases;
 pub mod method_specs;
@@ -510,6 +512,12 @@ pub struct Elab<C: Core> {
     messages: log::MessageLog,
     /// The taking apart of proofs into independent parts, when asked for.
     pub sub_proofs: Option<Box<sub_proof::SubProofs>>,
+    /// The proof states kept from one elaboration to the next, when asked for.
+    pub steps: Option<Box<steps::Steps<C>>>,
+    /// What is recorded of a declaration for an editor, when asked for.
+    pub display: Option<Box<display_info::Recorder>>,
+    /// The messages of the last command, with their places.
+    pub said: Vec<crate::editor::Said>,
     /// The message logs of the command's snapshot tasks (`Core.logSnapshotTask`), used only when the
     /// Lean meta runtime is unloaded (otherwise native tasks append directly to `messages.snapshot_tasks`).
     task_logs: Vec<TaskLog>,
@@ -1089,6 +1097,9 @@ impl<C: Core> Elab<C> {
             reference: Syntax::missing(),
             messages: Default::default(),
             sub_proofs: None,
+            steps: None,
+            display: None,
+            said: Vec::new(),
             defer_task_logs: false,
             task_logs: Vec::new(),
             task_had_err_or_sorry: false,
@@ -1419,7 +1430,8 @@ impl<C: Core> Elab<C> {
     fn undo_aux(&mut self, mut r: decl::AuxRestore) { self.exchange_aux(&mut r); }
 
     pub fn reset(&mut self) {
-        let large_scratch = self.in_file && self.m.st_ref().ex.local_len() >= 1 << 20;
+        self.keep_or_drop_steps();
+        let large_scratch = self.in_file && self.steps.is_none() && self.m.st_ref().ex.local_len() >= 1 << 20;
         // The info trees recorded so far outlive the declaration's terms as Lean's.
         self.freeze_info_trees();
         let forwarded = lean_meta::in_forwarded_command::<C>();

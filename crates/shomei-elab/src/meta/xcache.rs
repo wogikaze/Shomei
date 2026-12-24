@@ -874,7 +874,31 @@ fn bi_code(bi: BI) -> u32 {
     bi.code() as u32
 }
 
+/// Answers taken out of a cache, to be put back ([`XCache::take_answers`]): what they were found under, and each
+/// with its key, in the order they were stored.
+pub(crate) struct Answers {
+    under: (u64, u32),
+    found: Vec<(Vec<u32>, (Option<XAnswer>, u64, super::Found, u32, u64))>,
+}
+
 impl XCache {
+    /// The answers stored after the first `stored` ones.
+    pub(crate) fn answers_since(&self, stored: u64) -> Answers {
+        let mut found: Vec<_> = if self.stored == stored { Vec::new() } else { self.map.iter().filter(|(_, a)| a.4 > stored).map(|(k, a)| (k.clone(), a.clone())).collect() };
+        found.sort_unstable_by_key(|(_, a)| a.4);
+        Answers { under: (self.red_version, self.shape_generation), found }
+    }
+    /// Store the answers again, unless what they were found under has changed (their keys may then mean another
+    /// problem).
+    pub(crate) fn take_answers(&mut self, answers: &Answers) {
+        if answers.under != (self.red_version, self.shape_generation) {
+            return;
+        }
+        for (key, answer) in &answers.found {
+            self.stored += 1;
+            self.map.insert(key.clone(), (answer.0.clone(), answer.1, answer.2.clone(), answer.3, self.stored));
+        }
+    }
     pub(crate) fn freeze_for_lane(&mut self) {
         self.inst_prefixes.freeze_for_lane();
         self.scoped.freeze_for_lane();

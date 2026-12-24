@@ -171,6 +171,19 @@ impl Host {
         Ok(messages(&run(&mut command, timeout)?))
     }
 
+    /// Compile the file `source`, a module by its place under `root`, with the official Lean on the dependencies of
+    /// the project: the messages Lean has for it.  The module is written to `olean` when there is no error.
+    pub fn compile_file(&self, workspace: &Workspace, root: &Path, source: &Path, olean: &Path, options: &[(String, String)], timeout: Duration) -> Result<Vec<Message>> {
+        let mut command = self.lean.command(&self.lean.lean());
+        command.arg("--json").arg("-R").arg(root).arg("-o").arg(olean);
+        for (name, value) in options {
+            command.arg("-D").arg(format!("{name}={value}"));
+        }
+        command.arg(source).current_dir(root);
+        command.env("LEAN_PATH", std::env::join_paths(workspace.lean_path(&self.lean)).map_err(|e| HostError(e.to_string()))?);
+        Ok(messages(&run(&mut command, timeout)?))
+    }
+
     /// Elaborate the file at `path` with the official Lean and nothing but its own libraries, from the file's
     /// directory, with the Lean options `options`: the messages Lean has for it.
     pub fn elaborate_alone(&self, path: &Path, options: &[(String, String)], timeout: Duration) -> Result<Vec<Message>> {

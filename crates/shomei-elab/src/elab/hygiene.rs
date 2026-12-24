@@ -116,6 +116,27 @@ pub(crate) struct SavedQuotScope {
     realizing: bool,
 }
 
+/// The quotation context names are made in.
+pub(super) fn quotation_index() -> (Option<u32>, bool) {
+    QUOT.with(|q| {
+        let q = q.borrow();
+        (q.idx, q.realizing)
+    })
+}
+
+/// The indices taken so far: a command that is given up gives back those it took ([`return_quotations`]), so that the
+/// same command elaborated again makes the same names.
+#[derive(Clone)]
+pub(crate) struct TakenQuotations(Arc<rustc_hash::FxHashSet<u32>>);
+
+pub(crate) fn taken_quotations() -> TakenQuotations {
+    QUOT.with(|q| TakenQuotations(q.borrow().used.clone()))
+}
+
+pub(crate) fn return_quotations(taken: &TakenQuotations) {
+    QUOT.with(|q| q.borrow_mut().used = taken.0.clone());
+}
+
 pub(crate) fn save_quot_scope() -> SavedQuotScope {
     QUOT.with(|q| {
         let q = q.borrow();

@@ -29,7 +29,7 @@ impl Info {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 #[derive(serde::Serialize, serde::Deserialize)]
 pub enum Stx {
     Missing,

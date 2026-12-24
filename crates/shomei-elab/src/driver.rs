@@ -74,12 +74,40 @@ pub struct Saved {
     namespaces: (crate::elab::PersistentSet<Name>, usize),
     /// The instance answers kept for later declarations so far.
     answers: u64,
+    /// What the names a command makes for itself depend on.
+    quotations: crate::elab::hygiene::TakenQuotations,
+    fresh: (u64, u64),
+}
+
+/// The bytes a text of a goal may have.
+pub const TEXT_LIMIT: usize = 1 << 14;
+
+/// The binder kinds of a constant's arguments, from its type.
+pub(crate) fn binder_kinds(m: &Meta, c: Name) -> Vec<crate::expr::BI> {
+    let mut out = Vec::new();
+    let Some(constant) = m.env.get_eager(c) else { return out };
+    let mut ty = constant.ty;
+    while let crate::expr::E::Pi(_, bi, _, body) = m.st.get(ty) {
+        out.push(bi);
+        ty = body;
+    }
+    out
+}
+
+/// What a look at the goals of a proof gave ([`FileElab::look`]).
+pub struct Looked {
+    /// The goals after the last tactic; none when it was not reached.
+    pub reached: Option<crate::elab::steps::Reached>,
+    /// Of each text tried, whether it reads as the term it was written for.
+    pub agreed: Vec<bool>,
+    pub errors: Vec<String>,
+    pub unsupported: Vec<String>,
 }
 
 /// The elaborator of one file.
 pub struct FileElab {
-    e: Elab<Meta>,
-    src: Arc<str>,
+    pub(crate) e: Elab<Meta>,
+    pub(crate) src: Arc<str>,
     /// What the whole file is elaborated under that is not supported (an option of the project that the engine
     /// has no setting for): said of every command.
     always: Vec<String>,
@@ -444,7 +472,7 @@ impl FileElab {
         // is when the next command begins.
         self.e.reset();
         let e = &self.e;
-        Saved { environment: e.m.environment_checkpoint(), kept: e.kept_mark(), namespaces: (e.file_namespaces.clone(), e.new_namespaces.len()), answers: e.m.xcache.stored }
+        Saved { environment: e.m.environment_checkpoint(), kept: e.kept_mark(), namespaces: (e.file_namespaces.clone(), e.new_namespaces.len()), answers: e.m.xcache.stored, quotations: crate::elab::hygiene::taken_quotations(), fresh: e.m.fresh_counters() }
     }
 
     /// Give up what was added to the environment since `saved` was taken.
@@ -459,6 +487,41 @@ impl FileElab {
         e.forget_kept_since(saved.kept);
         e.file_namespaces = saved.namespaces.0.clone();
         e.new_namespaces.truncate(saved.namespaces.1);
+        crate::elab::hygiene::return_quotations(&saved.quotations);
+        e.m.set_fresh_counters(saved.fresh);
+    }
+
+    /// Keep the states of proofs, at most `most`, for later elaborations to go on from ([`crate::elab::steps`]).
+    /// The elaborations record no information for display: a state is kept without what was recorded on the way.
+    pub fn keep_steps(&mut self, most: usize) {
+        self.e.info.enabled = false;
+        self.e.steps = Some(Box::new(crate::elab::steps::Steps::new(most)));
+    }
+
+    /// The elaborator is at the environment the caller numbers `place`: kept states are of the environment they were
+    /// made in.
+    pub fn enter_place(&mut self, place: u64) {
+        if let Some(steps) = &mut self.e.steps {
+            steps.enter(place);
+        }
+    }
+
+    /// Of the proofs elaborated since [`FileElab::enter_place`]: how many tactics were taken from kept states, and
+    /// how many were run.
+    pub fn steps(&self) -> (usize, usize) {
+        self.e.steps.as_ref().map_or((0, 0), |s| (s.taken, s.run))
+    }
+
+    /// The goals after the last tactic of the proof of the command `stx`, a declaration whose proof is a `by` block.
+    /// Nothing of the command stays.
+    pub fn look(&mut self, stx: &Stx, syntax: Syntax, look: crate::elab::steps::Look) -> Looked {
+        self.e.steps.as_mut().expect("the states of proofs are kept").look = Some(look);
+        let before = self.checkpoint();
+        let outcome = self.command(stx, syntax);
+        self.restore(&before);
+        let look = self.e.steps.as_mut().and_then(|s| s.look.take());
+        let (reached, agreed) = look.map(|l| (l.reached, l.agreed)).unwrap_or_default();
+        Looked { reached, agreed, errors: outcome.errors, unsupported: outcome.unsupported }
     }
 
     /// Limit the elaboration of one command: `steps` thousands of the elaborator's steps (Lean's

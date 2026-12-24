@@ -33,7 +33,7 @@ impl Entry {
 }
 
 /// A direct import and the flags controlling the visibility of parser entries.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Import<T = String> {
     pub module: T,
     pub exported: bool,

@@ -15,6 +15,7 @@ pub mod build;
 pub mod core;
 pub mod display;
 pub mod driver;
+pub mod editor;
 pub mod elab;
 pub mod env;
 pub mod expr;

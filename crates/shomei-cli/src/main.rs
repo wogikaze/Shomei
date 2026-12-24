@@ -35,7 +35,9 @@ Commands:
   export -o FILE        Write the checked environment as NDJSON or susz
   report                Show the breakdown of the last run
   serve                 Answer requests on standard input (JSON-RPC 2.0, one a
-                        line): env/open, check, check/batch, query/type, …
+                        line): env/open, check, check/batch, proof/start, …
+  lsp                   Serve an editor on standard input (the Language Server
+                        Protocol)
   diff LEFT RIGHT       Compare two directories of host files declaration by declaration
 
 Options:
@@ -477,20 +479,45 @@ fn diff(dirs: &[String]) -> Result<u8, Failure> {
     Ok(if agrees { 0 } else { 1 })
 }
 
+/// The pack of the project here, and the project.
+fn pack_of_project(args: &Args) -> Option<(Context, PathBuf)> {
+    let context = context(args).ok()?;
+    let modules = project_modules(&context.workspace, &[]).ok()?;
+    let roots = match &args.pack_roots {
+        Some(roots) => roots.clone(),
+        None => dependency_roots(&context.workspace, &context.host, &modules).ok()?,
+    };
+    let pack = locate(&context.workspace, &roots).ok()?.pack;
+    Some((context, pack))
+}
+
+/// `shomei lsp`: the language server on standard input and output (`toolchain/lsp.md`).
+fn lsp(args: &Args) -> Result<u8, Failure> {
+    let project = pack_of_project(args);
+    let Some(pack) = args.pack.clone().or_else(|| project.as_ref().map(|(_, pack)| pack.clone())) else {
+        return usage("lsp: no project here, and no --pack");
+    };
+    let sources = project.as_ref().map(|(context, _)| shomei_build::pack_build::source_roots(&context.workspace, &context.host)).unwrap_or_default();
+    let settings = shomei_build::lsp::Settings { pack, sources, host: project.as_ref().filter(|_| args.fallback.as_deref() != Some("none")).map(|(context, _)| context.host.clone()), workspace: project.map(|(context, _)| context.workspace) };
+    shomei_build::lsp::serve(settings, std::io::stdin().lock(), std::io::stdout());
+    Ok(0)
+}
+
 /// `shomei serve`: the server on standard input and output (`toolchain/server-api.md`).
 fn serve(args: &Args) -> Result<u8, Failure> {
     // The pack `env/open` opens when it names none: the one given, or the one of the project here.
-    let of_project = || -> Option<PathBuf> {
-        let context = context(args).ok()?;
-        let modules = project_modules(&context.workspace, &[]).ok()?;
-        let roots = match &args.pack_roots {
-            Some(roots) => roots.clone(),
-            None => dependency_roots(&context.workspace, &context.host, &modules).ok()?,
-        };
-        locate(&context.workspace, &roots).ok().map(|location| location.pack)
-    };
-    let pack = args.pack.clone().or_else(of_project);
-    let server = shomei_build::server::Server::new(args.jobs.unwrap_or_else(shomei_build::read::default_threads), pack);
+    let project = pack_of_project(args);
+    let pack = args.pack.clone().or_else(|| project.as_ref().map(|(_, pack)| pack.clone()));
+    let jobs = args.jobs.unwrap_or_else(shomei_build::read::default_threads);
+    let server = shomei_build::server::Server::new(jobs, pack);
+    // The host is there for what Shomei does not support, unless it is not wanted.  (Each request says itself what is
+    // to go there.)
+    if args.fallback.as_deref() != Some("none")
+        && let Some((context, _)) = &project
+        && let Ok(side) = shomei_build::fallback::Side::new(&context.host, &context.workspace, jobs.div_ceil(4), args.timeout.unwrap_or(Duration::from_secs(600)))
+    {
+        server.set_host(side);
+    }
     server.serve(std::io::stdin().lock(), std::io::stdout());
     Ok(0)
 }
@@ -513,7 +540,8 @@ fn run(raw: &[String]) -> Result<u8, Failure> {
         "report" => report(&args),
         "diff" => diff(rest),
         "serve" => serve(&args),
-        "build" | "lsp" => usage(format!("{command}: not available yet in this version")),
+        "lsp" => lsp(&args),
+        "build" => usage(format!("{command}: not available yet in this version")),
         other => usage(format!("unknown command `{other}` (see --help)")),
     }
 }

@@ -194,6 +194,7 @@ impl<C: Core> Elab<C> {
     /// The texts of the errors logged since the last call: the log is taken.
     pub fn logged_errors(&mut self) -> Vec<String> {
         let log = std::mem::take(&mut self.messages);
+        self.said = log.iter().filter(|m| !m.silent).map(|m| crate::editor::Said::of(m)).collect();
         log.iter().filter(|m| m.severity == Severity::Error).map(|m| m.text.get().cloned().unwrap_or_default()).collect()
     }
 

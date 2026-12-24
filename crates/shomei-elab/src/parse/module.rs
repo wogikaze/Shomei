@@ -41,6 +41,20 @@ pub struct Mark {
     has_leading: bool,
 }
 
+impl Mark {
+    /// The place in the text.
+    pub fn at(&self) -> u32 {
+        self.pos
+    }
+    /// The same mark in a text where what is there has moved by `shift` bytes.
+    pub fn moved(self, shift: i64) -> Mark {
+        Mark { pos: (self.pos as i64 + shift) as u32, ..self }
+    }
+    pub fn same_but_for_place(&self, other: &Mark) -> bool {
+        self.recovering == other.recovering && self.has_leading == other.has_leading
+    }
+}
+
 impl File {
     pub fn new(src: &str) -> File {
         File { src: src.into(), lines: line_starts(src), pos: 0, recovering: false, has_leading: true, unsupported: FxHashMap::default(), lean_error: None, needed: Vec::new(), needed_scoped: Vec::new(), errors: Vec::new(), verso: false, verso_module: None }
@@ -191,9 +205,17 @@ pub struct Frontend {
 }
 
 /// A frontend's parser state (`Frontend::save`).
+#[derive(Clone)]
 pub struct Saved {
     scopes: Vec<Arc<Scope>>,
     delimits_local: Vec<bool>,
+}
+
+impl Saved {
+    /// Whether two states that come from one are the same: they share what no command between them has changed.
+    pub fn same(&self, other: &Saved) -> bool {
+        self.delimits_local == other.delimits_local && self.scopes.len() == other.scopes.len() && self.scopes.iter().zip(&other.scopes).all(|(a, b)| Arc::ptr_eq(a, b) || a.same(b))
+    }
 }
 
 impl Frontend {

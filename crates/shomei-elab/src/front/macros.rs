@@ -126,23 +126,32 @@ pub enum Expansion {
     To(Syntax),
 }
 
+#[derive(Clone)]
 pub struct Macros {
     /// Innermost level last.
     levels: Vec<Level>,
     /// Whether each level delimits `local` entries (`ScopedEnvExtension.State.delimitsLocal`).
     delimits_local: Vec<bool>,
-    scoped: FxHashMap<Name, Vec<Item>>,
+    scoped: Arc<FxHashMap<Name, Vec<Item>>>,
     /// The same entries by their kind.
     scoped_by_kind: ScopedItems,
 }
 
 impl Default for Macros {
     fn default() -> Self {
-        Self { levels: vec![Level::default()], delimits_local: vec![true], scoped: FxHashMap::default(), scoped_by_kind: im::HashMap::new() }
+        Self { levels: vec![Level::default()], delimits_local: vec![true], scoped: Default::default(), scoped_by_kind: im::HashMap::new() }
     }
 }
 
 impl Macros {
+    /// Whether two states of the macros that come from one are the same: they share what nothing was added to.
+    pub(super) fn same(&self, other: &Macros) -> bool {
+        self.delimits_local == other.delimits_local
+            && Arc::ptr_eq(&self.scoped, &other.scoped)
+            && self.levels.len() == other.levels.len()
+            && self.levels.iter().zip(&other.levels).all(|(a, b)| a.macros.ptr_eq(&b.macros) && a.elabs.ptr_eq(&b.elabs) && a.outside_elabs.ptr_eq(&b.outside_elabs) && (a.active.ptr_eq(&b.active) || a.active == b.active))
+    }
+
     fn top(&mut self) -> &mut Level {
         self.levels.last_mut().expect("a level")
     }
@@ -184,7 +193,7 @@ impl Macros {
         // Lean's `stateStackModify`: the top, and each level below a top that does not delimit local entries.
         let local_from = self.delimits_local.iter().rposition(|&d| d).unwrap_or(0);
         if let Kind::Scoped(ns) = how {
-            self.scoped.entry(ns).or_default().push(item.clone());
+            Arc::make_mut(&mut self.scoped).entry(ns).or_default().push(item.clone());
             let kind = match &item {
                 Item::Macro(m) => m.kind,
                 Item::Elab(kind, _) => *kind,

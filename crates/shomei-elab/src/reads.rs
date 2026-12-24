@@ -42,6 +42,13 @@ impl Arrived {
 }
 
 impl ReadSet {
+    fn add(&mut self, other: &ReadSet) {
+        self.names.extend(other.names.iter().copied());
+        self.classes.extend(other.classes.iter().copied());
+        self.class_bits |= other.class_bits;
+        self.namespaces.extend(other.namespaces.iter().copied());
+    }
+
     /// Whether what was read may be about what arrived.
     pub fn meets(&self, arrived: &Arrived) -> bool {
         arrived.everything
@@ -62,18 +69,36 @@ pub fn class_bits_of(lean_hash: u64) -> u64 {
 thread_local! {
     static ON: Cell<bool> = const { Cell::new(false) };
     static READS: RefCell<ReadSet> = RefCell::new(ReadSet::default());
+    /// What was read before the last [`cut`].
+    static BEFORE: RefCell<ReadSet> = RefCell::new(ReadSet::default());
 }
 
 /// Start recording what is read on this thread, from nothing.
 pub fn begin() {
     READS.with(|r| *r.borrow_mut() = ReadSet::default());
+    BEFORE.with(|r| *r.borrow_mut() = ReadSet::default());
     ON.with(|on| on.set(true));
 }
 
 /// Stop recording: what was read since [`begin`].
 pub fn take() -> ReadSet {
     ON.with(|on| on.set(false));
-    READS.with(|r| std::mem::take(&mut *r.borrow_mut()))
+    let mut all = BEFORE.with(|r| std::mem::take(&mut *r.borrow_mut()));
+    READS.with(|r| all.add(&std::mem::take(&mut *r.borrow_mut())));
+    all
+}
+
+/// What was read since the last cut (or [`begin`]), for a part of the elaboration that may be taken over by a later
+/// one: whoever takes it over notes the same ([`note_all`]).  It stays among what is recorded.
+pub fn cut() -> ReadSet {
+    let part = READS.with(|r| std::mem::take(&mut *r.borrow_mut()));
+    BEFORE.with(|r| r.borrow_mut().add(&part));
+    part
+}
+
+/// All of `reads` was read, in an elaboration that is taken over.
+pub fn note_all(reads: &ReadSet) {
+    note(|r| r.add(reads));
 }
 
 #[inline]
