@@ -93,9 +93,11 @@ fn steps(command: &str) -> Option<(String, Vec<String>)> {
     let (statement, proof) = command.split_once(" := by\n")?;
     let mut tactics: Vec<String> = Vec::new();
     for line in proof.lines() {
-        let indent = line.len() - line.trim_start().len();
+        // Under the first line of the tactic, where the server puts it.
+        let empty = line.trim().is_empty();
+        let (indent, line) = (line.len() - line.trim_start().len(), line.get(2..).unwrap_or_default());
         match tactics.last_mut() {
-            _ if indent < 2 && !line.is_empty() => return None,
+            _ if indent < 2 && !empty => return None,
             // What goes on with the tactic before it.
             Some(last) if indent != 2 || line.trim_start().starts_with("<;>") || line.trim_start().starts_with('|') => {
                 last.push('\n');
@@ -105,6 +107,12 @@ fn steps(command: &str) -> Option<(String, Vec<String>)> {
         }
     }
     (!tactics.is_empty()).then(|| (statement.to_string(), tactics))
+}
+
+/// The tactics as the lines of a block again.
+fn whole(tactics: &[String]) -> String {
+    let lines: Vec<String> = tactics.iter().flat_map(|t| t.split('\n')).map(|l| if l.is_empty() { String::new() } else { format!("  {l}") }).collect();
+    lines.join("\n")
 }
 
 fn shown(checked: &Checked) -> Vec<(Vec<String>, Status, Vec<String>, Vec<String>)> {
@@ -194,7 +202,7 @@ fn a_file_of_a_corpus_edited() {
         let longest = commands.iter().filter_map(|c| steps(c).map(|(_, s)| s)).max_by_key(Vec::len).expect("the file has a proof");
         let places: Vec<(&str, &String)> = vec![("the end", longest.last().unwrap()), ("the middle", &longest[longest.len() / 2])];
         for (place, tactic) in places {
-            let at = text.find(&format!("\n{tactic}\n")).expect("the tactic is in the file") + 1;
+            let at = text.find(&format!("\n{}\n", whole(std::slice::from_ref(tactic)))).expect("the tactic is in the file") + 1;
             for (what, insert) in [("skip", "  skip\n"), ("a tactic in error", "  exact Nat.zero\n"), ("nothing", "")] {
                 let edited = format!("{}{insert}{}", &text[..at], &text[at..]);
                 document.work = Work::default();
@@ -246,9 +254,9 @@ fn latency_of_candidates() {
                 && server.check(snapshot, command, &apart, false).unwrap().status() == Status::Checked
             {
                 theorems += 1;
-                let short = format!("{statement} := by\n{}", if tactics.len() > 1 { tactics[..tactics.len() - 1].join("\n") } else { "  skip".into() });
+                let short = format!("{statement} := by\n{}", if tactics.len() > 1 { whole(&tactics[..tactics.len() - 1]) } else { "  skip".into() });
                 let last = format!("{command}\n  exact Nat.zero");
-                let first = format!("{statement} := by\n  exact Shomei.no_such_name\n{}", tactics.join("\n"));
+                let first = format!("{statement} := by\n  exact Shomei.no_such_name\n{}", whole(&tactics));
                 let mut time = |kind: usize, source: &str, limits: &Limits, stands: bool| {
                     let started = Instant::now();
                     let found = server.check(snapshot, source, limits, false).unwrap();

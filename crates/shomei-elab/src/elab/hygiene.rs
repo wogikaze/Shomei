@@ -116,6 +116,11 @@ pub(crate) struct SavedQuotScope {
     realizing: bool,
 }
 
+/// The commands from here on are of another file: no index is taken.
+pub(crate) fn begin_file() {
+    QUOT.with(|q| *q.borrow_mut() = Quot::default());
+}
+
 /// The quotation context names are made in.
 pub(super) fn quotation_index() -> (Option<u32>, bool) {
     QUOT.with(|q| {

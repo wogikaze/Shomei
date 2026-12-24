@@ -84,6 +84,13 @@ pub fn making<P>(path: &Path, make: impl FnOnce() -> Result<P>) -> Result<P> {
     make()
 }
 
+/// `open`, with nobody making the pack at `path` or the data beside it meanwhile.  Where no lock can be made (a pack in
+/// a directory that is not written to) nobody makes packs either.
+pub fn reading<P>(path: &Path, open: impl FnOnce() -> Result<P>) -> Result<P> {
+    let _reading = lock_of(path, std::fs::File::lock_shared).ok();
+    open()
+}
+
 /// What `find` opens of the pack at `path` and the data beside it, or else what `make` makes and opens.
 ///
 /// The pack and its data are files of their own, written one after the other.  One process at a time makes them,

@@ -92,7 +92,7 @@ const PROOFS: &[(&str, &[&str])] = &[
 ];
 
 fn whole(statement: &str, tactics: &[&str]) -> String {
-    format!("{statement} := by\n{}", tactics.join("\n"))
+    format!("{statement} := by\n  {}", tactics.join("\n").replace('\n', "\n  "))
 }
 
 /// Each proof step by step, then at once: with the kept states and from its beginning, the same proof.
@@ -282,7 +282,7 @@ fn candidates_share_their_beginnings() {
     // One that begins otherwise, one with another statement, one with the same tactics at other places.
     sources.push(whole(statement, &["exact ⟨by omega, by omega⟩"]));
     sources.push(whole(&statement.replace("a ≤ c + 1", "a ≤ c + 2"), &[&begin[..], ends[0]].concat()));
-    sources.push(whole(statement, &[&begin[..], ends[0]].concat()).replace("constructor", "  \nconstructor"));
+    sources.push(whole(statement, &[&begin[..], ends[0]].concat()).replace("  constructor", "\n  constructor"));
     let apart: Vec<shomei_build::server::Checked> = sources.iter().map(|s| server.check(snapshot, s, &Limits { apart: true, ..Limits::default() }, false).unwrap()).collect();
     assert!(apart.iter().all(|c| c.steps == (0, 0)));
     for round in 0..3 {
@@ -306,7 +306,7 @@ fn candidates_share_their_beginnings() {
 fn a_budget_counts_the_steps_taken_over() {
     let Some((server, snapshot)) = server(1) else { return };
     let heavy: Vec<String> = (0..12).map(|i| format!("have h{i} : (List.replicate 60 {i}).length = 60 := by decide")).collect();
-    let source = format!("theorem H.c : True := by\n{}\ntrivial", heavy.join("\n"));
+    let source = format!("theorem H.c : True := by\n  {}\n  trivial", heavy.join("\n  "));
     let mut least = None;
     for steps in [20, 40, 80, 160, 320, 640, 1280, 2560] {
         let limits = Limits { steps: Some(steps), ..Limits::default() };
@@ -378,7 +378,7 @@ fn steps_over_json_rpc() {
     let done = ask("proof/finish", json!({"proof": batch["result"]["results"][2]["proof"]}));
     assert_eq!(done["result"]["status"], "checked", "{done}");
     assert_eq!(done["result"]["declarations"][0]["names"][0], "J.a");
-    assert_eq!(done["result"]["source"], "theorem J.a (n : Nat) (h : 0 < n) : n ≠ 0 := by\nomega");
+    assert_eq!(done["result"]["source"], "theorem J.a (n : Nat) (h : 0 < n) : n ≠ 0 := by\n  omega");
     assert_eq!(ask("proof/release", json!({"proof": proof}))["result"]["released"], true);
     assert!(ask("proof/tactic", json!({"proof": proof, "tactic": "omega"}))["error"]["message"].as_str().unwrap().contains("no proof state"));
     assert!(ask("proof/start", json!({"snapshot": snapshot}))["error"]["message"].as_str().unwrap().contains("missing"));

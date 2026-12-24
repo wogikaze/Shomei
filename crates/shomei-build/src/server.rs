@@ -742,8 +742,16 @@ pub(crate) struct Loaded {
 
 impl Loaded {
     pub(crate) fn open(path: &Path) -> Result<Loaded, String> {
-        let opened = pack::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let info = crate::elab_data::open(path, &opened.info).map_err(|e| e.0)?;
+        if !path.is_file() {
+            return Err(format!("{}: no such pack", path.display()));
+        }
+        // Nobody makes the pack while it is opened with the data beside it.
+        let (opened, info) = crate::elab_data::reading(path, || {
+            let opened = pack::open(path).map_err(|e| shomei_host::HostError(format!("{}: {e}", path.display())))?;
+            let info = crate::elab_data::open(path, &opened.info)?;
+            Ok((opened, info))
+        })
+        .map_err(|e| e.0)?;
         let pack::Pack { env, parser, macros, .. } = opened;
         let env = Arc::new(env);
         let session = Session::of_pack(env.clone(), parser.as_slice(), macros.as_slice())?;

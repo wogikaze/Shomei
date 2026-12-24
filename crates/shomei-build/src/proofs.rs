@@ -121,7 +121,7 @@ pub(crate) fn open(loaded: &mut Loaded, position: &Position, source: &str) -> Re
     let source = source.trim();
     let bare = source.strip_suffix("by").map(str::trim_end).and_then(|s| s.strip_suffix(":=")).or_else(|| source.strip_suffix(":=")).unwrap_or(source).trim_end();
     // A statement on its own: with a proof it reads as a declaration.
-    let whole = the_command(loaded, position, &format!("{bare} := by\nskip"));
+    let whole = the_command(loaded, position, &format!("{bare} := by\n  skip"));
     if let Ok((_, stx, _)) = &whole
         && block(position.elab.names(), stx).is_some_and(|(by, items)| items.len() == 1 && span(by).is_some_and(|(at, _)| at == position.text.len() + bare.len() + 4))
     {
@@ -325,7 +325,17 @@ fn step_json(step: &Step) -> Value {
 
 /// `tactic` with its lines after the first moved to stand under a first line in the column `column`.
 fn indented(tactic: &str, column: usize) -> String {
-    tactic.trim().replace('\n', &format!("\n{}", " ".repeat(column)))
+    let mut out = String::new();
+    for (i, line) in tactic.trim().lines().enumerate() {
+        if i > 0 {
+            out.push('\n');
+            if !line.trim().is_empty() {
+                out.push_str(&" ".repeat(column));
+            }
+        }
+        out.push_str(line);
+    }
+    out
 }
 
 impl ProofState {
@@ -369,9 +379,9 @@ impl Server {
         };
         let (state, last) = match opened {
             Opened::Statement(statement) => {
-                let source = format!("{statement} := by\nskip");
+                let source = format!("{statement} := by\n  skip");
                 let at = source.len() - "skip".len();
-                (ProofState { snapshot, data, source, blank: Some(at), column: 0, open: 0 }, at)
+                (ProofState { snapshot, data, source, blank: Some(at), column: 2, open: 0 }, at)
             }
             Opened::Block { before, column, empty: true } => {
                 let at = before.len();

@@ -167,6 +167,7 @@ impl FileElab {
         let env = Env::of_store(store.clone());
         let mut m = Meta::new(st, env, info);
         crate::elab::lean_meta::take_unsupported();
+        crate::elab::hygiene::begin_file();
         m.project_opts = Default::default();
         m.project_opts.set("Elab.async", "true");
         for (name, value) in options {

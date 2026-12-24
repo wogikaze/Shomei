@@ -70,10 +70,16 @@ fn on_a_deep_stack(f: impl FnOnce() + Send + 'static) {
 
 /// What a run from the beginning tells of the text.
 fn afresh(pack: &Path, text: &str) -> Vec<Report> {
-    let mut document = Document::open(pack, "Main", Vec::new()).unwrap();
-    document.edit(text);
-    document.finish();
-    document.reports()
+    // On a thread of its own, as every open file is: what elaboration keeps by thread is the file's.
+    std::thread::scope(|scope| {
+        let run = || {
+            let mut document = Document::open(pack, "Main", Vec::new()).unwrap();
+            document.edit(text);
+            document.finish();
+            document.reports()
+        };
+        std::thread::Builder::new().stack_size(shomei_elab::stack::STACK_BYTES).spawn_scoped(scope, run).unwrap().join().unwrap()
+    })
 }
 
 /// The work done by `f`.
@@ -382,7 +388,7 @@ fn an_editor_over_the_protocol() {
     assert!(hover["contents"]["value"].as_str().unwrap().starts_with("```lean\ndouble : Nat → Nat\n```\n***\nTwice 𝟚."), "{hover}");
     let hover = client.ask("textDocument/hover", at(7, 18));
     let shown = hover["contents"]["value"].as_str().unwrap();
-    assert!(shown.starts_with("```lean\nNat.add_comm : ∀ (n m : Nat), n + m = m + n\n```") && shown.contains("*import Init."), "{shown}");
+    assert!(shown.starts_with("```lean\nNat.add_comm : ∀ (n : Nat), ∀ (m : Nat), n + m = m + n\n```") && shown.contains("*import Init."), "{shown}");
     let hover = client.ask("textDocument/hover", at(8, 8));
     assert_eq!(hover["contents"]["value"], "```lean\nh : a + a = a + a\n```", "{hover}");
     // Definitions.

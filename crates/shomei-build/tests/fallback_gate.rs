@@ -75,7 +75,7 @@ impl Project {
 /// A proof Shomei has nothing for: it runs Lean code (`native_decide`).
 const FOREIGN: &str = "theorem Shomei.foreign : 10 + 10 = 20 := by native_decide";
 /// The same with a tactic made in the fragment, and no axiom.
-const MADE_THERE: &str = "theorem Shomei.made (a b : Nat) : a + b = b + a := by\n  run_tac Lean.Elab.Tactic.evalTactic (← `(tactic| exact Nat.add_comm a b))";
+const MADE_THERE: &str = "theorem Shomei.made (a b : Nat) : a + b = b + a := by\n  run_tac Lean.Elab.Tactic.evalTactic (← `(tactic| exact Nat.add_comm _ _))";
 const FOREIGN_WRONG: &str = "theorem Shomei.wrong : 10 + 10 = 21 := by native_decide";
 const STANDS: &str = "theorem Shomei.cand (a b : Nat) : a + b + 0 = b + a := Nat.add_comm a b";
 const TYPE_ERROR: &str = "theorem Shomei.cand (a b : Nat) : a + b + 0 = b + a := Nat.mul_comm a b";
