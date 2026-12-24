@@ -351,7 +351,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// `guard <|← withNewMCtxDepth <| isDefEq f want`.
-    fn nn_guard(&mut self, f: Expr, want: Expr) -> R<()> {
+    pub(super) fn nn_guard(&mut self, f: Expr, want: Expr) -> R<()> {
         if self.with_new_mctx_depth(|me| me.m.is_def_eq(f, want))? { Ok(()) } else { self.nn_fail() }
     }
 
@@ -365,7 +365,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// The operation `op` of a type `ty : Type` by the instance `inst`, wrapped in `wrap` for the heterogeneous ones.
-    fn nn_plain_op(&mut self, op: &str, wrap: Option<&str>, ty: &str, inst: &str) -> Expr {
+    pub(super) fn nn_plain_op(&mut self, op: &str, wrap: Option<&str>, ty: &str, inst: &str) -> Expr {
         let t = self.ty_named(ty);
         let inst = self.mk_const_app(inst, &[], &[]);
         match wrap {
@@ -778,6 +778,13 @@ impl<C: Core> Elab<C> {
         let (za, na, pa) = self.to_int(int, a, ring, &ra)?;
         let rb = self.nn_derive(int, b)?;
         let e = self.m.st().apps(f, &[a, b]);
+        self.int_div_mod_by(div, e, a, (za, na, pa), b, rb)
+    }
+
+    /// `evalIntDiv` and `evalIntMod.go`: `e`, the quotient or the remainder of `a`, a number, by `b`, of the result `rb`.
+    pub(super) fn int_div_mod_by(&mut self, div: bool, e: Expr, a: Expr, (za, na, pa): (BigInt, Expr, Expr), b: Expr, rb: NRes) -> R<NRes> {
+        let int = self.ty_named("Int");
+        let ring = self.mk_const_app("Int.instRing", &[], &[]);
         // The divisor, positive, as a term with its literal.
         let (d, nb, pb, negative) = match rb {
             NRes::Nat { lit, p, .. } => {
