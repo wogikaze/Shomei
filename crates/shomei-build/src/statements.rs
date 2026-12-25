@@ -17,7 +17,8 @@
 //!
 //! For looking into a result, two switches of the environment: `SHOMEI_DEBUG_THEOREM=name` prints what Shomei and
 //! the host made of the theorems whose names end so, and `SHOMEI_SHOW_UNPLACED` what of the host's no command was
-//! found for.
+//! found for.  `SHOMEI_SHOW_COMMANDS` tells each command before it is elaborated: the last one told is the one a run
+//! stands still at.
 use crate::elab_data;
 use crate::pack_build::{PackOptions, build_pack, is_current, locate};
 use crate::project::{dependency_roots, outside_pack, project_modules};
@@ -1145,6 +1146,54 @@ fn attribute_commands(names: &Names, parsed: &shomei_elab::front::ParsedFile) ->
     out
 }
 
+/// Whether `name` is one a deriving handler gives a constant under the type it derives for: `T.ofNat` and
+/// `T.ofNat_ctorIdx` of an enumeration, `T.match_on_same_ctor` (a name with macro scopes) and its `het`.
+fn named_by_a_handler(names: &Names, name: Name) -> bool {
+    let is = |part: &shomei_elab::name::Part, text: &str| matches!(part, shomei_elab::name::Part::Str(s) if names.sym_str(*s) == text);
+    let parts = names.parts(name);
+    parts.last().is_some_and(|p| is(p, "ofNat") || is(p, "ofNat_ctorIdx")) || parts.iter().any(|p| is(p, "match_on_same_ctor"))
+}
+
+/// The declarations of `decls` that use each of those at `wanted`, by name.  A wanted one that uses another comes
+/// before it.
+fn users_of(store: &shomei_store::store::Store, decls: &[Decl], wanted: &[usize]) -> Vec<(Name, Vec<Name>)> {
+    use shomei_store::expr::E;
+    let place: FxHashMap<NameId, usize> = wanted.iter().enumerate().map(|(at, &i)| (decls[i].main_name(), at)).collect();
+    let mut users: Vec<Vec<Name>> = vec![Vec::new(); wanted.len()];
+    // Of the wanted ones, those each is used by.
+    let mut waits: Vec<Vec<usize>> = vec![Vec::new(); wanted.len()];
+    for decl in decls {
+        let mut seen: FxHashSet<shomei_store::ExprId> = FxHashSet::default();
+        let mut stack = decl.exprs();
+        let mut used: FxHashSet<usize> = FxHashSet::default();
+        while let Some(e) = stack.pop() {
+            if !seen.insert(e) {
+                continue;
+            }
+            match store.node(e).view() {
+                E::App(f, a) => stack.extend([f, a]),
+                E::Lam(_, _, t, body) | E::Pi(_, _, t, body) => stack.extend([t, body]),
+                E::Let(_, t, v, body, _) => stack.extend([t, v, body]),
+                E::MData(_, y) | E::Proj(_, _, y) => stack.push(y),
+                E::Const(n, _) => used.extend(place.get(&n)),
+                _ => {}
+            }
+        }
+        let user = decl.main_name();
+        for at in used {
+            if place.get(&user) != Some(&at) {
+                users[at].push(user.into());
+                waits[at].extend(place.get(&user));
+            }
+        }
+    }
+    let mut order: Vec<usize> = Vec::new();
+    while let Some(at) = (0..wanted.len()).find(|at| !order.contains(at) && waits[*at].iter().all(|u| order.contains(u))) {
+        order.push(at);
+    }
+    order.into_iter().map(|at| (decls[wanted[at]].main_name().into(), std::mem::take(&mut users[at]))).collect()
+}
+
 fn place(work: &ModuleWork, names: &mut Names) -> Result<Placement> {
     let (module, text, parsed) = (work.module, work.text, work.parsed);
     let store = &work.env.store;
@@ -1165,6 +1214,14 @@ fn place(work: &ModuleWork, names: &mut Names) -> Result<Placement> {
             range_of.insert(*name, offset_of(range[0], range[1]));
         }
     }
+    let private_root: Option<Name> = records.iter().find_map(|record| match record {
+        Record::DeclRanges { name, .. } if names.is_private(*name) => {
+            let parts = names.parts(*name);
+            let cut = parts.iter().position(|p| matches!(p, shomei_elab::name::Part::Num(0)))?;
+            Some(parts[..=cut].iter().fold(Name::ANON, |n, p| names.mk(n, *p)))
+        }
+        _ => None,
+    });
     // The command of a constant: the one its declaration range begins in, or that of the nearest prefix of its
     // name that has one (what a declaration makes besides itself is named under it).
     // A declaration that is public has auxiliary declarations with private names (`_private.Module.0.Name.aux`):
@@ -1177,12 +1234,25 @@ fn place(work: &ModuleWork, names: &mut Names) -> Result<Placement> {
         }
         Some(parts[cut + 1..].iter().fold(Name::ANON, |n, p| names.mk(n, *p)))
     };
-    let command_of = |names: &Names, mut name: Name| -> Option<usize> {
+    // What a deriving handler names under the type is of the command it ran for, which may be a later one.
+    let mut of_handlers: FxHashMap<Name, usize> = FxHashMap::default();
+    // And the other way about: the instance of a private type is private, its `instInhabitedT.default` is not.
+    let private_form = |names: &Names, name: Name| -> Option<Name> {
+        let own = private_root.filter(|_| name != Name::ANON && !names.is_private(name))?;
+        Some(names.parts(name).iter().fold(own, |n, p| names.mk(n, *p)))
+    };
+    let command_of = |names: &Names, of_handlers: &FxHashMap<Name, usize>, mut name: Name| -> Option<usize> {
         loop {
+            if let Some(&k) = of_handlers.get(&name) {
+                return Some(k);
+            }
             if let Some(&offset) = range_of.get(&name) {
                 return command_at(offset);
             }
             if let Some(&offset) = public_form(names, name).and_then(|public| range_of.get(&public)) {
+                return command_at(offset);
+            }
+            if let Some(&offset) = private_form(names, name).and_then(|private| range_of.get(&private)) {
                 return command_at(offset);
             }
             if name == Name::ANON {
@@ -1192,11 +1262,25 @@ fn place(work: &ModuleWork, names: &mut Names) -> Result<Placement> {
         }
     };
 
+    let by_handlers: Vec<usize> = (0..module.elab_decls.len())
+        .filter(|&i| {
+            let name = Name::from(module.elab_decls[i].main_name());
+            !range_of.contains_key(&name) && named_by_a_handler(names, name)
+        })
+        .collect();
+    if !by_handlers.is_empty() {
+        for (name, users) in users_of(store, &module.elab_decls, &by_handlers) {
+            // The users come after what they use, and are resolved first.
+            let first = users.iter().filter_map(|&u| command_of(names, &of_handlers, u)).min();
+            of_handlers.extend(first.map(|k| (name, k)));
+        }
+    }
+
     let count = parsed.commands.len();
     let mut decls_of: Vec<Vec<usize>> = vec![Vec::new(); count];
     let mut early_decls: Vec<usize> = Vec::new();
     for (i, decl) in module.elab_decls.iter().enumerate() {
-        let placed = decl.consts().iter().find_map(|c| command_of(names, c.name.into()));
+        let placed = decl.consts().iter().find_map(|c| command_of(names, &of_handlers, c.name.into()));
         match placed {
             Some(k) => decls_of[k].push(i),
             None => early_decls.push(i),
@@ -1223,7 +1307,7 @@ fn place(work: &ModuleWork, names: &mut Names) -> Result<Placement> {
     for key in order {
         let (name, attributes) = &key;
         let group = &groups[&key];
-        let declared = command_of(names, *name);
+        let declared = command_of(names, &of_handlers, *name);
         let full = names.display(*name).to_string();
         let given: Vec<usize> = attribute_commands
             .iter()
@@ -1776,6 +1860,7 @@ pub(crate) fn elaborate_module(work: &ModuleWork, names: &mut Names, report: &mu
         run.taint(1, format!("the import of {module}, which is not there"));
     }
 
+    let show_commands = std::env::var_os("SHOMEI_SHOW_COMMANDS").is_some();
     for (k, command) in parsed.commands.iter().enumerate() {
         let line = placement.line_of(command.start as usize);
         if k == 0 {
@@ -1810,6 +1895,9 @@ pub(crate) fn elaborate_module(work: &ModuleWork, names: &mut Names, report: &mu
         }
         let syntax: Syntax = Some(Arc::new(command.syntax.clone()));
         let was_tainted = run.tainted.is_some();
+        if show_commands {
+            eprintln!("[command] {}:{line}", work.module.display);
+        }
         // What the reader could not follow of the command.
         for note in &parsed.notes[command.notes.clone()] {
             let why = match note {

@@ -204,6 +204,11 @@ impl<C: Core> Elab<C> {
         Ok(None)
     }
 
+    /// Lean's `splitIfTarget?`.
+    pub(super) fn split_if_target(&mut self, g: u32, use_new_semantics: bool) -> R<Option<Goals>> {
+        self.commit_split(|el| el.split_if_at(g, None, use_new_semantics))
+    }
+
     fn split_if_at(&mut self, g: u32, hyp: Option<u32>, use_new_semantics: bool) -> R<Option<Goals>> {
         let target = self.goal_type(g);
         let ty = hyp.map_or(target, |x| self.m.fdecl(x).ty);

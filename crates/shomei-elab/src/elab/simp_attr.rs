@@ -111,12 +111,20 @@ impl<C: Core> Elab<C> {
     }
 
     pub(in crate::elab) fn tag_defeq(&mut self, decl: Name) {
+        // The attribute's state is a set: one record, however often it is set.
+        if self.m.info().defeq.contains(&decl) {
+            return;
+        }
         self.m.info_mut().defeq.insert(decl);
         self.pend_entry(crate::record::Record::Tag(crate::record::Tag::Defeq, decl));
     }
 
     /// `backwardDefeqAttr.setTag`.
     pub(in crate::elab) fn tag_backward_defeq(&mut self, decl: Name) {
+        // The attribute's state is a set: one record, however often it is set.
+        if self.m.info().backward_defeq.contains(&decl) {
+            return;
+        }
         self.m.info_mut().backward_defeq.insert(decl);
         self.pend_entry(crate::record::Record::Tag(crate::record::Tag::BackwardDefeq, decl));
     }
@@ -370,7 +378,7 @@ impl<C: Core> Elab<C> {
         self.install_const(Const { name, lparams, ty, kind: Kind::Thm { value: value.into(), all: Block::Alone }, unsafe_: false }, crate::modules::Exported::AsIs)?;
         let added = self.m.env_get(name).cloned().expect("a constant add_const added");
         self.effects.consts.push(added);
-        self.module_aux_lemmas.push(super::AuxLemma { name, ty, private, defeq });
+        self.module_aux_lemmas.push(super::AuxLemma { name, ty, private, defeq, adopted: false });
         let lparams = self.m.find(name).expect("the auxiliary lemma just added").lparams.clone();
         self.share_aux_lemma(name, &lparams, ty, private, defeq);
         if defeq {

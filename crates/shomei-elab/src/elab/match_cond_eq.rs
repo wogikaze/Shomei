@@ -80,7 +80,7 @@ impl<C: Core> Elab<C> {
         let ite = self.m.k().ite;
         let dite = self.m.k().dite;
         if self.mentions_any(target, &[ite, dite]) {
-            if self.backtracking(&mut gs, |me, gs| me.lean_builtin_tactic("Leap.simplifyOrSplitMatcherIf", gs))?.is_ok() {
+            if self.backtracking(&mut gs, |me, gs| me.simplify_or_split_if(g, gs))?.is_ok() {
                 return Ok(gs);
             }
         } else {
@@ -100,6 +100,28 @@ impl<C: Core> Elab<C> {
         self.throw_msg(crate::md![
             "failed to generate equality theorems for `match` expression `", MsgData::Name(matcher), "`\n", MsgData::Goal(g),
         ])
+    }
+
+    /// `simpIfTarget`, or when it changes nothing `splitIfTarget?` with the hypothesis of the first goal substituted
+    /// when it can be (`trySubst`).
+    fn simplify_or_split_if(&mut self, g: u32, goals: &mut Goals) -> R<()> {
+        let next = self.simp_if_goal(g, None, true, true)?;
+        if next != g {
+            *goals = vec![next];
+            return Ok(());
+        }
+        let Some(split) = self.split_if_target(g, true)? else { return err("splitIf failed") };
+        let &[pos, neg] = &split[..] else { return err("splitIf failed") };
+        self.goal_type(pos);
+        let mut first = vec![pos];
+        if let Some(&h) = self.m.ctx_fvars(self.m.lctx()).last() {
+            let _ = self.backtracking(&mut first, |me, gs| {
+                gs[0] = me.subst(pos, h)?;
+                Ok(())
+            })?;
+        }
+        *goals = vec![first[0], neg];
+        Ok(())
     }
 
     /// `casesOnStuckLHS.findFVar?` follows projections to the major premise of the head recursor.

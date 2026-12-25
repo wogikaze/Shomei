@@ -355,6 +355,7 @@ impl FileElab {
         }
         e.adopt_matchers(&names);
         e.adopt_aux_lemmas(&names);
+        e.adopt_realizations(&names);
         // A constant made on demand is taken up where it can stand, which is before what first asked for it: until a
         // declaration asks, it counts as made on the branch of a proof only, and the one that asks makes it again
         // (`realizeConst`), which takes an index of the names of its auxiliary declarations.

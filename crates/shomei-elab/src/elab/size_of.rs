@@ -625,8 +625,8 @@ impl<C: Core> Elab<C> {
         let ty = self.m.mk_forall(&params, eq)?;
         let proof = self.size_of_aux_lemma_proof(cx, ind, lhs_new)?;
         let value = self.m.mk_lambda(&params, proof)?;
-        // Added `withoutExporting`.
-        let exported = if self.module_file { Exported::Absent } else { Exported::AsIs };
+        // `addDecl` shows a theorem as an axiom whatever the context it is added in, and none with a private name.
+        let exported = if self.module_file { Exported::Axiom } else { Exported::AsIs };
         self.add_derived(Const { name: thm, lparams, ty, kind: Kind::Thm { value: value.into(), all: Block::Alone }, unsafe_: false }, exported, &[])
     }
 

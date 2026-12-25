@@ -3533,6 +3533,8 @@ pub struct AuxLemma {
     pub ty: Expr,
     pub private: bool,
     pub defeq: bool,
+    /// The host made it: its statement was written without metadata.
+    pub adopted: bool,
 }
 
 impl<C: Core> Elab<C> {

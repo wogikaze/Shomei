@@ -292,7 +292,8 @@ impl Meta {
             Some(j) if !self.sees_const(j) => {
                 self.env.push_repeated(c.clone())
             }
-            _ => self.env.push(c.clone()),
+            Some(_) => panic!("the constant `{}` made a second time", self.st.names.display(c.name)),
+            None => self.env.push(c.clone()),
         };
         if self.environment_limit != usize::MAX { self.environment_limit = self.env.len(); }
         if let Some(modules) = &mut self.modules {

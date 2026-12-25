@@ -100,7 +100,7 @@ impl<C: Core> Elab<C> {
 
     /// Lean's standalone delta deriving accepts applied definitions and class expressions, in command scope.
     fn delta_derive_command(&mut self, stx: &crate::parse::stx::Stx) -> R<()> {
-        self.lean_meta_command(stx).unwrap_or_else(|| err("delta deriving without the meta layer"))
+        self.lean_meta_command(stx).unwrap_or_else(|| Err(super::lean_meta::unsupported("deriving for a definition")))
     }
 
     /// A deriving class or target can come from a quotation with a preresolved constant.

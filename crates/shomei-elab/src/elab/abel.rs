@@ -290,8 +290,8 @@ impl<C: Core> Elab<C> {
     /// `abel1` and `abel1 !`.
     pub(in crate::elab) fn tac_abel1(&mut self, stx: &Syntax, goals: &mut Goals) -> R<()> {
         let g = self.main_goal(goals)?;
-        let target = self.enter_goal(g);
-        let target = self.m.whnf_r(target)?;
+        let ty = self.enter_goal(g);
+        let target = self.m.whnf_r(ty)?;
         let (head, args) = self.head_name_args(target);
         let ("Eq", &[_, a, b]) = (head.as_str(), &args[..]) else { return err("`abel1` requires an equality goal") };
         let c = self.abel_place(a)?;
@@ -303,7 +303,10 @@ impl<C: Core> Elab<C> {
         }
         let pb = self.mk_eq_symm(pb)?;
         let p = self.mk_eq_trans(pa, pb)?;
+        // `mkAuxTheorem (zetaDelta := true) (kind? := `_abel)`, of the main goal's type.
         let p = self.m.instantiate_mvars(p);
+        let base = self.aux_name_base;
+        let p = self.mk_aux_theorem_kind(ty, p, true, "_abel", base, true)?;
         self.m.assign(g, p);
         goals.remove(0);
         Ok(())

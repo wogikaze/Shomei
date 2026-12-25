@@ -176,6 +176,7 @@ impl Run<'_> {
         let show = |n: NameId| store.names.display(n).to_string();
         // The host's of the command: what it made, and what was made on demand later.
         let (mut host, mut on_demand): (Vec<&Decl>, Vec<&Decl>) = Default::default();
+        let mut elsewhere: Vec<&Decl> = Vec::new();
         let mut demanded: FxHashSet<NameId> = FxHashSet::default();
         for &i in &self.placement.decls_of[k] {
             let decl = &module.elab_decls[i];
@@ -186,13 +187,40 @@ impl Run<'_> {
                 host.push(decl);
             }
         }
+        // One made on demand of another module's constant is placed with no command, and one of a command before may
+        // have been made for this one.
+        if let Ok(d) = &attempt.made {
+            let placed: FxHashSet<NameId> = host.iter().chain(&on_demand).map(|d| d.main_name()).collect();
+            let more: FxHashSet<NameId> = d.decls.iter().flatten().map(|d| d.main_name()).filter(|n| !placed.contains(n)).collect();
+            let more: Vec<&Decl> = module.elab_decls.iter().filter(|d| more.contains(&d.main_name())).collect();
+            for decl in more {
+                if self.is_on_demand(decl.main_name()) {
+                    demanded.extend(decl.consts().iter().map(|c| c.name));
+                    elsewhere.push(decl);
+                }
+            }
+        }
+        // Or the environment has one of its name already, of a module that the file does not see: the project's
+        // declarations have it once.
+        let known: Vec<Decl> = match &attempt.made {
+            Ok(d) => {
+                let found: FxHashSet<NameId> = host.iter().chain(&on_demand).chain(&elsewhere).map(|d| d.main_name()).collect();
+                let more: Vec<NameId> = d.decls.iter().flatten().map(|d| d.main_name()).filter(|n| !found.contains(n)).collect();
+                let more: Vec<NameId> = more.into_iter().filter(|&n| self.is_on_demand(n)).collect();
+                more.iter().filter_map(|&n| self.work.env.find_anywhere(n)).map(|c| self.work.env.decl(c.row.unit)).collect()
+            }
+            Err(_) => Vec::new(),
+        };
+        demanded.extend(known.iter().flat_map(|d| d.consts()).map(|c| c.name));
+        elsewhere.extend(&known);
         let mut own = Vec::new();
         let made = match &attempt.made {
             Err(why) => Made::Unsupported(why.clone()),
             Ok(d) if !d.outcome.unsupported.is_empty() => Made::Unsupported(d.outcome.unsupported.join("; ")),
             Ok(d) if !d.outcome.errors.is_empty() => Made::Failed(d.outcome.errors[0].clone()),
             Ok(d) => {
-                let differences = self.differences(d, &host, &on_demand, &demanded, k);
+                elsewhere.extend(&on_demand);
+                let differences = self.differences(d, &host, &elsewhere, &demanded, k);
                 if differences.is_empty() {
                     let hosts: FxHashSet<NameId> = host.iter().map(|d| d.main_name()).collect();
                     own = d.decls.iter().flatten().filter(|d| hosts.contains(&d.main_name()) && !host.contains(d)).cloned().collect();
@@ -247,12 +275,22 @@ impl Run<'_> {
     fn is_on_demand(&mut self, name: NameId) -> bool {
         let mut at = Name::from(name);
         while at != Name::ANON {
-            if self.elab.is_reserved_name(at.id()) {
+            if self.elab.is_reserved_name(at.id()) || self.is_of_a_matcher(at) {
                 return true;
             }
             at = self.elab.names().prefix(at);
         }
         false
+    }
+
+    /// Whether a constant is one of those Lean realizes of a matcher: its splitter, its equations, the lemma that moves
+    /// an argument into its alternatives.
+    fn is_of_a_matcher(&mut self, name: Name) -> bool {
+        let names = self.elab.names();
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit() || b == b'_');
+        let matcher = |s: &str| s == "casesOn" || ["match_", "_sparseCasesOn_"].iter().any(|k| s.strip_prefix(k).is_some_and(digits));
+        let of = |s: &str| s == "splitter" || s == "_arg_pusher" || ["eq_", "congr_eq_"].iter().any(|k| s.strip_prefix(k).is_some_and(digits));
+        names.last_str(name).is_some_and(of) && names.last_str(names.prefix(name)).is_some_and(matcher)
     }
 
     /// Every way in which what Shomei made of a command is not what the host made of it.

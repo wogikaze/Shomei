@@ -92,6 +92,17 @@ impl<C: Core> Elab<C> {
         self.publish_lean_const(c, export, Default::default())
     }
 
+    /// `enableRealizationsForConst` of the constants `names` that were taken up, which Lean's elaborators call for what
+    /// they define: a lemma about one can be made for the declarations after it.
+    pub fn adopt_realizations(&mut self, names: &[Name]) {
+        use crate::env::Kind;
+        for &n in names {
+            if self.m.env_get(n).is_some_and(|c| matches!(c.kind, Kind::Def { .. } | Kind::Opaque { .. } | Kind::Induct { .. } | Kind::Ctor { .. })) {
+                self.enable_realizations(n);
+            }
+        }
+    }
+
     /// The `local instance` command `command` (a declaration whose constants were taken up, `name` its instance):
     /// the instance is registered for the rest of the section, as the command does besides declaring it.  The
     /// host's records hold no local registration.
@@ -106,7 +117,10 @@ impl<C: Core> Elab<C> {
             let n: num_bigint::BigUint = self.priority(&prio.arg(0).arg(3))?;
             u32::try_from(&n).unwrap_or(u32::MAX)
         };
-        self.register_instance(name, crate::elab::instances::AttrKind::Local, priority)
+        // Its transparency is among what the host's records say, and nothing of this is the next command's.
+        let registered = self.add_instance(name, crate::elab::instances::AttrKind::Local, priority.into());
+        self.take_effects();
+        registered
     }
 
     /// What the elaborator keeps of a command's declarations beside the environment (the matchers and auxiliary
@@ -157,7 +171,7 @@ impl<C: Core> Elab<C> {
             // The lemma Lean asked for as one to tag `@[defeq]` is tagged; so is one it found to be a `rfl`
             // theorem without being asked, which is taken for the former here.
             let defeq = self.m.info().defeq.contains(&name);
-            self.module_aux_lemmas.push(crate::elab::AuxLemma { name, ty, private, defeq });
+            self.module_aux_lemmas.push(crate::elab::AuxLemma { name, ty, private, defeq, adopted: true });
         }
     }
 

@@ -2571,6 +2571,9 @@ impl<C: Core> Elab<C> {
     ) -> R<()> {
         self.note_added(c.name);
         self.supersede_hidden_names(&[c.name])?;
+        if self.m.sees_name(c.name) && !self.m.branch_hides(c.name) {
+            return err(format!("(kernel) constant has already been declared '{}'", self.m.st_ref().names.display(c.name)));
+        }
         // A deferred kernel check belongs to this declaration's scope, even after a
         // local option has expired or a branch has restored another installation.
         let name = c.name;
@@ -2585,6 +2588,9 @@ impl<C: Core> Elab<C> {
     ) -> R<()> {
         self.note_added(c.name);
         self.supersede_hidden_names(&[c.name])?;
+        if self.m.sees_name(c.name) && !self.m.branch_hides(c.name) {
+            return err(format!("(kernel) constant has already been declared '{}'", self.m.st_ref().names.display(c.name)));
+        }
         let name = c.name;
         self.m.add_const_held(c, exported, replacement);
         self.m.limit_pending_declarations(&[name], limits.heartbeats, limits.max_rec_depth);
@@ -2852,6 +2858,7 @@ impl<C: Core> Elab<C> {
             }
             "ext" => return self.ext_attr(decl, inst),
             "mkIff" => return self.mk_iff_attr(decl, inst),
+            "nolint" => return self.nolint_attr(decl, inst),
             "induction_eliminator" | "cases_eliminator" => {
                 self.ensure_attr_no_args(&inst.arg(1))?;
                 return self.in_empty_lctx(|me| me.custom_eliminator_attr(decl, inst, name == "induction_eliminator"));
@@ -2895,6 +2902,29 @@ impl<C: Core> Elab<C> {
             // In force at once (`setReducibilityStatus`), for the attributes after it.
             self.m.add_entry(&rec);
             self.effects.entries.push(rec);
+        }
+        Ok(())
+    }
+
+    /// Batteries' `nolint`: the linters that are not to report the declaration, each one the environment has.  `#lint`
+    /// alone reads it.
+    fn nolint_attr(&mut self, decl: Name, inst: &Syntax) -> R<()> {
+        if super::instances::AttrKind::of(&inst.arg(0)) != super::instances::AttrKind::Global || self.m.module_of(decl).is_some() {
+            return Err(super::lean_meta::unsupported("a use of the attribute `nolint`"));
+        }
+        let linters = inst.arg(1).arg(1);
+        for i in 0..linters.nargs() {
+            let linter = linters.arg(i).ident_name().unwrap_or(Name::ANON);
+            let linter = self.m.st_ref().names.display(linter);
+            // Lean asks its table of linters, which the declarations tagged `env_linter` are in: Batteries' are known here.
+            const LINTERS: &[&str] = &[
+                "unusedArguments", "docBlame", "docBlameThm", "checkType", "synTaut", "unusedHavesSuffices", "explicitVarsOfIff",
+                "simpNF", "simpComm", "impossibleInstance", "nonClassInstance",
+            ];
+            let declared = self.m.n(&format!("Batteries.Tactic.Lint.{linter}"));
+            if !LINTERS.contains(&linter.as_str()) || !self.m.contains(declared) {
+                return Err(super::lean_meta::unsupported(format!("the attribute `nolint {linter}`")));
+            }
         }
         Ok(())
     }

@@ -3459,7 +3459,11 @@ impl<C: Core> Elab<C> {
                     out.push((e, t));
                     return Ok(());
                 }
-                self.mk_eq_symm(e)?
+                // `mkEq rhs lhs`: at the type and the level of the right side, not those the statement was written with.
+                let turned = self.mk_eq(args[2], args[1])?;
+                let p = self.mk_eq_symm(e)?;
+                out.push((p, turned));
+                return Ok(());
             }
             ("Iff", 2) => {
                 if global {

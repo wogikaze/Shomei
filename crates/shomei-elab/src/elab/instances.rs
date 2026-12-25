@@ -581,7 +581,7 @@ impl<C: Core> Elab<C> {
     /// Lean's `addInstance`: a local instance in the scope (and in the local scope of the Lean environment's
     /// `instanceExtension`, where Lean code finds it), or the instance record (`instanceExtension`'s entry), global or
     /// scoped to the current namespace.
-    fn add_instance(&mut self, decl: Name, kind: AttrKind, prio: InstancePriority) -> R<()> {
+    pub(super) fn add_instance(&mut self, decl: Name, kind: AttrKind, prio: InstancePriority) -> R<()> {
         let mut rec = self.instance_record(decl, prio.clone())?;
         if kind == AttrKind::Local {
             self.scope_instance_event(crate::info::InstanceScopeAction::Local(decl, prio));
