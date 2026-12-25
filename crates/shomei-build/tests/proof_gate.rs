@@ -103,6 +103,23 @@ fn census(what: &str, report: &ProjectReport) -> (usize, usize) {
     for (reason, (count, example)) in reasons.iter().take(shown) {
         println!("[proofs] {what}: {count:6} × {reason}   (e.g. {example})");
     }
+    // What the host still does, by its time: the largest first.
+    if let Some(rate) = report.self_rate_by_time() {
+        println!("[proofs] {what}: {:.1} % of the declarations are Shomei's own by the host's time", 100.0 * rate);
+        let mut left: BTreeMap<String, (Duration, usize, String)> = BTreeMap::new();
+        for decl in report.modules.iter().filter(|m| !m.dependency).flat_map(|m| &m.decls).filter(|d| d.origin.name() != "own") {
+            let Some(time) = decl.host_time else { continue };
+            let reason = format!("{}: {}", decl.origin.name(), kind_of(decl.reason.as_deref().unwrap_or("")));
+            let entry = left.entry(reason).or_insert((Duration::ZERO, 0, decl.name.clone()));
+            entry.0 += time;
+            entry.1 += 1;
+        }
+        let mut left: Vec<_> = left.into_iter().collect();
+        left.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+        for (reason, (time, count, example)) in left.iter().take(shown) {
+            println!("[proofs] {what}: {:8.2} s in {count:5} × {reason}   (e.g. {example})", time.as_secs_f64());
+        }
+    }
     for discrepancy in report.discrepancies.iter().take(20) {
         println!("[proofs] {what}: DISCREPANCY {discrepancy}");
     }
@@ -126,7 +143,9 @@ fn the_proofs_of_the_corpora() {
         }
         let ws = Workspace::resolve(&dir, &host.lean).unwrap();
         let targets: Vec<String> = std::env::var("SHOMEI_ONLY").map(|v| v.split(',').map(str::to_string).collect()).unwrap_or_default();
-        let options = ProjectOptions { allow_compiler_trust: true, pack_roots: pack_roots(&dir), timeout: TIMEOUT, reuse_modules: false, targets: targets.clone(), ..ProjectOptions::default() };
+        // The weights of the self rate: the time of the host for each declaration (kept, as long as the source is the same).
+        let host_times = std::env::var("SHOMEI_HOST_TIMES").ok().and_then(|n| n.parse().ok());
+        let options = ProjectOptions { allow_compiler_trust: true, pack_roots: pack_roots(&dir), timeout: TIMEOUT, reuse_modules: false, targets: targets.clone(), host_times, ..ProjectOptions::default() };
         let report = check_project(&host, &ws, &options).unwrap();
         let totals = report.totals();
         println!("[proofs] {name}:\n{}", report.summary());
