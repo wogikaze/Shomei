@@ -131,6 +131,31 @@ where
 
 theorem withWhere_eq (n : Nat) : withWhere n = n + n + 1 := rfl
 
+def firstOver (limit : Nat) (xs : List Nat) : Option Nat :=
+  if limit == 0 then return 0 else
+  match xs with
+  | [] => none
+  | x :: _ => return x + limit
+
+def printed (xs : List Nat) : IO Unit :=
+  for x in xs do IO.println x
+
+def guarded (b : Bool) : IO Unit :=
+  unless b do throw (IO.userError "no")
+
+def caught (act : IO Nat) : IO Nat :=
+  try act catch _ => return 0
+
+def half (n : Nat) : Nat :=
+  assert! n % 2 = 0  -- even
+  n / 2
+
+def inOrder (a b : Nat) : Id Nat := do
+  assert! (a ≤ b)
+  return b - a
+
+def never (n : Fin 0) : Nat := if n.val = 0 then unreachable! else 1
+
 end Dfn
 
 namespace Dfn

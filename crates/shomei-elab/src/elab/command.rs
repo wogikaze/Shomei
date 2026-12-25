@@ -829,7 +829,7 @@ impl<C: Core> Elab<C> {
             let c = self.command_syntax(stx)?;
             let k = &self.k;
             return match kind {
-                kind if kind == k.deriving_cmd => self.derive_command(&c, stx),
+                kind if kind == k.deriving_cmd => self.derive_command(&c),
                 kind if kind == k.export => self.elab_export(&c),
                 _ => self.elab_gen_injective_theorems(&c),
             };
@@ -1062,7 +1062,7 @@ impl<C: Core> Elab<C> {
             return Ok(());
         }
         let classes: Vec<Syntax> = d.arg(4).arg(1).args().iter().filter(|a| a.atom_val().is_none()).cloned().collect();
-        self.lean_meta_def_deriving(name, &classes)
+        self.derive_for_definition(name, &classes)
     }
 
     /// Lean's `elabMutual` for a block of definitions and theorems (`elabMutualDef`): named as `mkDeclName` names

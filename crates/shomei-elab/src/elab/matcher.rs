@@ -725,7 +725,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// Lean's `isDefEqGuarded`.
-    fn def_eq_guarded(&mut self, a: Expr, b: Expr) -> bool {
+    pub(super) fn def_eq_guarded(&mut self, a: Expr, b: Expr) -> bool {
         let s = self.m.save();
         match self.m.is_def_eq(a, b) {
             Ok(true) => true,

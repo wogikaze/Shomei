@@ -7,7 +7,7 @@ use super::stx_tmpl::Bind::One;
 use crate::core::Core;
 use crate::meta::R;
 use crate::name::Name;
-use crate::syntax::{Node, Pre, Syntax};
+use crate::syntax::{Info, Node, Pre, Syntax};
 
 /// An operator notation: its syntax kind, the elaborator node its macro writes (`binop%`, …) and the function.
 const OPERATORS: &[(&str, &str, &str, &str)] = &[
@@ -163,7 +163,27 @@ impl<C: Core> Elab<C> {
             self.fresh_macro_scope();
             return Some(Ok(self.do_if_macro(stx)));
         }
+        // Lean's `toDoElem`: `for`, `try`, `unless`, `return` where a term stands are a `do` block of that one element.
+        let element = [
+            (self.k.term_for, self.k.do_for), (self.k.term_try, self.k.do_try),
+            (self.k.term_unless, self.k.do_unless), (self.k.term_return, self.k.do_return),
+        ].into_iter().find(|&(term, _)| term == k);
+        if let Some((_, element)) = element {
+            self.fresh_macro_scope();
+            let element = Syntax::with_info(Node::Node(element, stx.args().to_vec()), stx.1);
+            let seq = self.do_seq(vec![element]);
+            return Some(Ok(Some(Syntax::node(self.k.term_do, vec![Syntax::atom("do"), seq]))));
+        }
+        if k == self.k.term_assert {
+            let sc = self.fresh_macro_scope();
+            return Some(self.assert_macro(stx, sc).map(Some));
+        }
         let kind = self.m.st_ref().names.display(k);
+        if kind == "Lean.Parser.Term.unreachable" {
+            self.fresh_macro_scope();
+            let message = Syntax::node(self.k.str, vec![Syntax::atom(&quote_str("unreachable code has been reached"))]);
+            return Some(Ok(Some(Syntax::node(self.k.term_panic, vec![Syntax::atom("panic!"), message]))));
+        }
         if let Some(&(_, elab, atom, f)) = OPERATORS.iter().find(|o| o.0 == kind) {
             let sc = self.fresh_macro_scope();
             let f = self.core_macro_global(sc, f);
@@ -196,6 +216,39 @@ impl<C: Core> Elab<C> {
         };
         let sc = self.fresh_macro_scope();
         Some(Ok(Some(expand(self, stx, sc))))
+    }
+
+    /// Lean's `expandAssert`: `assert! c; b` is `if c then b else panic! ("assertion violation: " ++ "c")`, the
+    /// condition as it is written, with the space around it (`Syntax.reprint`).
+    fn assert_macro(&mut self, stx: &Syntax, sc: u64) -> R<Syntax> {
+        fn written(stx: &Syntax, choice: Name, source: &str, out: &mut String) -> bool {
+            match &*stx.0 {
+                Node::Missing => true,
+                // The readings of a choice are of the same text.
+                Node::Node(kind, args) if *kind == choice => args.first().is_some_and(|a| written(a, choice, source, out)),
+                Node::Node(_, args) => args.iter().all(|a| written(a, choice, source, out)),
+                Node::Atom(_) | Node::Ident(..) => {
+                    let Info::Orig { lead, trail, .. } = stx.1 else { return false };
+                    let Some(text) = source.get(lead as usize..trail as usize) else { return false };
+                    out.push_str(text);
+                    true
+                }
+            }
+        }
+        let (condition, body) = (stx.arg(1), stx.arg(3));
+        let mut code = String::new();
+        let source = self.source();
+        if !written(&condition, self.k.choice, &source, &mut code) {
+            return Err(super::lean_meta::unsupported("`assert!` of a condition a macro wrote"));
+        }
+        let text = |me: &Self, s: &str| Syntax::node(me.k.str, vec![Syntax::atom(&quote_str(s))]);
+        let append = self.m.st().names.of("term_++_");
+        let message = Syntax::node(append, vec![text(self, "assertion violation: "), Syntax::atom("++"), text(self, &code)]);
+        let message = self.core_macro_paren(sc, message);
+        let panic = Syntax::node(self.k.term_panic, vec![Syntax::atom("panic!"), message]);
+        Ok(Syntax::node(self.k.term_if_then_else, vec![
+            Syntax::atom("if"), condition, Syntax::atom("then"), body, Syntax::atom("else"), panic,
+        ]))
     }
 
     /// `if c then t else e`: `let_mvar% ?m := c; wait_if_type_mvar% ?m; ite ?m t e`.

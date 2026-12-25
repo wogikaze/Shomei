@@ -91,4 +91,25 @@ structure IsGood (n : Nat) : Prop where
 
 class abbrev PointedSemi (M : Type u) := Semi M, Inhabited M
 
+/-! Instances for definitions, from their bodies. -/
+
+def Meters := Nat
+  deriving Inhabited, DecidableEq, Repr, Add
+
+def Table (α : Type u) := List (Nat × α)
+  deriving Inhabited
+
+def Layers := StateT Nat Id
+  deriving Monad
+
+def Again := Meters
+deriving instance Inhabited, BEq, Hashable for Again
+deriving instance LT for Meters
+
+def Word (n : Nat) := Fin (2 ^ n)
+  deriving DecidableEq, LE
+
+private def Hidden := Nat × Nat
+  deriving Inhabited
+
 end Dfn

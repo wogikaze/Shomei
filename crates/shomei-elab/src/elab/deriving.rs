@@ -77,17 +77,17 @@ impl<C: Core> Elab<C> {
     }
 
     /// The `deriving instance C₁, … for T₁, …` command (hook in `elab_command_core`).
-    pub(super) fn derive_command(&mut self, c: &Syntax, stx: &crate::parse::stx::Stx) -> R<()> {
+    pub(super) fn derive_command(&mut self, c: &Syntax) -> R<()> {
         let mut types = Vec::new();
         let mut delta = false;
         for t in c.arg(5).args().iter().filter(|a| a.atom_val().is_none()) {
-            if !t.is_ident() { return self.delta_derive_command(stx) }
+            if !t.is_ident() { return self.delta_derive_command(c) }
             let n = self.resolve_deriving_ident(t)?;
             delta |= matches!(self.m.find(n).map(|c| &c.kind), Some(crate::env::Kind::Def { .. }));
             types.push(n);
         }
         if delta {
-            return self.delta_derive_command(stx);
+            return self.delta_derive_command(c);
         }
         if c.arg(1).nargs() > 0 {
             return err("deriving noncomputable instance not supported yet");
@@ -99,12 +99,13 @@ impl<C: Core> Elab<C> {
     }
 
     /// Lean's standalone delta deriving accepts applied definitions and class expressions, in command scope.
-    fn delta_derive_command(&mut self, stx: &crate::parse::stx::Stx) -> R<()> {
-        self.lean_meta_command(stx).unwrap_or_else(|| Err(super::lean_meta::unsupported("deriving for a definition")))
+    fn delta_derive_command(&mut self, c: &Syntax) -> R<()> {
+        let items = |list: Syntax| -> Vec<Syntax> { list.args().iter().filter(|a| a.atom_val().is_none()).cloned().collect() };
+        self.derive_for_terms(&items(c.arg(5)), &items(c.arg(3)), c.arg(1).nargs() > 0)
     }
 
     /// A deriving class or target can come from a quotation with a preresolved constant.
-    fn resolve_deriving_ident(&mut self, stx: &Syntax) -> R<Name> {
+    pub(super) fn resolve_deriving_ident(&mut self, stx: &Syntax) -> R<Name> {
         let Some(id) = stx.ident_name() else { return err("expected a deriving identifier") };
         let mut pre: Vec<_> = stx.pre().iter().filter_map(|p| match p {
             crate::syntax::Pre::Decl(n, fields) if fields.is_empty() => Some(*n),

@@ -341,11 +341,6 @@ impl<C: Core> Elab<C> {
         Ok(())
     }
 
-    /// Lean's delta deriving of the classes `classes` (`derivingClass` syntax) for the definition `decl`, run on the meta layer: it is Lean's elaborator's.
-    pub(crate) fn lean_meta_def_deriving(&mut self, _decl: crate::name::Name, _classes: &[crate::syntax::Syntax]) -> R<()> {
-        Err(unsupported("deriving for a definition"))
-    }
-
     /// Lean's deriving handlers for `class` on `types` (`applyDerivingHandlers`), run as a command on the meta layer: what they declare and the records of what they ad.
     pub(crate) fn lean_meta_derive(&mut self, _class: crate::name::Name, _types: &[crate::name::Name]) -> R<()> {
         Err(unsupported("a deriving handler"))

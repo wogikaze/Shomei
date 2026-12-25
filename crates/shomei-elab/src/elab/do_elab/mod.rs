@@ -1103,7 +1103,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// A `doSeq` of the elements `xs`.
-    fn do_seq(&self, xs: Vec<Syntax>) -> Syntax {
+    pub(in crate::elab) fn do_seq(&self, xs: Vec<Syntax>) -> Syntax {
         let items = xs.into_iter().map(|x| Syntax::node(self.k.do_seq_item, vec![x, self.null(vec![])])).collect();
         Syntax::node(self.k.do_seq_indent, vec![self.null(items)])
     }
