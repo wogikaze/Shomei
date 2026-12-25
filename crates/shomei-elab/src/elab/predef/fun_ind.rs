@@ -184,14 +184,21 @@ impl<C: Core> Elab<C> {
         let unfolding = suffix.ends_with("_unfolding");
         match suffix {
             "fun_cases" | "fun_cases_unfolding" => Some(Reserved::FunCases(parent, unfolding)),
-            "induct" | "induct_unfolding" => self.rec_eqn_infos.contains_key(&parent).then_some(Reserved::FunInd(parent, unfolding)),
+            "induct" | "induct_unfolding" => (self.rec_eqn_infos.contains_key(&parent) || self.adopted_recursion(parent)).then_some(Reserved::FunInd(parent, unfolding)),
             "mutual_induct" | "mutual_induct_unfolding" => {
-                let info = self.rec_eqn_infos.get(&parent)?;
+                let Some(info) = self.rec_eqn_infos.get(&parent) else {
+                    return self.adopted_recursion(parent).then_some(Reserved::FunInd(parent, unfolding));
+                };
                 let (RecEqnInfo::Structural { decl_names, .. } | RecEqnInfo::Wf { decl_names, .. }) = &**info;
                 (decl_names.len() > 1 && decl_names[0] == parent).then_some(Reserved::FunInd(parent, unfolding))
             }
             _ => None,
         }
+    }
+
+    /// Whether the host made `f` by structural or well-founded recursion: the record says no more than that.
+    fn adopted_recursion(&self, f: Name) -> bool {
+        self.m.info().structural_rec.contains_key(&f) || self.m.info().wf_rec.contains(&f)
     }
 
     fn is_rec_call(&mut self, rc: &RecCall, e: Expr) -> Option<Expr> {

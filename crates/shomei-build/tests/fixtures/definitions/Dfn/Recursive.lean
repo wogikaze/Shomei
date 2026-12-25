@@ -133,4 +133,25 @@ def Colour.next : Colour → Colour
 
 theorem even_four : Even 4 := .step (.step .zero)
 
+def pairs : List Nat → List Nat
+  | [] => []
+  | [a] => [a]
+  | a :: b :: rest => (a * b) :: pairs rest
+
+/-! The principle of `pairs` is made when the theorem asks for it. -/
+theorem pairs_length (l : List Nat) : (pairs l).length ≤ l.length := by
+  induction l using pairs.induct with
+  | case1 => simp [pairs]
+  | case2 a => simp [pairs]
+  | case3 a b rest ih => simp only [pairs, List.length_cons]; omega
+
+section
+variable (p : Pt)
+
+/-! A field of a section's variable in a notation. -/
+local notation "pₓ" => (p.x : Nat)
+
+def doubled : Nat := pₓ + pₓ
+end
+
 end Dfn

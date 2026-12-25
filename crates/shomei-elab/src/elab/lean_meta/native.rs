@@ -558,7 +558,7 @@ impl<C: Core> Elab<C> {
     }
 
     /// What a quotation written here preresolves the identifier `val` to: the constants it resolves to with their
-    /// fields, a section variable by its unique name, the namespaces it names.
+    /// fields, a section variable (or one followed by fields) by its unique name, the namespaces it names.
     fn preresolve_here(&mut self, val: Name) -> Vec<crate::syntax::Pre> {
         use crate::syntax::Pre;
         let ns = self.scope.ns;
@@ -569,8 +569,16 @@ impl<C: Core> Elab<C> {
                 Pre::Decl(c, fields)
             })
             .collect();
-        if let Some(var) = self.scope.vars.iter().rev().find(|v| !v.anonymous && v.name == val) {
-            pre.push(Pre::Decl(var.uid, Vec::new()));
+        // `v.field` too, by `v`'s name (`resolveSectionVariable`).
+        let mut id = val;
+        let mut fields: Vec<Arc<str>> = Vec::new();
+        while let Some(last) = self.m.st_ref().names.last_str(id).map(Arc::<str>::from) {
+            if let Some(var) = self.scope.vars.iter().rev().find(|v| !v.anonymous && v.name == id) {
+                pre.push(Pre::Decl(var.uid, fields));
+                break;
+            }
+            fields.insert(0, last);
+            id = self.m.st_ref().names.prefix(id);
         }
         if let Ok(namespaces) = self.resolve_namespace(val) {
             pre.extend(namespaces.into_iter().map(Pre::Namespace));
