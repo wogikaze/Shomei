@@ -190,13 +190,16 @@ impl<C: Core> Elab<C> {
             // declaration's) or by a constant made on demand (`f.match_1.splitter._sparseCasesOn_2`) is known there
             // alone: Lean keeps what a proof or such a constant adds to the matchers apart from the file's main
             // line (`matcherExt`, `sparseCasesOnCacheExt`: `asyncMode := .local`).
-            let (last, prefix) = {
+            let (last, prefix, of_splitter) = {
                 let all = &self.m.st_ref().names;
                 let bare = all.erase_macro_scopes(name);
-                (all.display(bare).rsplit('.').next().unwrap_or_default().to_string(), all.prefix(bare))
+                let prefix = all.prefix(bare);
+                // A splitter of another module's private matcher is not found reserved: the name of the matcher is not
+                // told by its own.
+                (all.display(bare).rsplit('.').next().unwrap_or_default().to_string(), prefix, all.last_str(prefix) == Some("splitter"))
             };
             let index = last.strip_prefix("match_").or_else(|| last.strip_prefix("_sparseCasesOn_"));
-            if !index.is_some_and(|i| !i.is_empty() && i.bytes().all(|b| b.is_ascii_digit())) || self.reserved_name(prefix).is_some() {
+            if !index.is_some_and(|i| !i.is_empty() && i.bytes().all(|b| b.is_ascii_digit())) || of_splitter || self.reserved_name(prefix).is_some() {
                 continue;
             }
             self.module_matchers.push(ModuleMatcher { name, kind: ModuleMatcherKind::Replay });

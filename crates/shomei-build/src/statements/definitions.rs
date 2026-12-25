@@ -22,6 +22,10 @@ use std::rc::Rc;
 pub enum Made {
     /// All that Shomei made is what the host made.
     Own,
+    /// All that S2 compares is the host's, but the lemmas that a proof inside a term became (`f._proof_1`) are others
+    /// or numbered otherwise: no user can name them.  What Shomei made cannot stand among the host's, so the host's
+    /// stands, and this is no declaration of Shomei's own.
+    Inner(String),
     /// Shomei made something else than the host: an S2 violation, unless the host's is taken (it is).
     Differs(String),
     Unsupported(String),
@@ -34,6 +38,7 @@ impl Made {
     pub fn reason(&self) -> Option<String> {
         match self {
             Made::Own => None,
+            Made::Inner(_) => Some("the lemmas of the proofs inside it are numbered otherwise than the host's".into()),
             Made::Differs(_) => Some("what Shomei made is not the host's".into()),
             Made::Unsupported(why) => Some(format!("unsupported: {}", first_line(why))),
             Made::Failed(why) => Some(format!("failed: {}", first_line(why))),
@@ -220,8 +225,10 @@ impl Run<'_> {
             Ok(d) if !d.outcome.errors.is_empty() => Made::Failed(d.outcome.errors[0].clone()),
             Ok(d) => {
                 elsewhere.extend(&on_demand);
-                let differences = self.differences(d, &host, &elsewhere, &demanded, k);
-                if differences.is_empty() {
+                let (differences, inner) = self.differences(d, &host, &elsewhere, &demanded, k);
+                if differences.is_empty() && !inner.is_empty() {
+                    Made::Inner(inner.join("\n"))
+                } else if differences.is_empty() {
                     let hosts: FxHashSet<NameId> = host.iter().map(|d| d.main_name()).collect();
                     own = d.decls.iter().flatten().filter(|d| hosts.contains(&d.main_name()) && !host.contains(d)).cloned().collect();
                     Made::Own
@@ -293,11 +300,22 @@ impl Run<'_> {
         names.last_str(name).is_some_and(of) && names.last_str(names.prefix(name)).is_some_and(matcher)
     }
 
-    /// Every way in which what Shomei made of a command is not what the host made of it.
-    fn differences(&mut self, made: &Declared, host: &[&Decl], on_demand: &[&Decl], demanded: &FxHashSet<NameId>, k: usize) -> Vec<String> {
+    /// Whether a constant is by its name a lemma that a proof inside a term became: `f._proof_3`, `f._simp_1_2`.
+    fn is_inner_lemma(&self, name: NameId) -> bool {
+        self.elab.names().last_str(Name::from(name)).is_some_and(|last| {
+            let mut parts = last.strip_prefix('_').unwrap_or_default().split('_');
+            let kind = parts.next().is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_alphabetic()));
+            let numbers: Vec<&str> = parts.collect();
+            kind && !numbers.is_empty() && numbers.iter().all(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
+        })
+    }
+
+    /// Every way in which what Shomei made of a command is not what the host made of it: what S2 speaks of, and apart
+    /// from it what is of the lemmas inside alone.
+    fn differences(&mut self, made: &Declared, host: &[&Decl], on_demand: &[&Decl], demanded: &FxHashSet<NameId>, k: usize) -> (Vec<String>, Vec<String>) {
         let store = &self.work.env.store;
         let show = |n: NameId| store.names.display(n).to_string();
-        let mut out = Vec::new();
+        let (mut out, mut inside) = (Vec::new(), Vec::new());
         let theorems: FxHashSet<NameId> = host.iter().chain(on_demand).copied().chain(made.decls.iter().flatten()).filter(|d| matches!(d, Decl::Thm { .. })).map(|d| d.main_name()).collect();
         let env = self.work.env.clone();
         let everything = View::everything(env.module_count());
@@ -316,12 +334,16 @@ impl Run<'_> {
                 }
             };
             seen.insert(decl.main_name());
+            let out = if theorems.contains(&decl.main_name()) && self.is_inner_lemma(decl.main_name()) { &mut inside } else { &mut out };
             match hosts.get(&decl.main_name()) {
                 None => out.push(format!("`{}`, which the host does not make", show(decl.main_name()))),
                 Some(host) => out.extend(comparison.compare(host, decl).iter().map(|what| describe(store, host, decl, what))),
             }
         }
-        out.extend(host.iter().filter(|d| !seen.contains(&d.main_name())).map(|d| format!("the host's `{}` is not made", show(d.main_name()))));
+        for decl in host.iter().filter(|d| !seen.contains(&d.main_name())) {
+            let inner = matches!(decl, Decl::Thm { .. }) && self.is_inner_lemma(decl.main_name());
+            (if inner { &mut inside } else { &mut out }).push(format!("the host's `{}` is not made", show(decl.main_name())));
+        }
         // How the file shows the constants to importers.
         if let Some(kinds) = exported_kinds(self.work.module) {
             for (name, shown) in &made.shown {
@@ -338,22 +360,28 @@ impl Run<'_> {
         }
         // What else is recorded: as many of each, in whatever order.
         let names = self.elab.names();
-        let mut balance: std::collections::BTreeMap<String, i32> = Default::default();
+        let mut balance: std::collections::BTreeMap<(bool, String), i32> = Default::default();
         let told = |record: &Record| is_compared(record) && subject(record).is_some_and(|s| !demanded.contains(&s.id()));
+        let key = |record: &Record| {
+            let inner = subject(record).is_some_and(|s| theorems.contains(&s.id()) && self.is_inner_lemma(s.id()));
+            (inner, record.to_json(names).to_string())
+        };
         for record in made.records.iter().filter(|r| told(r)) {
-            *balance.entry(record.to_json(names).to_string()).or_default() += 1;
+            *balance.entry(key(record)).or_default() += 1;
         }
         for &i in &self.placement.records_of[k] {
             let record = &self.placement.records[i];
             if told(record) {
-                *balance.entry(record.to_json(names).to_string()).or_default() -= 1;
+                *balance.entry(key(record)).or_default() -= 1;
             }
         }
-        out.extend(balance.into_iter().filter(|(_, n)| *n != 0).map(|(record, n)| match n > 0 {
-            true => format!("a record the host does not have: {record}"),
-            false => format!("the host's record is not made: {record}"),
-        }));
-        out
+        for ((inner, record), n) in balance.into_iter().filter(|(_, n)| *n != 0) {
+            (if inner { &mut inside } else { &mut out }).push(match n > 0 {
+                true => format!("a record the host does not have: {record}"),
+                false => format!("the host's record is not made: {record}"),
+            });
+        }
+        (out, inside)
     }
 }
 

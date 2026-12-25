@@ -78,6 +78,7 @@ fn difference(store: &Store, a: ExprId, b: ExprId, names: u8, seen: &mut FxHashS
             }
         };
         let found = match (store.node(a).view(), store.node(b).view()) {
+            (E::App(f, _), E::App(g, _)) if is_hygienic_literal(store, a) && is_hygienic_literal(store, b) => go(store, f, g, seen),
             (E::App(f, x), E::App(g, y)) => go(store, f, g, seen).or_else(|| go(store, x, y, seen)),
             (E::Lam(n, bi, t, body), E::Lam(n2, bi2, t2, body2)) => binder("fun", n, bi, n2, bi2)
                 .or_else(|| go(store, t, t2, seen))
@@ -206,6 +207,25 @@ pub fn show(store: &Store, e: ExprId, limit: usize) -> String {
     let mut out = String::new();
     go(store, e, limit, false, &mut out);
     out
+}
+
+/// Whether a term is the literal of a hygienic name with its number, `Lean.Name.num (Lean.Name.str p "_hyg") n`: the
+/// label of a `sorry`, which a definition with a hole in it holds.  Its number counts what the elaborator did before,
+/// as that of a binder's name does, and is compared no more than it.
+fn is_hygienic_literal(store: &Store, e: ExprId) -> bool {
+    let applied = |e: ExprId, name: &str| match store.node(e).view() {
+        E::App(f, y) => match store.node(f).view() {
+            E::App(g, x) => match store.node(g).view() {
+                E::Const(c, _) if store.names.display(c) == name => Some((x, y)),
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
+    };
+    applied(e, "Lean.Name.num")
+        .and_then(|(p, _)| applied(p, "Lean.Name.str"))
+        .is_some_and(|(_, last)| matches!(store.node(last).view(), E::Str(s) if store.names.string(s) == "_hyg"))
 }
 
 /// A comparison of declarations whose terms live in one store.
@@ -373,6 +393,7 @@ impl<'a> Comparison<'a> {
 
     fn agree_nodes(&mut self, a: ExprId, b: ExprId, values: bool) -> bool {
         match (self.store.node(a).view(), self.store.node(b).view()) {
+            (E::App(f, _), E::App(g, _)) if is_hygienic_literal(self.store, a) && is_hygienic_literal(self.store, b) => self.agree(f, g, values),
             (E::App(..), E::App(..)) => {
                 // Along the spine without recursion: applications nest deep.
                 let (mut f, mut g) = (a, b);
@@ -640,6 +661,21 @@ mod tests {
         assert_eq!(cmp.compare(&axiom(x3), &axiom(y3)), [Mismatch::Type(n("foo"))]);
         assert_eq!(cmp.compare(&axiom(x3), &axiom(plain)), [Mismatch::Type(n("foo"))]);
         assert_eq!(first_difference(&store, x3, x7), None);
+
+        // The label of a `sorry`: up to its number, not up to the position in it.
+        let mut label = |line: u64, scope: u64| {
+            let (num, str, anonymous) = (t.const_with(n("Lean.Name.num"), &[]), t.const_with(n("Lean.Name.str"), &[]), t.const_with(n("Lean.Name.anonymous"), &[]));
+            let (line, scope, hyg) = (t.nat(line), t.nat(scope), t.str_lit("_hyg"));
+            let at = t.apps(num, &[anonymous, line]);
+            let at = t.apps(str, &[at, hyg]);
+            let e = t.apps(num, &[at, scope]);
+            t.promote(e)
+        };
+        let (l3, l7, other) = (label(1, 3), label(1, 7), label(2, 3));
+        assert!(cmp.values_agree(l3, l7));
+        assert!(!cmp.values_agree(l3, other));
+        assert_eq!(first_difference(&store, l3, l7), None);
+        assert!(first_difference(&store, l3, other).is_some());
         assert!(first_difference(&store, x3, y3).is_some());
     }
 }

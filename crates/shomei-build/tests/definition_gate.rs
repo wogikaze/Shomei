@@ -68,7 +68,7 @@ fn kind_of(reason: &str) -> String {
 /// The commands of a project by kind and by what came of them, and why the ones that are not Shomei's are not.
 fn census(what: &str, report: &ProjectReport) -> (usize, usize) {
     let definitions: &[DefinitionRecord] = &report.definitions;
-    let mut kinds: BTreeMap<&str, [usize; 4]> = BTreeMap::new();
+    let mut kinds: BTreeMap<&str, [usize; 5]> = BTreeMap::new();
     let mut reasons: BTreeMap<String, (usize, String)> = BTreeMap::new();
     for d in definitions {
         let slot = match &d.made {
@@ -76,15 +76,16 @@ fn census(what: &str, report: &ProjectReport) -> (usize, usize) {
             Made::Unsupported(_) => 1,
             Made::Failed(_) => 2,
             Made::Differs(_) => 3,
+            Made::Inner(_) => 4,
         };
         kinds.entry(&d.kind).or_default()[slot] += 1;
-        if let (Some(reason), true) = (d.made.reason(), slot != 3) {
+        if let (Some(reason), true) = (d.made.reason(), slot < 3) {
             let entry = reasons.entry(kind_of(&reason)).or_insert((0, format!("{}:{} {}", d.module, d.line, d.name)));
             entry.0 += 1;
         }
     }
-    for (kind, [own, unsupported, failed, differ]) in &kinds {
-        println!("[definitions] {what}: {kind:28} {own:5} own, {unsupported:4} unsupported, {failed:4} failed, {differ:4} differ");
+    for (kind, [own, unsupported, failed, differ, inner]) in &kinds {
+        println!("[definitions] {what}: {kind:28} {own:5} own, {unsupported:4} unsupported, {failed:4} failed, {differ:4} differ, {inner:4} differ in inner lemmas");
     }
     let mut reasons: Vec<(String, (usize, String))> = reasons.into_iter().collect();
     reasons.sort_by(|a, b| b.1.0.cmp(&a.1.0));
@@ -93,12 +94,13 @@ fn census(what: &str, report: &ProjectReport) -> (usize, usize) {
         println!("[definitions] {what}: {count:6} × {reason}   (e.g. {example})");
     }
     let differing = definitions.iter().filter_map(|d| match &d.made {
-        Made::Differs(how) => Some((d, how)),
+        Made::Differs(how) => Some((d, how, "DIFFERS")),
+        Made::Inner(how) => Some((d, how, "inner lemmas differ")),
         _ => None,
     });
     let limit: usize = std::env::var("SHOMEI_SHOW_DIFFERENCES").ok().and_then(|n| n.parse().ok()).unwrap_or(60);
-    for (d, how) in differing.take(limit) {
-        println!("[definitions] {what}: DIFFERS {}:{} {} ({}):", d.module, d.line, d.name, d.kind);
+    for (d, how, word) in differing.take(limit) {
+        println!("[definitions] {what}: {word} {}:{} {} ({}):", d.module, d.line, d.name, d.kind);
         how.lines().take(4).for_each(|l| println!("      {}", l.chars().take(400).collect::<String>()));
     }
     for discrepancy in report.discrepancies.iter().filter(|d| !d.contains("what Shomei made is not the host's")).take(20) {
