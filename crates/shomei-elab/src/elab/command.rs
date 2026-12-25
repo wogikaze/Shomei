@@ -2859,6 +2859,7 @@ impl<C: Core> Elab<C> {
             "ext" => return self.ext_attr(decl, inst),
             "mkIff" => return self.mk_iff_attr(decl, inst),
             "nolint" => return self.nolint_attr(decl, inst),
+            "blueprint" if inst.arg(1).kind() == self.m.n("Architect.blueprint") => return self.blueprint_attr(decl, inst),
             "induction_eliminator" | "cases_eliminator" => {
                 self.ensure_attr_no_args(&inst.arg(1))?;
                 return self.in_empty_lctx(|me| me.custom_eliminator_attr(decl, inst, name == "induction_eliminator"));
@@ -2925,6 +2926,20 @@ impl<C: Core> Elab<C> {
             if !LINTERS.contains(&linter.as_str()) || !self.m.contains(declared) {
                 return Err(super::lean_meta::unsupported(format!("the attribute `nolint {linter}`")));
             }
+        }
+        Ok(())
+    }
+
+    /// LeanArchitect's `blueprint`: what a document says of the declaration, kept in a table of the library's own that
+    /// no elaboration reads.  Constants among its arguments are resolved, which can fail: they stay with the host.
+    fn blueprint_attr(&mut self, decl: Name, inst: &Syntax) -> R<()> {
+        fn has_kind(stx: &Syntax, kinds: &[Name]) -> bool {
+            kinds.contains(&stx.kind()) || (0..stx.nargs()).any(|i| has_kind(&stx.arg(i), kinds))
+        }
+        let global = super::instances::AttrKind::of(&inst.arg(0)) == super::instances::AttrKind::Global;
+        let uses = [self.m.n("Architect.blueprintUsesOption"), self.m.n("Architect.blueprintProofUsesOption")];
+        if !global || self.m.module_of(decl).is_some() || has_kind(&inst.arg(1), &uses) {
+            return Err(super::lean_meta::unsupported("a use of the attribute `blueprint`"));
         }
         Ok(())
     }
