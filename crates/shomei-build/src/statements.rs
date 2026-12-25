@@ -590,16 +590,14 @@ pub(crate) fn prepare(host: &Host, workspace: &Workspace, options: &StatementOpt
     };
     let location = locate(workspace, &roots)?;
     let open = |path: &std::path::Path| pack::open(path).map_err(|e| HostError(format!("{}: {e}", path.display())));
+    let with_data = |pack: pack::Pack| elab_data::open(&location.pack, &pack.info).map(|data| (pack, data));
     let usable = |p: &pack::Pack| is_current(&p.info) && elab_data::is_present(&location.pack, &p.info);
-    let opened = match location.pack.is_file().then(|| open(&location.pack).ok()).flatten().filter(usable) {
-        Some(pack) => pack,
-        None => {
-            let pack_options = PackOptions { exports: Some(location.exports.clone()), ..options.pack_options.clone() };
-            build_pack(host, workspace, &roots, &location.pack, &pack_options)?;
-            open(&location.pack)?
-        }
-    };
-    let base_info = elab_data::open(&location.pack, &opened.info)?;
+    let find = || location.pack.is_file().then(|| open(&location.pack).ok()).flatten().filter(usable).and_then(|p| with_data(p).ok());
+    let (opened, base_info) = elab_data::found_or_made(&location.pack, find, || {
+        let pack_options = PackOptions { exports: Some(location.exports.clone()), ..options.pack_options.clone() };
+        build_pack(host, workspace, &roots, &location.pack, &pack_options)?;
+        with_data(open(&location.pack)?)
+    })?;
     crate::catalog::read_or_make(workspace, &location.pack, options.pack_options.threads)?;
     crate::catalog::enforce(&opened.env, &location.pack, false);
     let pack::Pack { env, parser, macros, .. } = opened;
