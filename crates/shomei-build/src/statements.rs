@@ -745,7 +745,8 @@ pub(crate) fn prepare_with(
             modules[index].decls.push(decl.clone());
         }
     }
-    // What a module lists and another module's block holds.
+    // What a module lists and another module's block holds: the host writes a constant once, of the first module that
+    // has it, which may be one of the pack that the module at hand does not see.
     let mut home: FxHashMap<NameId, (usize, usize)> = FxHashMap::default();
     for (m, module) in modules.iter().enumerate() {
         for (d, decl) in module.decls.iter().enumerate() {
@@ -757,21 +758,28 @@ pub(crate) fn prepare_with(
     for m in 0..modules.len() {
         let own: FxHashSet<NameId> = modules[m].decls.iter().flat_map(|d| d.consts().into_iter().map(|c| c.name)).collect();
         let mut borrowed: Vec<(usize, usize)> = Vec::new();
+        let mut of_the_pack: Vec<u32> = Vec::new();
         for entry in &modules[m].private {
             if let Entry::Consts { names, .. } = entry {
                 for name in names {
-                    if !own.contains(name)
-                        && let Some(&(other, d)) = home.get(name)
-                        && other != m
-                        && !borrowed.contains(&(other, d))
+                    if own.contains(name) {
+                        continue;
+                    }
+                    if let Some(&(other, d)) = home.get(name) {
+                        if other != m && !borrowed.contains(&(other, d)) {
+                            borrowed.push((other, d));
+                        }
+                    } else if let Some(c) = env.find_anywhere(*name)
+                        && !of_the_pack.contains(&c.row.unit)
                     {
-                        borrowed.push((other, d));
+                        of_the_pack.push(c.row.unit);
                     }
                 }
             }
         }
         let mut elab_decls = modules[m].decls.clone();
         elab_decls.extend(borrowed.into_iter().map(|(other, d)| modules[other].decls[d].clone()));
+        elab_decls.extend(of_the_pack.into_iter().map(|unit| env.decl(unit)));
         modules[m].elab_decls = elab_decls;
     }
 
@@ -1384,8 +1392,8 @@ fn adopt_host(elab: &mut FileElab, work: &ModuleWork, placement: &Placement, k: 
     let mut consts = Vec::new();
     for &i in decls {
         let decl = &module.elab_decls[i];
-        // One of another module's that the file sees through its imports is there already.
-        if i >= module.decls.len() && decl.consts().iter().any(|c| elab.sees(c.name)) {
+        // One of another module's that the file has through its imports is there already.
+        if i >= module.decls.len() && decl.consts().iter().any(|c| elab.finds(c.name)) {
             continue;
         }
         for c in consts_of_decl(decl) {

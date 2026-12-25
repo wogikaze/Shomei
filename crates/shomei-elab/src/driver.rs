@@ -385,6 +385,12 @@ impl FileElab {
         self.e.m.sees_name_in_view(name.into())
     }
 
+    /// Whether a constant named `name` is there for the declarations of the file: one that a module it imports keeps to
+    /// itself is not, though the file [`sees`](Self::sees) the module.
+    pub fn finds(&self, name: shomei_store::name::NameId) -> bool {
+        self.e.m.contains(name.into())
+    }
+
     /// Register the instance `name` that the `local instance` command `stx` declared (its constants taken up
     /// already) for the rest of its section.
     pub fn local_instance(&mut self, stx: &Stx, name: shomei_store::name::NameId) -> Result<(), String> {

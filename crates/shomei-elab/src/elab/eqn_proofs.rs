@@ -159,9 +159,18 @@ impl<C: Core> Elab<C> {
             return err(format!("{} differs from the one another module realized", self.m.st_ref().names.display(name)));
         }
         let added = self.m.env_get(name).cloned().expect("a realized constant");
-        // The environment holds an imported theorem without its proof: what is given to the kernel is this one.
+        // The environment holds an imported theorem without its proof: what is given to the kernel is this one, whose
+        // terms have to outlive the command's as those of the environment do.
         let absent = matches!(added.kind, Kind::Thm { .. }) && added.value_if_ready().is_none();
-        self.effects.consts.push(if absent { own } else { added });
+        let given = match (own.value_if_ready(), &own.kind) {
+            (Some(value), Kind::Thm { all, .. }) if absent => {
+                let mut lasting = |e| self.m.st().persist(e).expect("the persistent segment is full");
+                let (ty, value) = (lasting(own.ty), crate::env::LazyExpr::ready(lasting(value)));
+                Const { ty, kind: Kind::Thm { value, all: all.clone() }, ..own }
+            }
+            _ => added,
+        };
+        self.effects.consts.push(given);
         Ok(())
     }
 
