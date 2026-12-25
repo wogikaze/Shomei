@@ -224,7 +224,7 @@ pub(crate) fn readable(view: &GoalView) -> Goal {
 
 /// Give the terms of the goals as texts that read back where they stand: each text is read and elaborated in the
 /// goal's context, and marked when the term comes out of it.
-fn write_back(loaded: &mut Loaded, position: &mut Position, stx: &Stx, syntax: &shomei_elab::driver::Syntax, notations: &rustc_hash::FxHashMap<shomei_elab::name::Name, shomei_elab::display::Notation>, views: &[GoalView], goals: &mut [Goal]) {
+fn write_back(loaded: &mut Loaded, position: &mut Position, stx: &Stx, syntax: &shomei_elab::driver::Syntax, notations: &shomei_elab::display::Notations, views: &[GoalView], goals: &mut [Goal]) {
     let mut wanted: Vec<(usize, Which)> = Vec::new();
     for (g, view) in views.iter().enumerate() {
         for (i, h) in view.hypotheses.iter().enumerate() {

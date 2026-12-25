@@ -18,7 +18,7 @@ fn kind_is(names: &crate::name::Names, stx: &Stx, kind: &str) -> bool {
 
 /// Mathlib's `lemma` (`Mathlib/Tactic/Lemma.lean`, `expandLemma`): the same declaration with `theorem`.
 pub fn lemma_as_theorem(names: &crate::name::Names, stx: &Stx) -> Option<Stx> {
-    if !kind_is(names, stx, "lemma") {
+    if !kind_is(names, stx, "lemma") || !names.builtin_in_force(names.of("lemma")) {
         return None;
     }
     let Stx::Node(info, _, args) = stx else { return None };

@@ -115,8 +115,7 @@ impl<C: Core> Elab<C> {
                 return Ok(true);
             }
             let table = me.lib_table(super::FORWARD);
-            let extensions: Vec<String> =
-                table.entries.iter().rev().map(|&i| me.m.st_ref().names.display(me.m.info().lib_entries[i].name).to_string()).collect();
+            let extensions = me.forward_extensions(&table)?;
             for ext in extensions {
                 if matches!(ext.as_str(), "Mathlib.Tactic.GCongr.exact" | "Mathlib.Tactic.GCongr.exactRefl") {
                     continue;

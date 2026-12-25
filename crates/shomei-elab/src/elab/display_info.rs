@@ -73,7 +73,7 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    pub fn new(notations: FxHashMap<Name, crate::display::Notation>) -> Self {
+    pub fn new(notations: crate::display::Notations) -> Self {
         Recorder { look: Look { notations, ..Look::default() }, ..Recorder::default() }
     }
 
@@ -154,8 +154,8 @@ impl<C: Core> Elab<C> {
         let locals = self.m.engine().ctx_named(lctx);
         let m = &*self.m.engine();
         let shown: FxHashMap<u32, String> = locals.into_iter().map(|(x, n)| (x, if n.is_anon() { "inst✝".into() } else { m.st.names.display(m.st.names.erase_macro_scopes(n)).to_string() })).collect();
-        let kinds = |c: Name| crate::driver::binder_kinds(m, c);
-        let text = crate::display::Display::new(&m.st).with_locals(shown).limited(crate::driver::TEXT_LIMIT).with_notations(&look.notations, &kinds).readable(ty);
+        let (kinds, known) = (|c: Name| crate::driver::binder_kinds(m, c), crate::driver::OfConstants(m));
+        let text = crate::display::Display::new(&m.st).with_locals(shown).limited(crate::driver::TEXT_LIMIT).with_notations(&look.notations, &known, &kinds).readable(ty);
         Some((constant, name, text))
     }
 }

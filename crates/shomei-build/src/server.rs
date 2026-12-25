@@ -761,6 +761,7 @@ impl Loaded {
             Ok((opened, info))
         })
         .map_err(|e| e.0)?;
+        crate::catalog::enforce(&opened.env, path, false);
         let pack::Pack { env, parser, macros, .. } = opened;
         let env = Arc::new(env);
         let session = Session::of_pack(env.clone(), parser.as_slice(), macros.as_slice())?;
@@ -1317,7 +1318,7 @@ fn type_of(loaded: &mut Loaded, position: &mut Position, term: &str) -> Result<T
 /// everything written.  Whether a text reads back is seen by reading it: it is read, and what comes out is the type,
 /// up to the names of its binders (D24).  A binder whose name the reader takes for a token is written again with the
 /// name between `«` and `»`.  The caller gives up what this leaves in the environment.
-pub(crate) fn closed_text(loaded: &mut Loaded, position: &mut Position, ty: shomei_store::ExprId, notations: &FxHashMap<shomei_elab::name::Name, shomei_elab::display::Notation>) -> (String, bool) {
+pub(crate) fn closed_text(loaded: &mut Loaded, position: &mut Position, ty: shomei_store::ExprId, notations: &shomei_elab::display::Notations) -> (String, bool) {
     let view = |syntax: &shomei_elab::front::macros::Snapshot| -> Syntax { Some(Arc::new(syntax.clone())) };
     let levels: Vec<NameId> = {
         let mut levels: Vec<NameId> = shomei_elab::display::level_params(position.elab.store(), ty.into()).into_iter().map(|n| n.id()).collect();
@@ -1326,7 +1327,7 @@ pub(crate) fn closed_text(loaded: &mut Loaded, position: &mut Position, ty: shom
     };
     position.elab.set_step_budget(Some(crate::display::READ_BACK_STEPS));
     let mut reparsable: Option<(String, bool)> = None;
-    for form in [Form::Short, Form::Explicit] {
+    for form in [Form::Short, Form::Plain, Form::Explicit] {
         let mut escaped = FxHashSet::default();
         let found = loop {
             let written = position.elab.written(ty, form, notations, true, &escaped, crate::display::TEXT_LIMIT);

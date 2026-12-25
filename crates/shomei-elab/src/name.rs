@@ -76,6 +76,25 @@ impl Names {
         &self.env.store.names
     }
 
+    /// Whether the builtin that stands for the code of a library declaring `n` is in force
+    /// ([`Env::builtin_in_force`]).
+    pub fn builtin_in_force(&self, n: Name) -> bool {
+        self.env.builtin_in_force(n.id())
+    }
+
+    /// Whether a module of one of the libraries that Shomei has builtins for declares `n`.
+    pub fn is_of_code_library(&self, n: Name) -> bool {
+        let names = self.table();
+        let root = |m: u32| names.last_str(names.root(self.env.module(m).name));
+        self.env.declaring_modules(n.id()).into_iter().any(|m| matches!(root(m), Some("Mathlib" | "Batteries" | "Aesop" | "Qq")))
+    }
+
+    /// Whether the simproc `n` may be run by its builtin: as [`Names::builtin_in_force`], where one of Lean's own
+    /// need not be declared in what a file imports.
+    pub fn simproc_in_force(&self, n: Name) -> bool {
+        self.builtin_in_force(n) || self.env.declaring_modules(n.id()).is_empty()
+    }
+
     /// The number of names.
     pub fn len(&self) -> usize {
         self.table().len()

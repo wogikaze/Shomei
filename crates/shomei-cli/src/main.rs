@@ -71,6 +71,10 @@ Options:
   --host-times          Ask the official Lean what time each declaration takes
                         it, to weight the self rate by (elaborates every file
                         once more; --jobs of them at once)
+  --unregistered-builtins
+                        Use Shomei's versions of tactics and notations also
+                        where the library's source is not one they were checked
+                        against (the report says so)
   --no-check            (env build) Do not check the dependencies with the kernel
   --format FORMAT       (export) ndjson or susz (default: by the file name)
   --verify              (export) Check the written file with the kernel as a whole
@@ -118,6 +122,7 @@ struct Args {
     clock: bool,
     host_times: bool,
     no_check: bool,
+    unregistered_builtins: bool,
     jobs: Option<usize>,
     verify: bool,
     json: bool,
@@ -202,6 +207,7 @@ fn parse(raw: &[String]) -> Result<Args, Failure> {
             "--clock" => args.clock = true,
             "--host-times" => args.host_times = true,
             "--no-check" => args.no_check = true,
+            "--unregistered-builtins" => args.unregistered_builtins = true,
             "--verify" => args.verify = true,
             "--json" => args.json = true,
             flag if flag.starts_with('-') && flag.len() > 1 => return usage(format!("unknown option {flag}")),
@@ -243,6 +249,7 @@ fn project_options(args: &Args, targets: &[String]) -> ProjectOptions {
         proofs: !args.no_proofs,
         clock: args.clock,
         host_times: args.host_times.then(|| args.jobs.unwrap_or_else(shomei_build::read::default_threads)),
+        unregistered_builtins: args.unregistered_builtins,
         kernel: args.kernel.unwrap_or_default(),
         fuel: args.fuel,
         ..ProjectOptions::default()
@@ -290,6 +297,9 @@ fn print_verdict(report: &ProjectReport) {
         eprintln!("error: {problem}");
     }
     let t = report.totals();
+    if !report.builtins.unregistered.is_empty() && report.unregistered_builtins {
+        eprintln!("warning: {}", report.builtins.describe(true));
+    }
     eprintln!(
         "{}: {} declarations in {} modules: {} checked, {} failed, {} disallowed, {} incomplete, {} undecided, {} unverified",
         report.project,
@@ -399,8 +409,8 @@ fn env_command(args: &Args, sub: &[String]) -> Result<u8, Failure> {
                 opened.env.instance_count(),
                 opened.env.simp_count()
             );
-            // The catalog of tactics and syntax comes with M4.2.
-            println!("catalog: none");
+            let known = shomei_build::catalog::read_or_make(workspace, &pack_file, shomei_build::read::default_threads())?;
+            println!("{}", known.check().describe(false));
             Ok(0)
         }
         _ => usage("env: expected `build` or `status`"),

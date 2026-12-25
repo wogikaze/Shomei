@@ -655,6 +655,8 @@ pub(crate) fn prepare(host: &Host, workspace: &Workspace, options: &StatementOpt
         build_pack(host, workspace, &roots, &location.pack, &pack_options)?;
         with_data(open(&location.pack)?)
     })?;
+    crate::catalog::read_or_make(workspace, &location.pack, options.pack_options.threads)?;
+    crate::catalog::enforce(&opened.env, &location.pack, false);
     let pack::Pack { env, parser, macros, .. } = opened;
     let mut sources = project.clone();
     sources.extend(outside_pack(workspace, host, &env, &project)?);

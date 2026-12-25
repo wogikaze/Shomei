@@ -74,7 +74,8 @@ fn the_goals_after_each_step_are_the_hosts() {
     show("fixture", &report);
     assert_eq!(report.steps - report.agreeing, 0, "a step leaves other goals than Lean's");
     // Every theorem of the two files is proved by Shomei, and its steps are found in the host's record.
-    assert_eq!(checked.totals().own, 84, "{}", checked.summary());
+    let own = checked.modules.iter().flat_map(|m| &m.decls).filter(|d| d.origin.name() == "own" && d.proof_cost.is_some()).count();
+    assert_eq!(own, 84, "{}", checked.summary());
     assert_eq!(report.theorems, 84);
     assert_eq!(report.theorems_agreeing, report.theorems);
     assert_eq!(report.theorems_paired, 0, "a constant a proof makes has another name than the host's");

@@ -122,7 +122,7 @@ fn a_project_is_checked_through_the_module_stage() {
     let totals = report.totals();
     assert_eq!((totals.failed, totals.undecided, totals.unverified, totals.incomplete), (0, 0, 0, 1));
     // The theorems Shomei proves itself (M2.1): the statement and the proof are its own, and the kernel accepts
-    // them as it made them.  A definition, a structure, an inductive type are the host's still.
+    // them as it made them.  So are a definition, a structure, an inductive type (M3).
     for d in report.modules.iter().flat_map(|m| &m.decls).filter(|d| !matches!(d.origin.name(), "declaration")) {
         println!("[project] {:10} {} {}", d.origin.name(), d.name, d.reason.as_deref().unwrap_or(""));
     }
@@ -130,8 +130,8 @@ fn a_project_is_checked_through_the_module_stage() {
     for own in ["Demo.two_eq", "Demo.uses_two_eq", "Demo.classical_fact", "Demo.Point.add_x", "Demo.Tree.size_mirror"] {
         assert_eq!(origin(own), "own", "{own}");
     }
-    for hosts in ["Demo.Point", "Demo.Tree", "Demo.Tree.size", "Demo.sumTo"] {
-        assert_eq!(origin(hosts), "declaration", "{hosts}");
+    for own in ["Demo.Point", "Demo.Tree", "Demo.Tree.size", "Demo.sumTo"] {
+        assert_eq!(origin(own), "own", "{own}");
     }
     // `native_decide` is not done here: the theorem takes the host's proof.
     assert_eq!(origin("Demo.by_computation"), "proofBody");

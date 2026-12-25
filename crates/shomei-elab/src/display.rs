@@ -15,6 +15,9 @@ use crate::level::{LNode, Level};
 use crate::name::Name;
 use rustc_hash::FxHashMap;
 
+mod pretty;
+pub use pretty::{Known, Notations};
+
 /// A notation that an application of a constant is written with (D31: a notation declared with a template is
 /// turned around): the pieces of the notation, and where each of the constant's explicit arguments goes.
 #[derive(Clone, Debug)]
@@ -40,7 +43,9 @@ pub struct Display<'a> {
     /// The name each free variable of the local context is written with: none for one that no text can name.
     locals: FxHashMap<u32, String>,
     /// The notations of constants, for the readable form.
-    notations: Option<&'a FxHashMap<Name, Notation>>,
+    notations: Option<&'a Notations>,
+    /// What the display builtins ask of the constants.
+    known: Option<&'a dyn Known>,
     /// The binder kinds of each constant's arguments, for the readable form (which arguments are implicit).
     binders: Option<&'a dyn Fn(Name) -> Vec<BI>>,
     /// The names made for binders that have none a text can write.
@@ -59,6 +64,9 @@ pub struct Display<'a> {
     /// The bytes a text may have, and whether the text written last came to more (it is cut short then).
     limit: usize,
     over: std::cell::Cell<bool>,
+    /// The precedence of what the text written last ends in: a term that follows text of a lower one would be
+    /// taken into it.
+    ends: std::cell::Cell<u32>,
 }
 
 /// The forms of a text that is meant to read back.
@@ -67,6 +75,8 @@ pub enum Form {
     /// As a reader is shown the term, with what makes it read: implicit arguments are left to the elaborator,
     /// notations are used, numerals have their types.
     Short,
+    /// The same without the display builtins: only the notations declared with a template.
+    Plain,
     /// Everything written: every argument, every universe, every constant from the root.
     Explicit,
 }
@@ -104,6 +114,8 @@ struct Bound {
     /// The variable's type begins with binders that are not explicit: where the text is read, the variable
     /// stands for itself only when it is written with `@`.
     implicit: bool,
+    /// The variable's type.
+    ty: Expr,
 }
 
 // Lean's precedences: an application is read where a term of precedence up to `APP` is asked for (`leadPrec`),
@@ -114,7 +126,7 @@ const LOWEST: u32 = 0;
 
 impl<'a> Display<'a> {
     pub fn new(st: &'a Store) -> Self {
-        Display { st, locals: FxHashMap::default(), notations: None, binders: None, fresh: Default::default(), rename: false, unwritable: Default::default(), escaped: Default::default(), levels_follow: None, to_read: Default::default(), limit: usize::MAX, over: Default::default() }
+        Display { st, locals: FxHashMap::default(), notations: None, known: None, binders: None, fresh: Default::default(), rename: false, unwritable: Default::default(), escaped: Default::default(), levels_follow: None, to_read: Default::default(), limit: usize::MAX, over: Default::default(), ends: Default::default() }
     }
 
     /// With the free variables of a local context: each by the name the text may use for it.
@@ -156,8 +168,9 @@ impl<'a> Display<'a> {
     }
 
     /// With what the readable form needs to know of constants.
-    pub fn with_notations(mut self, notations: &'a FxHashMap<Name, Notation>, binders: &'a dyn Fn(Name) -> Vec<BI>) -> Self {
+    pub fn with_notations(mut self, notations: &'a Notations, known: &'a dyn Known, binders: &'a dyn Fn(Name) -> Vec<BI>) -> Self {
         self.notations = Some(notations);
+        self.known = Some(known);
         self.binders = Some(binders);
         self
     }
@@ -179,13 +192,19 @@ impl<'a> Display<'a> {
     /// their types, names for the binders that have none, constants from the root where a variable has their
     /// name).  Whether it reads back depends on what the elaborator finds for what is left out: the text is
     /// tried, and the explicit form is there when it does not.  Needs [`Display::with_notations`].
-    pub fn short(&self, e: Expr) -> String {
+    ///
+    /// With `builtins`, the display builtins are used too, and the text is as a reader is shown the term but for
+    /// types; without, only the notations declared with a template.
+    pub fn short(&self, e: Expr, builtins: bool) -> String {
         let mut out = String::new();
         self.fresh.borrow_mut().begin(self.binder_names(e), self.locals.values().cloned());
         *self.unwritable.borrow_mut() = None;
         self.over.set(false);
         self.to_read.set(true);
-        self.plain(e, &mut Vec::new(), LOWEST, &mut out);
+        match builtins {
+            true => self.pretty(e, &mut Vec::new(), pretty::OPEN, &mut out),
+            false => self.plain(e, &mut Vec::new(), LOWEST, &mut out),
+        }
         self.to_read.set(false);
         out
     }
@@ -244,7 +263,7 @@ impl<'a> Display<'a> {
             implicit |= bi != BI::Default;
             at = body;
         }
-        Bound { name, implicit }
+        Bound { name, implicit, ty }
     }
 
     /// The name a binder is written with under `bound`: its own, or one made for it when it has none a text can
@@ -261,7 +280,7 @@ impl<'a> Display<'a> {
         let mut out = String::new();
         self.over.set(false);
         self.to_read.set(false);
-        self.plain(e, &mut Vec::new(), LOWEST, &mut out);
+        self.pretty(e, &mut Vec::new(), pretty::OPEN, &mut out);
         out
     }
 
@@ -427,7 +446,7 @@ impl<'a> Display<'a> {
         match st.get(e) {
             E::BVar(i) => match bound.len().checked_sub(1 + i as usize).map(|k| &bound[k]) {
                 // (A variable whose type has implicit binders, with `@`: without it, the elaborator fills them.)
-                Some(Bound { name: Some(name), implicit }) => {
+                Some(Bound { name: Some(name), implicit, .. }) => {
                     if *implicit {
                         out.push('@');
                     }
@@ -548,7 +567,7 @@ impl<'a> Display<'a> {
         }
     }
 
-    // The form for reading.
+    // The short form with the notations declared with a template only.
 
     /// An application written with its notation, where a term of precedence `at` is read.
     fn notation(&self, notation: &Notation, arguments: &[Expr], bound: &mut Vec<Bound>, at: u32, out: &mut String) {
@@ -567,12 +586,36 @@ impl<'a> Display<'a> {
         }
     }
 
+    /// The constant `f` as the head of an application to so many arguments.  To read back: by a name that means
+    /// the constant where the text is read, with its universes where what is written of its arguments does not
+    /// tell them.  None for a constant that cannot be named, which is left to the elaborator whole, with what it
+    /// is applied to.
+    fn head(&self, f: Expr, applied: usize, bound: &[Bound]) -> Option<String> {
+        let st = self.st;
+        let E::Const(c, ls) = st.get(f) else { return None };
+        if !self.to_read.get() {
+            return Some(crate::pretty::names::to_string(&st.names, c));
+        }
+        let mut name = self.constant_to_read(c, bound)?;
+        let levels = st.lv.list_get(ls);
+        if !levels.is_empty() && !self.levels_follow.is_some_and(|follow| follow(c, applied)) {
+            name.push_str(".{");
+            for (i, &l) in levels.iter().enumerate() {
+                if i > 0 {
+                    name.push_str(", ");
+                }
+                self.level(l, false, &mut name);
+            }
+            name.push('}');
+        }
+        Some(name)
+    }
+
     fn plain(&self, e: Expr, bound: &mut Vec<Bound>, at: u32, out: &mut String) {
         if self.stop(out) {
             return;
         }
         let st = self.st;
-        let to_read = self.to_read.get();
         let paren = |needed: bool, out: &mut String, f: &mut dyn FnMut(&mut String)| {
             if needed {
                 out.push('(');
@@ -584,26 +627,23 @@ impl<'a> Display<'a> {
         };
         match st.get(e) {
             E::BVar(i) => match bound.len().checked_sub(1 + i as usize).map(|k| &bound[k]) {
-                Some(Bound { name: Some(name), implicit }) => {
-                    if to_read && *implicit {
+                Some(Bound { name: Some(name), implicit, .. }) => {
+                    if *implicit {
                         out.push('@');
                     }
                     out.push_str(name)
                 }
-                _ if to_read => self.left_out("a variable without a name", out),
-                _ => out.push_str("x✝"),
+                _ => self.left_out("a variable without a name", out),
             },
             E::FVar(x) => match self.locals.get(&x) {
                 Some(name) => out.push_str(name),
-                None if to_read => self.left_out("a variable without a name", out),
-                None => out.push_str("x✝"),
+                None => self.left_out("a variable without a name", out),
             },
-            E::MVar(_) if to_read => self.left_out("a term that is not known", out),
-            E::MVar(i) => out.push_str(&format!("?m.{i}")),
+            E::MVar(_) => self.left_out("a term that is not known", out),
             E::Sort(l) => self.sort(l, at, out),
             E::Const(..) | E::App(..) => {
                 let (f, args) = st.app_args(e);
-                let E::Const(c, ls) = st.get(f) else {
+                let E::Const(c, _) = st.get(f) else {
                     return paren(!args.is_empty() && at > APP, out, &mut |out| {
                         self.plain(f, bound, ARG, out);
                         for &a in &args {
@@ -617,9 +657,6 @@ impl<'a> Display<'a> {
                     && args.len() == 3
                     && let E::Nat(k) = st.get(args[1])
                 {
-                    if !to_read {
-                        return out.push_str(&k.to_string());
-                    }
                     // To read back: with its type, which decides what the numeral is.
                     out.push_str(&format!("({k} : "));
                     self.plain(args[0], bound, LOWEST, out);
@@ -630,7 +667,7 @@ impl<'a> Display<'a> {
                 let shown: Vec<Expr> = args.iter().enumerate().filter(|(i, _)| kinds.get(*i).is_none_or(|bi| *bi == BI::Default)).map(|(_, a)| *a).collect();
                 // A notation of the constant, when it has one for that many arguments (or fewer: the notation
                 // is then applied to the rest).
-                if let Some(notation) = self.notations.and_then(|n| n.get(&c))
+                if let Some(notation) = self.notations.and_then(|n| n.declared.get(&c))
                     && shown.len() >= notation.arity
                 {
                     let (inside, rest) = shown.split_at(notation.arity);
@@ -650,29 +687,7 @@ impl<'a> Display<'a> {
                     }
                     return;
                 }
-                let name = match to_read {
-                    false => crate::pretty::names::to_string(&st.names, c),
-                    // To read back: a name that means the constant where the text is read.  A constant that
-                    // cannot be named is left to the elaborator whole, with what it is applied to.
-                    true => match self.constant_to_read(c, bound) {
-                        Some(mut name) => {
-                            // With its universes, where what is written of its arguments does not tell them.
-                            let levels = st.lv.list_get(ls);
-                            if !levels.is_empty() && !self.levels_follow.is_some_and(|follow| follow(c, args.len())) {
-                                name.push_str(".{");
-                                for (i, &l) in levels.iter().enumerate() {
-                                    if i > 0 {
-                                        name.push_str(", ");
-                                    }
-                                    self.level(l, false, &mut name);
-                                }
-                                name.push('}');
-                            }
-                            name
-                        }
-                        None => return self.left_out("a private constant", out),
-                    },
-                };
+                let Some(name) = self.head(f, args.len(), bound) else { return self.left_out("a private constant", out) };
                 paren(!shown.is_empty() && at > APP, out, &mut |out| {
                     out.push_str(&name);
                     for &a in &shown {
@@ -689,10 +704,7 @@ impl<'a> Display<'a> {
                     while let E::Lam(n, bi, t, b) = st.get(body) {
                         let mut ty = String::new();
                         self.plain(t, bound, LOWEST, &mut ty);
-                        let name = match to_read {
-                            true => Some(self.written_name(n, bound)),
-                            false => self.binder_name(n).or_else(|| Some(format!("{}✝", st.names.display(st.names.erase_macro_scopes(n))))),
-                        };
+                        let name = Some(self.written_name(n, bound));
                         out.push(' ');
                         self.binder(&name, bi, &ty, out);
                         bound.push(self.bound(name, t));
@@ -709,7 +721,7 @@ impl<'a> Display<'a> {
                     let name = self.binder_name(n);
                     // (To read back, an arrow only where the name of the binder is nothing to the reader: it has
                     // none a text can write, or the statement is read up to the names of its binders.)
-                    if !used && bi == BI::Default && (!to_read || self.rename || name.is_none()) {
+                    if !used && bi == BI::Default && (self.rename || name.is_none()) {
                         self.plain(t, bound, 26, out);
                         out.push_str(" → ");
                         bound.push(self.bound(None, t));
@@ -719,10 +731,7 @@ impl<'a> Display<'a> {
                         let mut ty = String::new();
                         self.plain(t, bound, LOWEST, &mut ty);
                         out.push_str("∀ ");
-                        let shown = match to_read {
-                            true => (used || name.is_some()).then(|| self.written_name(n, bound)),
-                            false => name.clone().or_else(|| (bi != BI::Inst).then(|| format!("{}✝", st.names.display(st.names.erase_macro_scopes(n))))),
-                        };
+                        let shown = (used || name.is_some()).then(|| self.written_name(n, bound));
                         self.binder(&shown, bi, &ty, out);
                         out.push_str(", ");
                         bound.push(self.bound(shown, t));
@@ -733,10 +742,7 @@ impl<'a> Display<'a> {
             }
             E::Let(n, t, v, b, nondep) => {
                 paren(at > LOWEST, out, &mut |out| {
-                    let name = match to_read {
-                        true => self.written_name(n, bound),
-                        false => self.binder_name(n).unwrap_or_else(|| "x✝".into()),
-                    };
+                    let name = self.written_name(n, bound);
                     out.push_str(if nondep { "have " } else { "let " });
                     out.push_str(&name);
                     out.push_str(" : ");
@@ -749,19 +755,10 @@ impl<'a> Display<'a> {
                     bound.pop();
                 });
             }
-            E::Nat(k) if to_read => paren(at > APP, out, &mut |out| out.push_str(&format!("nat_lit {k}"))),
-            E::BigNat(i) if to_read => paren(at > APP, out, &mut |out| out.push_str(&format!("nat_lit {}", st.ex.bignat(i)))),
-            E::Nat(k) => out.push_str(&k.to_string()),
-            E::BigNat(i) => out.push_str(&st.ex.bignat(i).to_string()),
+            E::Nat(k) => paren(at > APP, out, &mut |out| out.push_str(&format!("nat_lit {k}"))),
+            E::BigNat(i) => paren(at > APP, out, &mut |out| out.push_str(&format!("nat_lit {}", st.ex.bignat(i)))),
             E::Str(s) => self.string(st.ex.str_lit(s), out),
-            E::Proj(..) if to_read => self.left_out("a bare projection", out),
-            E::Proj(_, i, inner) => {
-                self.plain(inner, bound, ARG, out);
-                match i.small() {
-                    Some(i) => out.push_str(&format!(".{}", i + 1)),
-                    None => out.push_str(".…"),
-                }
-            }
+            E::Proj(..) => self.left_out("a bare projection", out),
             E::MData(_, inner) => self.plain(inner, bound, at, out),
         }
     }

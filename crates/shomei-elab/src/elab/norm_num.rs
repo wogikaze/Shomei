@@ -153,10 +153,9 @@ impl<C: Core> Elab<C> {
         let table = self.ext_table(NORM_NUM_EXT);
         let found = self.m.dt_get_match(&table.tree, e)?;
         for i in found {
-            let name = {
-                let st = self.m.st_ref();
-                st.names.display(table.names[i as usize]).to_string()
-            };
+            let declared = table.names[i as usize];
+            let name = self.m.st_ref().names.display(declared).to_string();
+            self.builtin_known(declared, || format!("the norm_num extension `{name}`"))?;
             let saved = self.m.save();
             let old = self.m.transparency();
             self.m.set_transparency(Transparency::Instances);

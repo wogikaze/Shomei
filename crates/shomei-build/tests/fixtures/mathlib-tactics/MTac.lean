@@ -35,3 +35,4 @@ import MTac.AlgA4
 import MTac.AlgA5
 import MTac.StrB1
 import MTac.StrB2
+import MTac.Notations

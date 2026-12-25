@@ -134,7 +134,7 @@ pub struct Probe {
 /// What a look at the goals is to say of them.
 #[derive(Default)]
 pub struct Look {
-    pub notations: rustc_hash::FxHashMap<Name, crate::display::Notation>,
+    pub notations: crate::display::Notations,
     /// Whether to write the terms so that they read back.
     pub reparsable: bool,
     /// Texts to try, and what came of each.
@@ -484,15 +484,15 @@ impl<C: Core> Elab<C> {
         };
         let closed = self.closed_goal(g);
         let m = &*self.m.engine();
-        let kinds = |c: Name| crate::driver::binder_kinds(m, c);
+        let (kinds, known) = (|c: Name| crate::driver::binder_kinds(m, c), crate::driver::OfConstants(m));
         let follow = |c: Name, applied: usize| m.env.get_eager(c).is_some_and(|constant| crate::display::levels_follow(&m.st, &constant.lparams, constant.ty, applied));
         let show = |e: Expr| -> Shown {
-            let plain = crate::display::Display::new(&m.st).with_locals(names.clone()).limited(crate::driver::TEXT_LIMIT).with_notations(&look.notations, &kinds);
+            let plain = crate::display::Display::new(&m.st).with_locals(names.clone()).limited(crate::driver::TEXT_LIMIT).with_notations(&look.notations, &known, &kinds);
             let readable = plain.readable(e);
             let (mut short, mut explicit) = (None, None);
             if look.reparsable && !m.st.ex.has_any_mvar(e) {
-                let display = crate::display::Display::new(&m.st).with_locals(writable.clone()).limited(crate::driver::TEXT_LIMIT).with_notations(&look.notations, &kinds).with_levels(&follow);
-                let text = display.short(e);
+                let display = crate::display::Display::new(&m.st).with_locals(writable.clone()).limited(crate::driver::TEXT_LIMIT).with_notations(&look.notations, &known, &kinds).with_levels(&follow);
+                let text = display.short(e, false);
                 short = (display.unwritable().is_none() && !display.too_long()).then_some(text);
                 let text = display.reparsable(e);
                 explicit = (display.unwritable().is_none() && !display.too_long()).then_some(text);

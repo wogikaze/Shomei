@@ -641,8 +641,12 @@ pub fn build_pack(
     let unfinished = PackInfo { identity: [0; 32], checked: false, manifest: "{}".to_string() };
     pack::write(&env, &unfinished, pack::Extras { syntax: &syntax, parser: &parser_state, macros: &[] }, &draft)
         .map_err(|e| HostError(format!("{}: {e}", draft.display())))?;
-    let read = read_sources(&draft, &source_roots(workspace, host), options.threads);
+    // The commands of libraries that define notations are read as Shomei knows them where their code is known.
+    let known = crate::catalog::make(workspace, out, options.threads)
+        .and_then(|_| std::fs::copy(crate::catalog::file_of(out), crate::catalog::file_of(&draft)).map_err(|e| HostError(format!("{}: {e}", draft.display()))));
+    let read = known.and_then(|_| read_sources(&draft, &source_roots(workspace, host), options.threads));
     let _ = std::fs::remove_file(&draft);
+    let _ = std::fs::remove_file(crate::catalog::file_of(&draft));
     let (macros, sources) = read?;
     meter.lap("read: sources of the dependencies");
 

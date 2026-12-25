@@ -84,7 +84,7 @@ impl FileElab {
 
     /// What the command `stx` shows: it is elaborated once more, with the goals of its tactics and the types of its identifiers recorded.  What it
     /// declares stays for the caller to give up ([`FileElab::return_to`]).
-    pub fn record(&mut self, stx: &Stx, syntax: Syntax, notations: rustc_hash::FxHashMap<crate::name::Name, crate::display::Notation>) -> Recorded {
+    pub fn record(&mut self, stx: &Stx, syntax: Syntax, notations: crate::display::Notations) -> Recorded {
         let enabled = std::mem::replace(&mut self.e.info.enabled, true);
         self.e.display = Some(Box::new(Recorder::new(notations)));
         self.command(stx, syntax);
@@ -94,7 +94,7 @@ impl FileElab {
     }
 
     /// The type of the constant named `name` as a text, and its kind.
-    pub fn described(&mut self, name: &str, notations: &rustc_hash::FxHashMap<crate::name::Name, crate::display::Notation>) -> Option<(&'static str, String)> {
+    pub fn described(&mut self, name: &str, notations: &crate::display::Notations) -> Option<(&'static str, String)> {
         let (kind, _, ty) = self.constant(name)?;
         Some((kind, self.readable(ty, notations)))
     }

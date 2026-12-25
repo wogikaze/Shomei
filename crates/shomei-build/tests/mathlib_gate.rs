@@ -76,8 +76,9 @@ fn the_library_tactics_shomei_has_prove_the_fixture() {
     for decl in checked.modules.iter().filter(|m| !m.dependency).flat_map(|m| &m.decls) {
         match decl.origin.name() {
             "own" => {
+                // (A definition, and a lemma that is a part of one, have no proof of their own.)
+                let Some(cost) = decl.proof_cost else { continue };
                 own += 1;
-                let cost = decl.proof_cost.expect("the cost of a proof made in this run");
                 kernel += cost.kernel;
                 making += cost.making;
                 slowest = slowest.max((cost.kernel, decl.name.clone()));

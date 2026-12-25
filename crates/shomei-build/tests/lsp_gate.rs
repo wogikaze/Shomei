@@ -388,7 +388,7 @@ fn an_editor_over_the_protocol() {
     assert!(hover["contents"]["value"].as_str().unwrap().starts_with("```lean\ndouble : Nat → Nat\n```\n***\nTwice 𝟚."), "{hover}");
     let hover = client.ask("textDocument/hover", at(7, 18));
     let shown = hover["contents"]["value"].as_str().unwrap();
-    assert!(shown.starts_with("```lean\nNat.add_comm : ∀ (n : Nat), ∀ (m : Nat), n + m = m + n\n```") && shown.contains("*import Init."), "{shown}");
+    assert!(shown.starts_with("```lean\nNat.add_comm : ∀ (n m : Nat), n + m = m + n\n```") && shown.contains("*import Init."), "{shown}");
     let hover = client.ask("textDocument/hover", at(8, 8));
     assert_eq!(hover["contents"]["value"], "```lean\nh : a + a = a + a\n```", "{hover}");
     // Definitions.

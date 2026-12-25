@@ -101,8 +101,8 @@ fn statements_written_out_read_back() {
     for name in ["add_comm'", "Stm.Point.add_x", "Stm.oplus_x", "and_swap'", "Stm.weight_later"] {
         println!("[display] fixture: {name} : {}", readable(name));
     }
-    assert_eq!(readable("add_comm'"), "∀ (a : Nat), ∀ (b : Nat), a + b = b + a");
-    assert_eq!(readable("and_swap'"), "∀ {p : Prop}, ∀ {q : Prop}, p ∧ q → q ∧ p");
+    assert_eq!(readable("add_comm'"), "∀ (a b : Nat), a + b = b + a");
+    assert_eq!(readable("and_swap'"), "∀ {p q : Prop}, p ∧ q → q ∧ p");
     assert!(readable("Stm.oplus_x").contains("p ⊕ₚ q"), "{}", readable("Stm.oplus_x"));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -163,4 +163,47 @@ fn the_statements_of_the_corpora_read_back() {
         100.0 * parts_marked as f64 / parts.max(1) as f64
     );
     assert_eq!(violations, 0, "a marked text did not read back as its term");
+}
+
+/// Goals with the frequent notations are shown as Lean shows them, and read back (D31, M4.1).
+#[test]
+#[ignore = "needs a corpus that imports Mathlib; run by scripts/gate.sh M4.1"]
+fn goals_are_shown_as_lean_shows_them() {
+    let Some(host) = host() else { return };
+    let ws = Workspace::resolve(&corpora_dir().join("pfr"), &host.lean).unwrap();
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/display/Goals.lean");
+    let text = std::fs::read_to_string(&file).unwrap();
+    // What Lean shows: a message for each goal, in order.
+    let messages = host.elaborate_file(&ws, &file, &[], TIMEOUT).unwrap();
+    let lean: Vec<&str> = messages.iter().map(|m| m.text.trim_end()).collect();
+    let goals: Vec<&str> = text.lines().filter_map(|l| l.strip_prefix("#goal ")).collect();
+    assert_eq!(goals.len(), lean.len(), "{lean:?}");
+
+    // What Shomei shows, over the pack of Mathlib.
+    let roots = ["Lean", "Mathlib", "Std"].map(String::from);
+    let pack = shomei_build::pack_build::locate(&ws, &roots).unwrap().pack;
+    if !pack.is_file() {
+        shomei_build::pack_build::build_pack(&host, &ws, &roots, &pack, &Default::default()).unwrap();
+    }
+    shomei_build::catalog::read_or_make(&ws, &pack, shomei_build::read::default_threads()).unwrap();
+    let server = shomei_build::server::Server::new(1, None);
+    let root = server.open(&pack, &["Mathlib".to_string()]).unwrap();
+    let opened = server.check(root, "open MeasureTheory Filter Topology", &Default::default(), true).unwrap();
+    let snapshot = opened.snapshot.expect("the scope is kept");
+    let (mut different, mut lost) = (Vec::new(), Vec::new());
+    for (goal, lean) in goals.iter().zip(&lean) {
+        let shown = server.query_type(snapshot, &format!("(sorry : {goal})")).unwrap();
+        if shown.readable != *lean {
+            different.push(format!("{goal}\n    Lean:   {lean}\n    Shomei: {}", shown.readable));
+        }
+        if !shown.reads_back {
+            lost.push(format!("{goal}\n    {}", shown.reparsable));
+        }
+        println!("[display] {}", shown.reparsable);
+    }
+    println!("[display] {} goals: {} shown as Lean shows them, {} read back", goals.len(), goals.len() - different.len(), goals.len() - lost.len());
+    for line in different.iter().chain(&lost) {
+        println!("[display] {line}");
+    }
+    assert!(different.is_empty() && lost.is_empty(), "{} goals shown differently, {} not read back", different.len(), lost.len());
 }

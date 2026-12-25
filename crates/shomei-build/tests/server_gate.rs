@@ -141,7 +141,7 @@ fn candidates_at_once_on_one_snapshot() {
         // come out the same again (a theorem left behind would be declared twice).
         assert!(server.query_decl(snapshot, "Shomei.cand").unwrap().is_none(), "a candidate stayed in the snapshot");
         let lemma = server.query_decl(snapshot, "Shomei.base").unwrap().expect("the lemma is in the snapshot");
-        assert_eq!((lemma.kind, lemma.readable.as_str()), ("theorem", "∀ (a : Nat), ∀ (b : Nat), a + b = b + a"));
+        assert_eq!((lemma.kind, lemma.readable.as_str()), ("theorem", "∀ (a b : Nat), a + b = b + a"));
         assert!(server.query_decl(root, "Shomei.base").unwrap().is_none(), "the lemma is in the snapshot it was not kept on");
         let again = states(&server, snapshot, &limits(), &beyond);
         assert_eq!(again, expected, "{workers} workers, again");
@@ -238,7 +238,7 @@ fn queries_on_a_snapshot() {
     println!("[server] the type of `Shomei.base 1`, to read back: {}", of.reparsable);
     assert_eq!(of.reparsable, "∀ (b : Nat), (1 : Nat) + b = b + (1 : Nat)");
     let of = server.query_type(snapshot, "fun (p q : Prop) (h : p ∧ q) => h.2").unwrap();
-    assert_eq!(of.readable, "∀ (p : Prop), ∀ (q : Prop), p ∧ q → q");
+    assert_eq!(of.readable, "∀ (p q : Prop), p ∧ q → q");
     assert!(of.reads_back);
     assert!(server.query_type(snapshot, "Shomei.base 1 +").is_err(), "a text that is no term");
     assert!(server.query_type(snapshot, "Shomei.nothing").is_err(), "an unknown name");
@@ -273,7 +273,7 @@ fn requests_over_json_rpc() {
     assert_eq!(batch["result"]["results"][0]["declarations"][0]["names"][0], "Shomei.cand");
     assert_eq!(batch["result"]["results"][0]["declarations"][0]["origin"], "own");
     let of = ask(json!({"jsonrpc": "2.0", "id": 5, "method": "query/type", "params": {"snapshot": snapshot, "term": "Shomei.base"}}));
-    assert_eq!(of["result"]["type"], "∀ (a : Nat), ∀ (b : Nat), a + b = b + a");
+    assert_eq!(of["result"]["type"], "∀ (a b : Nat), a + b = b + a");
     assert_eq!(of["result"]["readsBack"], true);
     // Errors: a method that is not there, a snapshot that is not there; a notification has no answer.
     assert_eq!(ask(json!({"jsonrpc": "2.0", "id": 6, "method": "proof/none"}))["error"]["code"], -32601);

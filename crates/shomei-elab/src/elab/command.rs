@@ -2913,6 +2913,7 @@ impl<C: Core> Elab<C> {
         if super::instances::AttrKind::of(&inst.arg(0)) != super::instances::AttrKind::Global || self.m.module_of(decl).is_some() {
             return Err(super::lean_meta::unsupported("a use of the attribute `nolint`"));
         }
+        self.builtin_known(inst.arg(1).kind(), || "the attribute `nolint`".into())?;
         let linters = inst.arg(1).arg(1);
         for i in 0..linters.nargs() {
             let linter = linters.arg(i).ident_name().unwrap_or(Name::ANON);

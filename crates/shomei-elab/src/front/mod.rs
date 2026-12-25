@@ -1084,6 +1084,13 @@ impl Reading<'_, '_> {
     fn command(&mut self, stx: &Stx, depth: u32) {
         let Some(kind) = stx.node_kind() else { return };
         let k = self.fs.k;
+        if (kind == k.scoped_ns || kind == k.notation3 || kind == k.suppress_compilation || kind == k.unsuppress_compilation)
+            && !self.fs.st.names.builtin_in_force(kind)
+        {
+            // A command of a library that is code, and not the code that is followed here.
+            self.note(Note::Opaque { kind: self.fs.display(kind) });
+            return;
+        }
         if kind == k.namespace {
             // Lean's `addNamespace`: a scope for each component, its scoped entries activated.
             let id = Self::ident(&Self::arg(stx, 1)).unwrap_or(Name::ANON);

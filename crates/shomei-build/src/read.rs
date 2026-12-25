@@ -204,7 +204,11 @@ fn read_all(pack: &Path, jobs: Vec<Job>, readers: Readers, threads: usize) -> Re
     let wake = Condvar::new();
     // One environment for all, or one for each.
     let together = match readers {
-        Readers::Together => Some(pack::open(pack).map_err(|e| HostError(format!("{}: {e}", pack.display())))?),
+        Readers::Together => {
+            let opened = pack::open(pack).map_err(|e| HostError(format!("{}: {e}", pack.display())))?;
+            crate::catalog::enforce(&opened.env, pack, false);
+            Some(opened)
+        }
         Readers::Apart => None,
     };
     let together = together.map(|opened| (Arc::new(opened.env), opened.parser, opened.macros));
@@ -215,6 +219,7 @@ fn read_all(pack: &Path, jobs: Vec<Job>, readers: Readers, threads: usize) -> Re
             Some((env, parser, macros)) => Session::of_pack(env.clone(), parser.as_slice(), macros.as_slice())?,
             None => {
                 let opened = pack::open(pack).map_err(|e| format!("{}: {e}", pack.display()))?;
+                crate::catalog::enforce(&opened.env, pack, false);
                 Session::of_pack(Arc::new(opened.env), opened.parser.as_slice(), opened.macros.as_slice())?
             }
         };

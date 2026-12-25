@@ -94,7 +94,7 @@ impl<C: Core> Elab<C> {
                         (s.name, s.post, s.keys.clone(), s.module == crate::info::ALWAYS)
                     };
                     let shown = self.simproc_name(name);
-                    let native = runs_natively(&shown);
+                    let native = runs_natively(&shown) && self.m.st_ref().names.simproc_in_force(name);
                     // One that a library declares may be either kind: `dsimp` is taken to run it.
                     let dsimp = !own || !proves(&shown);
                     table.add_lean_simproc(LeanSimproc { name, post, dsimp, native, keys });
@@ -112,7 +112,7 @@ impl<C: Core> Elab<C> {
         }
         for &(name, post) in listed {
             let shown = self.simproc_name(name);
-            let native = runs_natively(&shown);
+            let native = runs_natively(&shown) && self.m.st_ref().names.simproc_in_force(name);
             let keys = {
                 let info = self.m.info();
                 info.simprocs.iter().find(|s| s.name == name && self.m.visible_module(s.module)).map(|s| s.keys.clone())
@@ -129,6 +129,12 @@ impl<C: Core> Elab<C> {
 
     /// A simproc Shomei does not run, on a term its keys match: passed over when it cannot apply to the term.
     pub(crate) fn lean_meta_simproc(&mut self, h: &LeanSimproc, ctx: &mut SimpCtx, e: Expr) -> R<Step> {
+        if !self.m.st_ref().names.simproc_in_force(h.name) {
+            if self.may_apply(h, e) {
+                self.builtin_known(h.name, || format!("the simproc `{}`", self.simproc_name(h.name)))?;
+            }
+            return Ok(Step::Continue(None));
+        }
         // Mathlib's `existsAndEq` is Shomei's own; `dsimp` does not run it.
         if self.simproc_name(h.name) == "ExistsAndEq.existsAndEq" {
             return self.exists_and_eq(e);

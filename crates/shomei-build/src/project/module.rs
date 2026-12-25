@@ -26,6 +26,8 @@ pub(super) struct Plan<'a> {
     pub env: &'a Arc<Env>,
     /// Whether the modules go through the stages below the module's.
     pub staged: bool,
+    /// What stands for the builtins in force ([`crate::catalog::stamp`]).
+    pub builtins: &'a str,
     /// The modules in import order.
     pub stages: &'a [ProjectModule<'a>],
     /// The sources of the modules, by name.
@@ -164,7 +166,7 @@ impl Plan<'_> {
         parts: Option<crate::parts::Parts>,
         settled: &mut dyn FnMut(Option<&[u8]>),
     ) -> Result<Elaborated> {
-        let Plan { host, options, pack_info, staged, stream, late, artifacts, .. } = *self;
+        let Plan { host, options, pack_info, staged, builtins, stream, late, artifacts, .. } = *self;
         let (stage, store) = (&self.stages[position], &self.env.store);
         let Source { text, lean, records_bytes } = source;
         let text = text.as_deref();
@@ -182,7 +184,7 @@ impl Plan<'_> {
                 hasher.update(&bytes);
             }
             hasher.update(records_bytes);
-            module_key(host, pack_info, options, staged, lean, text, &hex(hasher.finalize()), &upstream)
+            module_key(host, pack_info, options, staged, builtins, lean, text, &hex(hasher.finalize()), &upstream)
         };
         let known = match options.reuse_modules {
             true => Artifact::read(artifacts, &stage.display, &key),

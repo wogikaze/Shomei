@@ -423,6 +423,12 @@ impl<C: Core> Elab<C> {
         }
         Some(match kind {
             "letImplDetailStx" => self.elab_let_impl_detail(stx, expected),
+            // `Π x, β x` is read as `∀ x, β x` (`Mathlib/Util/Delaborators.lean`).
+            "PiNotation.piNotation" => {
+                let kind = self.m.n("Lean.Parser.Term.forall");
+                let forall = Syntax::with_info(Node::Node(kind, stx.args().to_vec()), stx.1);
+                self.elab(&forall, expected)
+            }
             "finsetStx" => self.elab_finset_of(stx, expected),
             "Mathlib.Meta.setBuilder" => self.elab_set_builder(stx, expected),
             "Filter.eventuallyEqStx" => self.elab_eventually(stx, expected, "Filter.EventuallyEqSet", "Filter.EventuallyEq"),

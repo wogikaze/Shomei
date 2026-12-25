@@ -118,9 +118,9 @@ fn a_project_goes_through_the_stages() {
             assert_eq!(origin_of(theorem), if proofs { "own" } else { "proofBody" }, "{theorem}");
         }
         for other in ["base", "Tag", "instTagNat", "preferred", "shifted", "double", "Named", "quadruple"] {
-            assert_eq!(origin_of(other), "declaration", "{other}");
+            assert_eq!(origin_of(other), if proofs { "own" } else { "declaration" }, "{other}");
         }
-        assert_eq!((totals.own, totals.proof_body), if proofs { (15, 0) } else { (0, 15) });
+        assert_eq!((totals.own, totals.proof_body), if proofs { (40, 0) } else { (0, 15) });
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
