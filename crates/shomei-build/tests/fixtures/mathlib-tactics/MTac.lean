@@ -13,6 +13,7 @@ import MTac.Notation
 import MTac.GCongr
 import MTac.FunProp
 import MTac.Cases
+import MTac.Category
 import MTac.FieldSimp
 import MTac.Exists
 import MTac.Split

@@ -401,6 +401,43 @@ impl<C: Core> Elab<C> {
         self.eval_tactic(&stx, goals)
     }
 
+    /// Mathlib's `aesop_cat`: `first | sorry_if_sorry | rfl_cat | aesop …` with the rule set `CategoryTheory`, the
+    /// goal closed or the tactic failing.
+    pub(super) fn tac_aesop_cat(&mut self, stx: &Syntax, goals: &mut Goals) -> R<()> {
+        let clauses = stx.arg(1).args().to_vec();
+        self.aesop_cat_with(clauses, goals)
+    }
+
+    fn aesop_cat_with(&mut self, clauses: Vec<Syntax>, goals: &mut Goals) -> R<()> {
+        let stx = self.stx(
+            r#"(Lean.Parser.Tactic.first "first" (null
+                (group "|" (Lean.Parser.Tactic.tacticSeq (Lean.Parser.Tactic.tacticSeq1Indented (null (CategoryTheory.sorryIfSorry "sorry_if_sorry")))))
+                (group "|" (Lean.Parser.Tactic.tacticSeq (Lean.Parser.Tactic.tacticSeq1Indented (null (CategoryTheory.rfl_cat "rfl_cat")))))
+                (group "|" (Lean.Parser.Tactic.tacticSeq (Lean.Parser.Tactic.tacticSeq1Indented (null (Aesop.Frontend.Parser.aesopTactic "aesop" (null $clauses* (Aesop.Frontend.Parser.«tactic_clause(Config:=_)» "(" "config" ":=" (Lean.Parser.Term.structInst "{" (null) (Lean.Parser.Term.structInstFields (null (Lean.Parser.Term.structInstField (Lean.Parser.Term.structInstLVal `introsTransparency? (null)) (null (null) (null) (Lean.Parser.Term.structInstFieldDef ":=" (null) (Lean.Parser.Term.app `some (null (Lean.Parser.Term.dotIdent "." `default)))))) "," (Lean.Parser.Term.structInstField (Lean.Parser.Term.structInstLVal `terminal (null)) (null (null) (null) (Lean.Parser.Term.structInstFieldDef ":=" (null) `true))))) (Lean.Parser.Term.optEllipsis (null)) (null) "}") ")") (Aesop.Frontend.Parser.«tactic_clause(Rule_sets:=[_])» "(" "rule_sets" ":=" "[" (null (Aesop.Frontend.Parser.ruleSetSpec (null) `CategoryTheory)) "]" ")")))))))))"#,
+            &[("clauses", Many(clauses))],
+        );
+        self.eval_tactic(&stx, goals)
+    }
+
+    /// Mathlib's `cat_disch`: `aesop_cat`, unless an option asks for `grind`.
+    pub(super) fn tac_cat_disch(&mut self, goals: &mut Goals) -> R<()> {
+        if self.scope_option("mathlib.tactic.category.grind").as_deref() == Some("true") {
+            return Err(unsupported("`cat_disch` by `grind`"));
+        }
+        self.aesop_cat_with(Vec::new(), goals)
+    }
+
+    /// Mathlib's `sorry_if_sorry`.
+    pub(super) fn tac_sorry_if_sorry(&mut self, goals: &mut Goals) -> R<()> {
+        let g = self.main_goal(goals)?;
+        let target = self.goal_type(g);
+        let target = self.m.instantiate_mvars(target);
+        if self.has_sorry(target) {
+            return Err(unsupported("`sorry_if_sorry` on a goal with a `sorry`"));
+        }
+        err("The goal does not contain `sorry`")
+    }
+
     /// `finiteness`, `finiteness?` and `finiteness_nonterminal`.
     pub(super) fn tac_finiteness(&mut self, stx: &Syntax, terminal: bool, goals: &mut Goals) -> R<()> {
         let clauses = stx.arg(1).args().to_vec();
