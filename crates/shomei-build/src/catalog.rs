@@ -27,7 +27,7 @@ use std::path::{Path, PathBuf};
 pub const LIBRARIES: [&str; 4] = ["Aesop", "Batteries", "Mathlib", "Qq"];
 
 /// The version of how fingerprints are computed: the ones kept beside a pack are computed again under another.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// The registered fingerprints: `module fingerprint`, a line for each fingerprint of a module.
 const REGISTERED: &str = include_str!("../data/fingerprints.txt");

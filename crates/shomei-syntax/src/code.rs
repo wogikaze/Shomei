@@ -32,9 +32,10 @@ pub fn normalized(src: &str) -> String {
     out
 }
 
-/// The words that only code of the meta level has: the types of its monads and of what it works on, and the commands
-/// that define syntax, macros, elaborators and simprocs.
+/// The words that only code of the meta level has: the modifier of its declarations, the types of its monads and of
+/// what it works on, and the commands that define syntax, macros, elaborators and simprocs.
 const META_WORDS: &[&str] = &[
+    "meta",
     "MetaM", "TacticM", "MacroM", "TermElabM", "CommandElabM", "CoreM", "SimpM", "Simproc", "DSimproc", "MVarId", "NormNumExt", "PositivityExt", "TSyntax", "Syntax", "elab",
     "elab_rules", "macro", "macro_rules", "syntax", "declare_syntax_cat", "simproc", "dsimproc", "simproc_decl", "dsimproc_decl", "simprocs", "initialize",
 ];
@@ -220,6 +221,8 @@ end N
         assert_eq!(meta_commands(&file.replace("trivial", "simp").replace("lemma b", "  lemma\n c")), meta_commands(file));
         assert_eq!(meta_commands(&file.replace("]\nmeta def", "] meta\n   def").replace("trivial\n", "trivial ")), meta_commands(file));
         assert_eq!(meta_commands("theorem a : True := trivial"), "");
+        // No type of the meta level is named in it.
+        assert_eq!(meta_commands("lemma a : True := trivial\n@[gcongr_forward] meta def b : ForwardExt where\n  eval h g := f h g"), "@[gcongr_forward]meta def b:ForwardExt where eval h g:=f h g\n");
         assert!(meta_commands("open Lean in\nelab \"x\" : tactic => pure ()").starts_with("elab \"x\":tactic"));
     }
 

@@ -282,7 +282,7 @@ impl Run<'_> {
     fn is_on_demand(&mut self, name: NameId) -> bool {
         let mut at = Name::from(name);
         while at != Name::ANON {
-            if self.elab.is_reserved_name(at.id()) || self.is_of_a_matcher(at) {
+            if self.elab.is_reserved_name(at.id()) || self.is_of_a_matcher(at) || self.is_of_a_packed_function(at) {
                 return true;
             }
             at = self.elab.names().prefix(at);
@@ -298,6 +298,15 @@ impl Run<'_> {
         let matcher = |s: &str| s == "casesOn" || ["match_", "_sparseCasesOn_"].iter().any(|k| s.strip_prefix(k).is_some_and(digits));
         let of = |s: &str| s == "splitter" || s == "_arg_pusher" || ["eq_", "congr_eq_"].iter().any(|k| s.strip_prefix(k).is_some_and(digits));
         names.last_str(name).is_some_and(of) && names.last_str(names.prefix(name)).is_some_and(matcher)
+    }
+
+    /// Whether a constant is the induction principle of the function of one argument that a well-founded recursion is
+    /// packed into: Lean makes it on the way to the principle of the functions themselves, under a name that nothing
+    /// can refer to before.
+    fn is_of_a_packed_function(&self, name: Name) -> bool {
+        let names = self.elab.names();
+        names.last_str(name).is_some_and(|s| matches!(s, "induct" | "induct_unfolding"))
+            && names.last_str(names.prefix(name)).is_some_and(|s| matches!(s, "_unary" | "_mutual"))
     }
 
     /// Whether a constant is by its name a lemma that a proof inside a term became: `f._proof_3`, `f._simp_1_2`.

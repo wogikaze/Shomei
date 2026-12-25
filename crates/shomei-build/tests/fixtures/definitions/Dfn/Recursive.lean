@@ -145,6 +145,17 @@ theorem pairs_length (l : List Nat) : (pairs l).length ≤ l.length := by
   | case2 a => simp [pairs]
   | case3 a b rest ih => simp only [pairs, List.length_cons]; omega
 
+/-! A function of several arguments is packed into one of one, which has a principle of its own first. -/
+def scan : Bool → List Nat → List Nat → List (List Nat)
+  | false, cur, [] => [cur]
+  | false, cur, c :: rest => if c = 0 then scan true cur rest else scan false (cur ++ [c]) rest
+  | true, cur, [] => [cur ++ [0]]
+  | true, cur, c :: rest => if c = 0 then cur :: scan false [] rest else scan false (cur ++ [0]) (c :: rest)
+termination_by pending _ rest => rest.length * 2 + if pending then 1 else 0
+
+theorem scan_ne_nil (b : Bool) (cur rest : List Nat) : scan b cur rest ≠ [] := by
+  induction b, cur, rest using scan.induct <;> (rw [scan]; simp_all)
+
 section
 variable (p : Pt)
 
